@@ -1,0 +1,141 @@
+// Opaque PBR surface: Lambert diffuse under a GGX specular lobe. Definition and conventions:
+// docs/RENDERING_CONTRACT.md section 3. Directions are local, with the shading normal at +z.
+#ifndef SORA_SHARED_BRDF_H
+#define SORA_SHARED_BRDF_H
+
+#include "sora/shared/sampling.h"
+
+namespace sora {
+
+struct Material {
+    Vec3 base_color;
+    float roughness;
+    Vec3 emission;
+    float metallic;
+    float specular;
+    float ior;
+    float pad0, pad1;
+};
+static_assert(sizeof(Material) == 48, "Material layout");
+
+struct BrdfEval {
+    Vec3 f;     // BRDF value, without the cosine
+    float pdf;  // solid-angle density of sample_brdf() for this direction
+};
+
+struct BrdfSample {
+    Vec3 wi;
+    Vec3 weight;  // f * cos / pdf
+    float pdf;    // zero when the sample is invalid
+};
+
+SORA_HD float ggx_alpha(float roughness) { return f_max(roughness * roughness, 0.002f); }
+
+SORA_HD float schlick_weight(float cosine) {
+    float m = f_clamp(1.0f - cosine, 0.0f, 1.0f);
+    float m2 = m * m;
+    return m2 * m2 * m;
+}
+
+SORA_HD float fresnel_dielectric(Material m, float cosine) {
+    float r = (m.ior - 1.0f) / (m.ior + 1.0f);
+    float r0 = r * r;
+    return m.specular * (r0 + (1.0f - r0) * schlick_weight(cosine));
+}
+
+SORA_HD Vec3 fresnel_specular(Material m, float cosine) {
+    Vec3 conductor = m.base_color + (vec3(1.0f) - m.base_color) * schlick_weight(cosine);
+    return lerp(vec3(fresnel_dielectric(m, cosine)), conductor, m.metallic);
+}
+
+// GGX normal distribution (Walter et al. 2007). (1 - z^2) comes from x and y so that it keeps
+// its precision for narrow lobes.
+SORA_HD float ggx_d(Vec3 h, float alpha) {
+    if (h.z <= 0.0f) return 0.0f;
+    float a2 = alpha * alpha;
+    float d = h.x * h.x + h.y * h.y + a2 * h.z * h.z;
+    return a2 * kInvPi / (d * d);
+}
+
+// Smith Lambda for GGX (Heitz 2014).
+SORA_HD float ggx_lambda(Vec3 w, float alpha) {
+    float c2 = w.z * w.z;
+    float t2 = (w.x * w.x + w.y * w.y) / c2;
+    return 0.5f * (f_sqrt(1.0f + alpha * alpha * t2) - 1.0f);
+}
+
+// Visible-normal sampling (Heitz 2018, "Sampling the GGX Distribution of Visible Normals").
+SORA_HD Vec3 sample_ggx_vndf(Vec3 wo, float alpha, Sample2 u) {
+    Vec3 vh = normalize(vec3(alpha * wo.x, alpha * wo.y, wo.z));
+    float len2 = vh.x * vh.x + vh.y * vh.y;
+    Vec3 t1 = len2 > 0.0f ? vec3(-vh.y, vh.x, 0.0f) / f_sqrt(len2) : vec3(1.0f, 0.0f, 0.0f);
+    Vec3 t2 = cross(vh, t1);
+    float r = f_sqrt(u.x);
+    float phi = 2.0f * kPi * u.y;
+    float p1 = r * f_cos(phi);
+    float p2 = r * f_sin(phi);
+    float s = 0.5f * (1.0f + vh.z);
+    p2 = (1.0f - s) * f_sqrt(f_max(0.0f, 1.0f - p1 * p1)) + s * p2;
+    Vec3 nh = t1 * p1 + t2 * p2 + vh * f_sqrt(f_max(0.0f, 1.0f - p1 * p1 - p2 * p2));
+    return normalize(vec3(alpha * nh.x, alpha * nh.y, f_max(1e-6f, nh.z)));
+}
+
+// Probability of choosing the specular lobe, from the two lobes' approximate albedos.
+SORA_HD float specular_probability(Material m, float cos_o) {
+    float spec = luminance(fresnel_specular(m, cos_o));
+    float diff = (1.0f - m.metallic) * luminance(m.base_color) *
+                 (1.0f - fresnel_dielectric(m, cos_o));
+    if (spec <= 0.0f) return 0.0f;
+    if (diff <= 0.0f) return 1.0f;
+    return f_clamp(spec / (spec + diff), 0.1f, 0.9f);
+}
+
+SORA_HD BrdfEval eval_brdf(Material m, Vec3 wo, Vec3 wi) {
+    BrdfEval r;
+    r.f = vec3(0.0f);
+    r.pdf = 0.0f;
+    if (wo.z <= 0.0f || wi.z <= 0.0f) return r;
+
+    float p_spec = specular_probability(m, wo.z);
+    if (m.metallic < 1.0f) {
+        float t = (1.0f - m.metallic) * (1.0f - fresnel_dielectric(m, wi.z)) *
+                  (1.0f - fresnel_dielectric(m, wo.z));
+        r.f = m.base_color * (kInvPi * t);
+        r.pdf = (1.0f - p_spec) * wi.z * kInvPi;
+    }
+    if (p_spec > 0.0f) {
+        float alpha = ggx_alpha(m.roughness);
+        Vec3 h = normalize(wo + wi);
+        float d = ggx_d(h, alpha);
+        float lambda_o = ggx_lambda(wo, alpha);
+        float g2 = 1.0f / (1.0f + lambda_o + ggx_lambda(wi, alpha));
+        r.f = r.f + fresnel_specular(m, dot(wo, h)) * (d * g2 / (4.0f * wo.z * wi.z));
+        // D_v(h) / (4 wo.h) = G1(wo) D(h) / (4 cos_o)
+        r.pdf += p_spec * d / ((1.0f + lambda_o) * 4.0f * wo.z);
+    }
+    return r;
+}
+
+SORA_HD BrdfSample sample_brdf(Material m, Vec3 wo, float u_lobe, Sample2 u) {
+    BrdfSample s;
+    s.wi = vec3(0.0f, 0.0f, 1.0f);
+    s.weight = vec3(0.0f);
+    s.pdf = 0.0f;
+    if (wo.z <= 0.0f) return s;
+    if (u_lobe < specular_probability(m, wo.z)) {
+        Vec3 h = sample_ggx_vndf(wo, ggx_alpha(m.roughness), u);
+        s.wi = normalize(h * (2.0f * dot(wo, h)) - wo);
+    } else {
+        s.wi = sample_cosine_hemisphere(u);
+    }
+    if (s.wi.z <= 0.0f) return s;
+    BrdfEval e = eval_brdf(m, wo, s.wi);
+    if (e.pdf <= 0.0f) return s;
+    s.pdf = e.pdf;
+    s.weight = e.f * (s.wi.z / e.pdf);
+    return s;
+}
+
+}  // namespace sora
+
+#endif

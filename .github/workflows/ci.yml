@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-shared-headers:
+    # Compile-only: proves the shared numeric headers are valid CUDA device code without a GPU or
+    # the CUDA toolkit. The render tests need a ray-tracing capable Mac; run ctest there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile shared headers as CUDA
+        run: >
+          clang++ -x cuda -std=c++20 -nogpuinc -nogpulib --cuda-device-only
+          -Wall -Wextra -Werror -fsyntax-only -I include tests/shared_headers.cu
+      - name: Oracle independence
+        run: cmake -DORACLE_DIR=tests/oracle -P tests/check_oracle_independence.cmake

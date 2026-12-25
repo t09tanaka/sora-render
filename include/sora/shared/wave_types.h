@@ -1,0 +1,110 @@
+// Plain-data records exchanged between wavefront stages. Values only: which buffer a record
+// lives in is the backend's business. Sizes are locked because they are an ABI between the
+// host compiler and the shader compilers.
+#ifndef SORA_SHARED_WAVE_TYPES_H
+#define SORA_SHARED_WAVE_TYPES_H
+
+#include "sora/shared/brdf.h"
+
+namespace sora {
+
+SORA_CONSTANT u32 kMaxWaveRays = 1048576u;
+SORA_CONSTANT u32 kNoHit = 0xffffffffu;
+SORA_CONSTANT u32 kNoLight = 0xffffffffu;
+
+// Sample dimensions, one per 2D decision. Bounce k uses kDimBounce + k * kDimsPerBounce + i.
+SORA_CONSTANT u32 kDimFilm = 0u;
+SORA_CONSTANT u32 kDimTime = 1u;
+SORA_CONSTANT u32 kDimBounce = 2u;
+SORA_CONSTANT u32 kDimsPerBounce = 3u;
+SORA_CONSTANT u32 kDimBsdf = 0u;
+SORA_CONSTANT u32 kDimLobeAndRoulette = 1u;
+SORA_CONSTANT u32 kDimLight = 2u;
+
+SORA_CONSTANT u32 kRouletteStart = 3u;
+
+struct RayItem {
+    Vec3 origin;
+    float t_max;
+    Vec3 direction;
+    u32 path_id;
+};
+static_assert(sizeof(RayItem) == 32, "RayItem layout");
+
+struct HitItem {
+    float distance;
+    u32 instance;  // kNoHit on a miss
+    u32 primitive;
+    float b1, b2;
+};
+static_assert(sizeof(HitItem) == 20, "HitItem layout");
+
+struct ShadowRayItem {
+    Vec3 origin;
+    float t_max;
+    Vec3 direction;
+    float shutter_t;
+    Vec3 radiance;  // contribution if the light is visible, FP32
+    u32 path_id;
+    u32 light;
+    u32 pad0, pad1, pad2;
+};
+static_assert(sizeof(ShadowRayItem) == 64, "ShadowRayItem layout");
+
+// One emissive triangle. `pick_pdf` is the discrete probability of choosing it.
+struct LightItem {
+    u32 instance;
+    u32 primitive;
+    float pick_pdf;
+    float cdf;  // inclusive upper bound
+};
+static_assert(sizeof(LightItem) == 16, "LightItem layout");
+
+struct FrameParams {
+    CameraBasis camera;
+    Vec3 environment;
+    float exposure_scale;
+    u32 width, height;
+    u32 seed, sampler;
+    u32 max_bounces;
+    u32 light_count;
+    u32 total_spp;
+    u32 pad0;
+};
+static_assert(sizeof(FrameParams) == 96, "FrameParams layout");
+
+// One batch: `pixel_count * sample_count` paths, path_id = pixel * sample_count + sample.
+struct WaveParams {
+    u32 first_pixel, pixel_count;
+    u32 first_sample, sample_count;
+};
+static_assert(sizeof(WaveParams) == 16, "WaveParams layout");
+
+SORA_HD u32 wave_pixel(WaveParams w, u32 path_id) { return w.first_pixel + path_id / w.sample_count; }
+SORA_HD u32 wave_sample(WaveParams w, u32 path_id) { return w.first_sample + path_id % w.sample_count; }
+
+struct SurfaceNormals {
+    Vec3 geometric;
+    Vec3 shading;
+    bool front;
+};
+
+// Orients both normals towards the viewer (contract section 1).
+SORA_HD SurfaceNormals orient_normals(Vec3 ng, Vec3 ns, Vec3 wo) {
+    SurfaceNormals r;
+    r.front = dot(ng, wo) > 0.0f;
+    r.geometric = r.front ? ng : -ng;
+    r.shading = dot(ns, r.geometric) < 0.0f ? -ns : ns;
+    if (dot(r.shading, wo) <= 0.0f) r.shading = r.geometric;
+    return r;
+}
+
+// Unbiased survival probability; depth counts scattering events so far.
+SORA_HD float roulette_survival(Vec3 throughput, u32 depth) {
+    if (depth < kRouletteStart) return 1.0f;
+    return f_clamp(max_component(throughput), 0.05f, 1.0f);
+}
+
+}  // namespace sora
+
+#endif

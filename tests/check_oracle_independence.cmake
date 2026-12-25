@@ -1,0 +1,10 @@
+# The oracle may include its own header and the standard library, nothing else.
+file(GLOB files ${ORACLE_DIR}/*)
+foreach(file IN LISTS files)
+  file(STRINGS ${file} includes REGEX "^[ \t]*#[ \t]*(include|import)")
+  foreach(line IN LISTS includes)
+    if(NOT line MATCHES "#include (\"oracle\\.hpp\"|<[a-z_]+>)")
+      message(FATAL_ERROR "oracle must stay independent of the engine: ${file}: ${line}")
+    endif()
+  endforeach()
+endforeach()

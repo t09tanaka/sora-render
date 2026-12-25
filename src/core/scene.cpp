@@ -1,0 +1,262 @@
+#include "core/scene.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace sora::scene {
+
+namespace {
+
+template <class T>
+T& require(std::vector<Slot<T>>& slots, std::uint32_t index, std::uint32_t generation, const char* what) {
+    if (index >= slots.size() || slots[index].generation != generation || !slots[index].value)
+        throw std::invalid_argument(std::string("stale or unknown handle: ") + what);
+    return *slots[index].value;
+}
+
+// Slot for a reserved handle, growing the table on first use.
+template <class T>
+Slot<T>& slot_for(std::vector<Slot<T>>& slots, std::uint32_t index, std::uint32_t generation,
+                  std::uint32_t reserved, const char* what) {
+    if (index >= reserved) throw std::invalid_argument(std::string("handle was never reserved: ") + what);
+    if (index >= slots.size()) slots.resize(index + 1);
+    if (slots[index].generation != generation)
+        throw std::invalid_argument(std::string("stale handle: ") + what);
+    return slots[index];
+}
+
+bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+void validate(const Mesh& mesh) {
+    if (mesh.positions.empty() || mesh.indices.empty() || mesh.indices.size() % 3 != 0)
+        throw std::invalid_argument("mesh needs positions and a multiple of three indices");
+    if (!mesh.normals.empty() && mesh.normals.size() != mesh.positions.size())
+        throw std::invalid_argument("mesh normals must be empty or match positions");
+    if (!std::all_of(mesh.positions.begin(), mesh.positions.end(), finite) ||
+        !std::all_of(mesh.normals.begin(), mesh.normals.end(), finite))
+        throw std::invalid_argument("mesh contains non-finite values");
+    for (auto i : mesh.indices)
+        if (i >= mesh.positions.size()) throw std::invalid_argument("mesh index out of range");
+}
+
+void validate(const MotionTransform& m) {
+    for (const Affine& a : {m.open, m.close})
+        if (!finite(a.c0) || !finite(a.c1) || !finite(a.c2) || !finite(a.t))
+            throw std::invalid_argument("transform contains non-finite values");
+}
+
+template <class... F>
+struct Overloaded : F... {
+    using F::operator()...;
+};
+
+}  // namespace
+
+MaterialDesc make_material(Vec3 base_color, float roughness, float metallic, float specular, float ior) {
+    MaterialDesc m{};
+    m.base_color = base_color;
+    m.roughness = roughness;
+    m.metallic = metallic;
+    m.specular = specular;
+    m.ior = ior;
+    return m;
+}
+
+MaterialDesc make_emitter(Vec3 radiance) {
+    MaterialDesc m = make_material(vec3(0.0f), 1.0f, 0.0f, 0.0f);
+    m.emission = radiance;
+    return m;
+}
+
+Affine identity() { return {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 0}}; }
+Affine translation(Vec3 t) {
+    Affine m = identity();
+    m.t = t;
+    return m;
+}
+Affine scaling(Vec3 s) { return {{s.x, 0, 0}, {0, s.y, 0}, {0, 0, s.z}, {0, 0, 0}}; }
+Affine rotation_x(float a) {
+    const float c = std::cos(a), s = std::sin(a);
+    return {{1, 0, 0}, {0, c, s}, {0, -s, c}, {0, 0, 0}};
+}
+Affine rotation_y(float a) {
+    const float c = std::cos(a), s = std::sin(a);
+    return {{c, 0, -s}, {0, 1, 0}, {s, 0, c}, {0, 0, 0}};
+}
+Affine operator*(const Affine& a, const Affine& b) {
+    return {transform_vector(a, b.c0), transform_vector(a, b.c1), transform_vector(a, b.c2),
+            transform_point(a, b.t)};
+}
+MotionTransform still(const Affine& m) { return {m, m}; }
+
+CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_t height) {
+    const Vec3 forward = normalize(camera.target - camera.position);
+    const Vec3 right = normalize(cross(forward, camera.up));
+    const Vec3 up = cross(right, forward);
+    const float tan_half = std::tan(camera.vfov_deg * kPi / 360.0f);
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    return {camera.position, forward, right * (tan_half * aspect), up * tan_half};
+}
+
+SceneDelta& SceneDelta::set_mesh(Handle<Mesh> h, Mesh mesh) {
+    ops_.push_back(SetMesh{h, std::make_shared<const Mesh>(std::move(mesh))});
+    return *this;
+}
+SceneDelta& SceneDelta::set_material(Handle<MaterialDesc> h, MaterialDesc material) {
+    ops_.push_back(SetMaterial{h, material});
+    return *this;
+}
+SceneDelta& SceneDelta::set_instance(Handle<Instance> h, Instance instance) {
+    ops_.push_back(SetInstance{h, instance});
+    return *this;
+}
+SceneDelta& SceneDelta::set_points(Handle<Mesh> h, std::vector<Vec3> positions, std::vector<Vec3> normals) {
+    ops_.push_back(SetPoints{h, std::move(positions), std::move(normals)});
+    return *this;
+}
+SceneDelta& SceneDelta::set_transform(Handle<Instance> h, MotionTransform transform) {
+    ops_.push_back(SetTransform{h, transform});
+    return *this;
+}
+SceneDelta& SceneDelta::set_visible(Handle<Instance> h, bool visible) {
+    ops_.push_back(SetVisible{h, visible});
+    return *this;
+}
+SceneDelta& SceneDelta::remove_instance(Handle<Instance> h) {
+    ops_.push_back(RemoveInstance{h});
+    return *this;
+}
+SceneDelta& SceneDelta::remove_mesh(Handle<Mesh> h) {
+    ops_.push_back(RemoveMesh{h});
+    return *this;
+}
+SceneDelta& SceneDelta::set_camera(Camera camera) {
+    ops_.push_back(SetCamera{camera});
+    return *this;
+}
+SceneDelta& SceneDelta::set_environment(Vec3 radiance) {
+    ops_.push_back(SetEnvironment{radiance});
+    return *this;
+}
+
+SceneSession::SceneSession() { current_.state = std::make_shared<const SceneState>(); }
+
+Handle<Mesh> SceneSession::reserve_mesh() { return {reserved_meshes_++, 1}; }
+Handle<MaterialDesc> SceneSession::reserve_material() { return {reserved_materials_++, 1}; }
+Handle<Instance> SceneSession::reserve_instance() { return {reserved_instances_++, 1}; }
+
+Snapshot SceneSession::commit(const SceneDelta& delta) {
+    // Work on a copy (mesh data is shared, not copied) and publish it only if every edit is valid.
+    auto next = std::make_shared<SceneState>(*current_.state);
+    DirtyBits dirty = DirtyBits::None;
+    std::uint64_t version = next_version_;
+
+    for (const auto& op : delta.ops_) {
+        std::visit(
+            Overloaded{
+                [&](const SceneDelta::SetMesh& e) {
+                    validate(*e.value);
+                    slot_for(next->meshes, e.h.index, e.h.generation, reserved_meshes_, "mesh").value =
+                        MeshState{e.value, version, version};
+                    ++version;
+                    dirty |= DirtyBits::Topology | DirtyBits::Points;
+                },
+                [&](const SceneDelta::SetMaterial& e) {
+                    slot_for(next->materials, e.h.index, e.h.generation, reserved_materials_, "material").value =
+                        e.value;
+                    dirty |= DirtyBits::Material;
+                },
+                [&](const SceneDelta::SetInstance& e) {
+                    validate(e.value.transform);
+                    slot_for(next->instances, e.h.index, e.h.generation, reserved_instances_, "instance").value =
+                        e.value;
+                    dirty |= DirtyBits::Transform | DirtyBits::Material | DirtyBits::Visibility;
+                },
+                [&](const SceneDelta::SetPoints& e) {
+                    MeshState& m = require(next->meshes, e.h.index, e.h.generation, "mesh");
+                    auto mesh = std::make_shared<Mesh>(*m.data);
+                    if (e.positions.size() != mesh->positions.size())
+                        throw std::invalid_argument("set_points must keep the vertex count");
+                    mesh->positions = e.positions;
+                    mesh->normals = e.normals;
+                    validate(*mesh);
+                    m.data = std::move(mesh);
+                    m.points_version = version++;
+                    dirty |= DirtyBits::Points;
+                },
+                [&](const SceneDelta::SetTransform& e) {
+                    validate(e.value);
+                    require(next->instances, e.h.index, e.h.generation, "instance").transform = e.value;
+                    dirty |= DirtyBits::Transform;
+                },
+                [&](const SceneDelta::SetVisible& e) {
+                    require(next->instances, e.h.index, e.h.generation, "instance").visible = e.value;
+                    dirty |= DirtyBits::Visibility;
+                },
+                [&](const SceneDelta::RemoveInstance& e) {
+                    require(next->instances, e.h.index, e.h.generation, "instance");
+                    next->instances[e.h.index].value.reset();
+                    ++next->instances[e.h.index].generation;
+                    dirty |= DirtyBits::Visibility;
+                },
+                [&](const SceneDelta::RemoveMesh& e) {
+                    require(next->meshes, e.h.index, e.h.generation, "mesh");
+                    next->meshes[e.h.index].value.reset();
+                    ++next->meshes[e.h.index].generation;
+                    dirty |= DirtyBits::Topology;
+                },
+                [&](const SceneDelta::SetCamera& e) { next->camera = e.value; },
+                [&](const SceneDelta::SetEnvironment& e) { next->environment = e.value; },
+            },
+            op);
+    }
+    for (const auto& slot : next->instances) {
+        if (!slot.value) continue;
+        require(next->meshes, slot.value->mesh.index, slot.value->mesh.generation, "mesh used by an instance");
+        require(next->materials, slot.value->material.index, slot.value->material.generation,
+                "material used by an instance");
+    }
+
+    next_version_ = version;
+    current_ = {std::move(next), current_.revision + 1, dirty};
+    return current_;
+}
+
+DrawList build_draw_list(const SceneState& state) {
+    DrawList list;
+    std::vector<double> weights;
+    for (const auto& slot : state.instances) {
+        if (!slot.value || !slot.value->visible) continue;
+        const Instance& in = *slot.value;
+        DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform};
+        const Vec3 emission = state.materials[in.material.index].value->emission;
+        if (!is_black(emission)) {
+            const Mesh& mesh = *state.meshes[in.mesh.index].value->data;
+            // Picking probabilities use the mid-shutter area. The area density itself is computed
+            // at each path's own time, so moving lights stay unbiased.
+            const Affine mid = lerp(in.transform.open, in.transform.close, 0.5f);
+            d.first_light = static_cast<std::uint32_t>(list.lights.size());
+            for (std::uint32_t p = 0; p * 3 < mesh.indices.size(); ++p) {
+                const Vec3 a = transform_point(mid, mesh.positions[mesh.indices[p * 3]]);
+                const Vec3 b = transform_point(mid, mesh.positions[mesh.indices[p * 3 + 1]]);
+                const Vec3 c = transform_point(mid, mesh.positions[mesh.indices[p * 3 + 2]]);
+                const double area = 0.5 * length(cross(b - a, c - a));
+                list.lights.push_back({static_cast<std::uint32_t>(list.instances.size()), p, 0.0f, 0.0f});
+                weights.push_back(std::max(area, 1e-12) * luminance(emission));
+            }
+        }
+        list.instances.push_back(d);
+    }
+    double total = 0.0, running = 0.0;
+    for (double w : weights) total += w;
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        running += weights[i];
+        list.lights[i].pick_pdf = static_cast<float>(weights[i] / total);
+        list.lights[i].cdf = static_cast<float>(running / total);
+    }
+    if (!list.lights.empty()) list.lights.back().cdf = 1.0f;
+    return list;
+}
+
+}  // namespace sora::scene
