@@ -48,7 +48,7 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
         }
         if ((f.flags & kFastDenoise) != 0u) {
             const bool known = (taps & kAllTaps) != 0u;
-            wanted = known ? float(r.previous_needed[nearest_tap(f, track.x, track.y, taps & kAllTaps)])
+            wanted = known ? float(metal::abs(r.previous_needed[nearest_tap(f, track.x, track.y, taps & kAllTaps)]))
                            : float(f.fresh_samples);
             if (!scatters(r.materials[s.material])) wanted = 0.0f;
         }
@@ -453,7 +453,7 @@ static bool cached_light(constant FastParams& f, constant FastBindings& r, Surfa
     const Vec3 at = f.previous_camera.position + view_position(f.previous_camera, f, q, seen.depth);
     if (!on_same_plane(s.position, s.ng, at, film.depth, 0.01f) || dot(unpack_normal(seen.shading_normal), s.ns) < 0.9f)
         return false;
-    light = from_half(metal::half3(r.previous_light[pixel].xyz), 1.0f / f.signal_scale);
+    light = from_half(metal::half3(r.previous_signals[pixel].diffuse.xyz), 1.0f / f.signal_scale);
     return true;
 }
 

@@ -120,20 +120,33 @@ void reflections_move_as_in_a_mirror() {
 // --- Noise ------------------------------------------------------------------------------------------
 
 // The predicted variance is the true one of the cascade of wavelet passes. That is computed here from the
-// filter kernel itself, on white noise, one dimension at a time.
+// filter kernel itself, on white noise.
 void variance_is_propagated() {
-    const double line[] = {0.25, 0.5, 0.25}, squares = 0.375 * 0.375;  // sum of w^2 over one pass of 3 x 3 pixels
-    std::vector<double> kernel = {1};
+    constexpr int kSize = 31;  // pixels along one side that all four passes reach together
+    std::vector<double> kernel(kSize * kSize, 0.0);
+    kernel[kSize / 2 * kSize + kSize / 2] = 1;
     double truth = 1, predicted = 1;
-    for (u32 pass = 0; pass < 5; ++pass) {
-        const std::size_t step = std::size_t{1} << pass;
-        std::vector<double> wider(kernel.size() + 2 * step, 0.0);
-        for (std::size_t i = 0; i < kernel.size(); ++i)
-            for (std::size_t k = 0; k < 3; ++k) wider[i + k * step] += kernel[i] * line[k];
+    for (u32 pass = 0; pass < 4; ++pass) {
+        const int step = 1 << pass;
+        std::vector<double> wider(kernel.size(), 0.0);
+        double squares = 0, total = 0;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int off = std::abs(dx) + std::abs(dy);  // 0 in the middle, 2 at the corners
+                const double w = off == 0 ? 0.25 : pass_is_wide(pass) ? (off == 2 ? 0.1875 : 0.0) : off == 2 ? 0.0625 : 0.125;
+                squares += w * w;
+                total += w;
+                for (int y = 0; y < kSize; ++y)
+                    for (int x = 0; x < kSize; ++x) {
+                        const int qx = x + dx * step, qy = y + dy * step;
+                        if (w > 0 && qx >= 0 && qy >= 0 && qx < kSize && qy < kSize)
+                            wider[qy * kSize + qx] += kernel[y * kSize + x] * w;
+                    }
+            }
+        CHECK(std::abs(total - 1) < 1e-12);
         kernel = wider;
         double energy = 0;
         for (double w : kernel) energy += w * w;
-        energy *= energy;  // both dimensions
         const double factor = energy / (truth * squares);
         predicted = variance_of_mean(1, static_cast<float>(squares), static_cast<float>(predicted),
                                      static_cast<float>(squares * predicted), pass_correlation(pass));
@@ -156,7 +169,7 @@ void variance_is_propagated() {
         }
         const float independent = variance_of_mean(total, sum2, sum_wv, sum_w2v, 0);
         CHECK(std::abs(independent - sum_w2v / (total * total)) < 1e-6f);
-        for (u32 pass = 1; pass < 5; ++pass) {
+        for (u32 pass = 1; pass < 4; ++pass) {
             const float v = variance_of_mean(total, sum2, sum_wv, sum_w2v, pass_correlation(pass));
             CHECK(v >= independent && v <= most * 1.0001f);
         }

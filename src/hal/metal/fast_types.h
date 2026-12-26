@@ -266,7 +266,9 @@ SORA_CONSTANT float kStepDeviations = 1.0f;
 SORA_CONSTANT float kLagWeight = 2.0f;
 
 // Edge-stopping functions of the wavelet filter.
+SORA_CONSTANT u32 kFinalSignal = 1u;  // buffer that holds the filtered signals in the end, the unfiltered ones are in 0
 SORA_CONSTANT u32 kWaveletPasses = 4u;
+static_assert(kWaveletPasses % 2u == 0u, "the last pass has to write kFinalSignal");
 SORA_CONSTANT float kColorEdge = 1.75f;  // colour difference, in standard deviations of the noise
 SORA_CONSTANT float kNormalPower = 64.0f;
 SORA_CONSTANT float kPlaneTolerance = 0.005f;  // distance from the tangent plane, relative to the depth
@@ -403,16 +405,13 @@ struct FastBindings {
     SORA_GPU_POINTER(Nearness) previous_nearness;
     SORA_GPU_BUFFER(TileChange) tiles;
     SORA_GPU_BUFFER(HistoryLimit) history_limits;
-    // Filtered diffuse light, for paths of the next frame that end here. In w: one if the 3 x 3 pixels around show a
-    // single surface, else zero.
-    SORA_GPU_BUFFER(Half4) light;
-    SORA_GPU_POINTER(Half4) previous_light;
-    SORA_GPU_BUFFER(Half) needed;  // samples that each pixel could still use, for the next frame
+    SORA_GPU_POINTER(FilteredSignal) previous_signals;  // paths may end on what the previous frame shows
+    SORA_GPU_BUFFER(Half) needed;  // see pack_needed(), for the next frame
     SORA_GPU_POINTER(Half) previous_needed;
 
     SORA_GPU_BUFFER(FilterGuide) guides;
     SORA_GPU_BUFFER(u32) lobes;  // two unorm16: roughness, and the size of a reflection's own blur, see kMaxLobe
-    SORA_GPU_BUFFER(FilteredSignal) signals[2];
+    SORA_GPU_BUFFER(FilteredSignal) signals[2];  // the second one is kept for the next frame
     SORA_GPU_BUFFER(Half2) deviations[2];  // of both signals: root of the variance summed over RGB
     SORA_GPU_BUFFER(Half2) samples;        // of both signals: how many a pixel stands for in the filter
 

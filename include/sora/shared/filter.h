@@ -102,14 +102,19 @@ SORA_HD float chain_distance2(Vec3 mean, float split) {
     return f_max(d2, 0.0f);
 }
 
-// One pass of the wavelet filter averages 3 x 3 pixels with weights of 1/4, 1/8 and 1/16. Were the noise
-// of its input independent, that would reduce the variance to the sum of w^2 v. It is not after the first
-// pass: neighbours have averaged some of the same pixels. What this adds, as a share of the variance that
+// The wavelet filter has four passes, whose pixels are 1, 2, 4 and 8 apart. The first two average 3 x 3 pixels with
+// weights of 1/4, 1/8 and 1/16, the wide ones only the pixel, 1/4, and the four across its corners, 3/16 each. Those
+// lie between the pixels that the pass before has averaged, so that this leaves no more noise than all nine would, and
+// distant pixels are what costs time.
+//
+// Were the noise of its input independent, a pass would reduce the variance to the sum of w^2 v. It is not after the
+// first pass: neighbours have averaged some of the same pixels. What this adds, as a share of the variance that
 // pixels with full correlation would keep, follows from the filter alone where all weights are open; the
-// true variance there is 1.4938, 1.6979, 1.7572 and 1.7726 times the sum of w^2 v in passes two to five.
+// true variance there is 1.4938, 1.0954 and 1.3319 times the sum of w^2 v in passes two to four.
+SORA_HD bool pass_is_wide(u32 pass) { return pass >= 2u; }
 SORA_HD float pass_correlation(u32 pass) {
-    float excess = pass == 0u ? 0.0f : pass == 1u ? 0.4938f : pass == 2u ? 0.6979f : pass == 3u ? 0.7572f : 0.7726f;
-    return excess * (9.0f / 55.0f);
+    float excess = pass == 0u ? 0.0f : pass == 1u ? 0.4938f : pass == 2u ? 0.0954f : 0.3319f;
+    return excess * (pass_is_wide(pass) ? 13.0f / 51.0f : 9.0f / 55.0f);
 }
 // Variance of a weighted mean: `total` is the sum of the weights w, `squares` that of w^2, and `sum_wv` and
 // `sum_w2v` are those of w v and w^2 v, v being the variances of the pixels.

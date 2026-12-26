@@ -55,6 +55,12 @@ static Vec3 from_half(metal::half3 v, float scale) {
     return vec3(float(v.x) * scale, float(v.y) * scale, float(v.z) * scale);
 }
 
+// Samples that a pixel could still use. The sign tells whether the 3 x 3 pixels around show a single surface.
+static half pack_needed(float samples, bool one_surface) {
+    return as_type<half>(metal::ushort(as_type<metal::ushort>(half(samples)) | (one_surface ? 0u : 0x8000u)));
+}
+static bool shows_one_surface(half needed) { return (as_type<metal::ushort>(needed) & 0x8000u) == 0u; }
+
 // --- Rays -----------------------------------------------------------------------------------------
 
 static RayHit trace_closest(Tlas tlas, Vec3 origin, Vec3 direction, float t) {

@@ -18,12 +18,12 @@ enum Stage { kSurfaces, kReservoirs, kPaths, kFilter, kPresent, kStageCount };
 enum Kernel {
     kGbuffer, kMarkLights, kReservoir, kPreparePaths, kTopUp, kPrepareExtra, kScatter, kScatterExtra,
     kPrepareBounce, kTrace, kBounce, kDirect, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
-    kWavelet, kResolve, kPrepareEdges, kEdges, kKernelCount
+    kWavelet, kWaveletWide, kResolve, kPrepareEdges, kEdges, kKernelCount
 };
 constexpr const char* kKernelNames[] = {
     "gbuffer", "mark_lights", "reservoirs", "prepare_paths", "top_up", "prepare_extra", "scatter", "scatter_extra",
     "prepare_bounce", "trace", "bounce", "direct", "shadow", "finish", "collect", "change", "history_limit", "temporal",
-    "variance", "wavelet", "resolve", "prepare_edges", "edges"};
+    "variance", "wavelet", "wavelet_wide", "resolve", "prepare_edges", "edges"};
 static_assert(std::size(kKernelNames) == kKernelCount);
 
 static_assert(offsetof(FastCounters, shadow_count) == kShadowCount * 4 &&
@@ -178,12 +178,12 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     // combinations fail immediately instead of exhausting system wired memory.
     const std::uint64_t per_frame_bytes =
         n * (sizeof(SurfacePoint) + layers * sizeof(PackedReservoir) + sizeof(Half2) + 2ULL * sizeof(History) +
-             sizeof(HistoryCounts) + sizeof(Nearness) + sizeof(Half4) + sizeof(Half));
+             sizeof(HistoryCounts) + sizeof(Nearness) + sizeof(FilteredSignal) + sizeof(Half));
     const std::uint64_t per_slot_bytes = sizeof(PathSlot) + sizeof(PathName) + 2ULL * sizeof(PathRay) +
                                          sizeof(RayHit) + sizeof(ShadowRay) + sizeof(DirectRay);
     const std::uint64_t fixed_pixel_bytes =
         n * (sizeof(Track) + sizeof(SlotRange) + sizeof(ChainMeans) + sizeof(Nearness) + sizeof(FilterGuide) +
-             sizeof(u32) + 2ULL * sizeof(FilteredSignal) + 2ULL * sizeof(Half2) + sizeof(Half2) + 2ULL * sizeof(u32)) +
+             sizeof(u32) + sizeof(FilteredSignal) + 2ULL * sizeof(Half2) + sizeof(Half2) + 2ULL * sizeof(u32)) +
         std::uint64_t{most_tiles} * (sizeof(TileChange) + sizeof(HistoryLimit));
     const std::uint64_t planned_bytes = 2ULL * per_frame_bytes + slots * per_slot_bytes + fixed_pixel_bytes;
     context_.check_budget(planned_bytes, "FastRenderer");
@@ -206,7 +206,7 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
         make(f.specular_history, n * sizeof(History));
         make(f.counts, n * sizeof(HistoryCounts));
         make(f.nearness, n * sizeof(Nearness));
-        make(f.light, n * sizeof(Half4));
+        make(f.signals, n * sizeof(FilteredSignal));
         make(f.needed, n * sizeof(Half));
     }
     make(tracks_, n * sizeof(Track));
@@ -223,7 +223,7 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     make(history_limits_, most_tiles * sizeof(HistoryLimit));
     make(guides_, n * sizeof(FilterGuide));
     make(lobes_, n * sizeof(u32));
-    for (auto& signal : signals_) make(signal, n * sizeof(FilteredSignal));
+    make(scratch_signals_, n * sizeof(FilteredSignal));
     for (auto& deviation : deviations_) make(deviation, n * sizeof(Half2));
     make(samples_, n * sizeof(Half2));
     make(edges_, n * sizeof(u32));
@@ -323,16 +323,14 @@ void FastRenderer::bind(const MetalScene& scene) {
     b.previous_nearness = before.nearness.gpuAddress;
     b.tiles = tiles_.gpuAddress;
     b.history_limits = history_limits_.gpuAddress;
-    b.light = now.light.gpuAddress;
-    b.previous_light = before.light.gpuAddress;
+    b.previous_signals = before.signals.gpuAddress;
     b.needed = now.needed.gpuAddress;
     b.previous_needed = before.needed.gpuAddress;
     b.guides = guides_.gpuAddress;
     b.lobes = lobes_.gpuAddress;
-    for (int i : {0, 1}) {
-        b.signals[i] = signals_[i].gpuAddress;
-        b.deviations[i] = deviations_[i].gpuAddress;
-    }
+    b.signals[kFinalSignal ^ 1u] = scratch_signals_.gpuAddress;
+    b.signals[kFinalSignal] = now.signals.gpuAddress;
+    for (int i : {0, 1}) b.deviations[i] = deviations_[i].gpuAddress;
     b.samples = samples_.gpuAddress;
     b.edges = edges_.gpuAddress;
     b.marks = marks_.gpuAddress;
@@ -473,7 +471,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
             pass.step = 1u << i;
             pass.correlation = pass_correlation(i);
             gpu.set(pass);
-            gpu.run(kWavelet, screen);
+            gpu.run(pass_is_wide(i) ? kWaveletWide : kWavelet, screen);
             gpu.wait();
             pass.source ^= 1u;
         }

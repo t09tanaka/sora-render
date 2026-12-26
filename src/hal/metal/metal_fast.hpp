@@ -20,7 +20,7 @@ public:
 private:
     // Buffers that survive from one frame to the next, in pairs that swap roles.
     struct Frame {
-        id<MTLBuffer> surfaces, reservoirs, direct, diffuse_history, specular_history, counts, nearness, light, needed;
+        id<MTLBuffer> surfaces, reservoirs, direct, diffuse_history, specular_history, counts, nearness, signals, needed;
     };
 
     // Changes nothing if it throws.
@@ -37,7 +37,7 @@ private:
     id<MTLBuffer> params_, bindings_, counters_;
     id<MTLBuffer> tracks_;
     id<MTLBuffer> slots_, names_, extra_ranges_, rays_[2], hits_, shadow_rays_, direct_rays_, means_, sum_nearness_;
-    id<MTLBuffer> tiles_, history_limits_, guides_, lobes_, signals_[2], deviations_[2], samples_, edges_, marks_, linear_;
+    id<MTLBuffer> tiles_, history_limits_, guides_, lobes_, scratch_signals_, deviations_[2], samples_, edges_, marks_, linear_;
     std::vector<id<MTLResource>> resources_;  // all of the above
     std::uint32_t pixels_ = 0, tile_count_ = 0, layers_ = 0;  // what the buffers have room for
     std::uint64_t slot_count_ = 0;

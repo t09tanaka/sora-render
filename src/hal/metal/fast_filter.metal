@@ -68,7 +68,7 @@ static ChainPair fetch_history(constant FastParams& f, constant FastBindings& r,
         out.count_a += counts[k].x * w;
         out.count_b += counts[k].y * w;
         total += w;
-        smooth = smooth && r.previous_light[q].w > 0.0h;
+        smooth = smooth && shows_one_surface(r.previous_needed[q]);
     }
     if (total <= 0.0f) return out;
     out.count_a /= total;
@@ -531,13 +531,11 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
     r.samples[pixel] = metal::half2(samples);
 }
 
-// The eight pixels around one.
-SORA_CONSTANT metal::int2 kRing[8] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+// The eight pixels around one, those at its corners first.
+SORA_CONSTANT metal::int2 kRing[8] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}, {0, -1}, {-1, 0}, {1, 0}, {0, 1}};
 
-kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
-                         constant FastBindings& r [[buffer(kFastBufBindings)]],
-                         constant FastPass& pass [[buffer(kFastBufPass)]],
-                         metal::uint2 g [[thread_position_in_grid]]) {
+template <u32 kTaps>
+static void wavelet(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, metal::uint2 g) {
     const u32 pixel = g.y * f.width + g.x;
     device const FilteredSignal* source = r.signals[pass.source];
     device const Half2* noise = r.deviations[pass.source];
@@ -567,15 +565,15 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     const float lobe = f_max(unpack_unorm16(packed_lobe >> 16) * kMaxLobe, 0.5f);
     const float falloff = float(pass.step * pass.step) / (2.0f * lobe * lobe);
     const float per_distance = 1.0f / (kPlaneTolerance * p.depth);
-    // All neighbours are read before any of them is looked at, so that the GPU waits for memory once and not eight
-    // times in turn. Whatever does not count gets the weight zero instead of a branch.
-    FilterGuide guides[8];
-    FilteredSignal signals[8];
-    metal::half2 noises[8], samples[8];
-    bool inside[8];
+    // All neighbours are read before any of them is looked at, so that the GPU waits for memory once and not
+    // once for each. Whatever does not count gets the weight zero instead of a branch.
+    FilterGuide guides[kTaps];
+    FilteredSignal signals[kTaps];
+    metal::half2 noises[kTaps], samples[kTaps];
+    bool inside[kTaps];
     const metal::int2 last = metal::int2(int(f.width), int(f.height)) - 1;
 #pragma unroll
-    for (u32 k = 0; k < 8u; ++k) {
+    for (u32 k = 0; k < kTaps; ++k) {
         const metal::int2 q = metal::int2(g) + kRing[k] * int(pass.step), held = metal::clamp(q, metal::int2(0), last);
         const u32 index = u32(held.y) * f.width + u32(held.x);
         inside[k] = metal::all(q == held);
@@ -586,11 +584,11 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     }
     const metal::float2 own_count = 1.0f / metal::float2(r.samples[pixel]);
 #pragma unroll
-    for (u32 k = 0; k < 8u; ++k) {
+    for (u32 k = 0; k < kTaps; ++k) {
         const FilterGuide other = guides[k];
         const metal::float4 s_diffuse = diffuse_of(signals[k]), s_specular = specular_of(signals[k]);
         const metal::float2 there = metal::float2(noises[k]), v = there * there, offset = metal::float2(kRing[k]);
-        const float kernel_weight = metal::any(kRing[k] == 0) ? 0.125f : 0.0625f;
+        const float kernel_weight = kTaps == 4u ? 0.1875f : k < 4u ? 0.0625f : 0.125f;
         const bool counts = inside[k] && other.depth > 0.0f && same_instance(other.surface, p.surface);
         const float plane = f_abs(distance_along(along, offset.x, offset.y, other.depth) - place) * per_distance;
         const metal::float2 geometry = -power * tilt(n, filter_normal(other.surface)) - plane -
@@ -622,6 +620,19 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         variance_of_mean(total.y, squares.y, sum_wv.y, sum_w2v.y, pass.correlation));
     r.deviations[pass.source ^ 1u][pixel] =
         metal::half2(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)));
+}
+
+kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
+                         constant FastBindings& r [[buffer(kFastBufBindings)]],
+                         constant FastPass& pass [[buffer(kFastBufPass)]],
+                         metal::uint2 g [[thread_position_in_grid]]) {
+    wavelet<8u>(f, r, pass, g);
+}
+kernel void fast_wavelet_wide(constant FastParams& f [[buffer(kFastBufParams)]],
+                              constant FastBindings& r [[buffer(kFastBufBindings)]],
+                              constant FastPass& pass [[buffer(kFastBufPass)]],
+                              metal::uint2 g [[thread_position_in_grid]]) {
+    wavelet<4u>(f, r, pass, g);
 }
 
 // --- Outlines of lights ---------------------------------------------------------------------------
@@ -919,9 +930,8 @@ kernel void fast_resolve(constant FastParams& f [[buffer(kFastBufParams)]],
     // A light that fills the pixel, in one piece or in several, is a surface like any other.
     if (!differ && f_abs(float(mark & ~kReflects) / kAreaUnit - 1.0f) < 1e-3f) mark = 0u;
     if (mark == 0u) r.linear[pixel] = color;
-    r.needed[pixel] = half(needed);
+    r.needed[pixel] = pack_needed(needed, !differ);
     const bool edge = mark != 0u || differ;
-    r.light[pixel] = metal::half4(r.signals[pass.source][pixel].diffuse.xyz, differ ? 0.0h : 1.0h);
     const u32 at = append({&group_total, &group_base, lane}, &counters[kEdgeCount], edge ? 1u : 0u);
     if (edge) r.edges[at] = pixel;
 }
