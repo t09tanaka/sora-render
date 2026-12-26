@@ -209,8 +209,37 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
                     wave_sample(wave, ray.path_id), path_segment(stage.depth));
 }
 
+// One estimate of the light that a segment of length `end` scatters from lights towards its start.
+static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, u32 k,
+                      u32 count, RayItem ray, float end, float t, thread u32& shadow_rays) {
+    const u32 pixel = wave_pixel(wave, ray.path_id), sample = wave_sample(wave, ray.path_id);
+    const u32 dim = kDimMedium + depth * kDimsPerSegment;
+    const LightPoint light = sample_light(
+        world, frame.light_count,
+        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumLight), t);
+    const DistanceSample s = sample_equiangular(
+        ray.origin, ray.direction, end, light.position,
+        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumDistance).x);
+    if (!(s.pdf > 0.0f)) return vec3(0.0f);
+    const Vec3 point = ray.origin + ray.direction * s.distance;
+    const Vec3 to_light = light.position - point;
+    const float distance = length(to_light);
+    const Vec3 wi = to_light / distance;
+    const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
+                                                -dot(light.normal, wi));
+    if (!(light_pdf > 0.0f)) return vec3(0.0f);
+    const float weight = fog_density(fog, point.y) * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
+                         fog_transmittance(fog, ray.origin, ray.direction, s.distance) *
+                         fog_transmittance(fog, point, wi, distance) / (light_pdf * s.pdf * float(count));
+    const Vec3 light_in = light_emission(world, light) * weight;
+    if (is_black(light_in)) return vec3(0.0f);
+    ++shadow_rays;
+    const HitItem hit = trace(tlas, world, point, wi, distance, t, true, frame.seed, pixel, sample, fog_segment(depth, k));
+    return hit.instance == kNoHit ? light_in : vec3(0.0f);
+}
+
 // What the fog does to a segment of a path: it dims whatever lies at the end of it and adds the light that it scatters
-// once towards the start. The shadow ray for that is traced here, before any other stage touches the path. Exists only
+// once towards the start. The shadow rays for that are traced here, before any other stage touches the path. Exists only
 // for scenes with fog.
 kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
@@ -246,30 +275,13 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (frame.light_count == 0) return;
 
     const World world = {instances, materials, lights, textures};
-    const u32 dim = kDimMedium + stage.depth * kDimsPerSegment;
-    const float t = time[path];
-    const LightPoint light =
-        sample_light(world, frame.light_count, path_random(frame, wave, path, dim + kDimMediumLight), t);
-    const DistanceSample s = sample_equiangular(ray.origin, ray.direction, end, light.position,
-                                                path_random(frame, wave, path, dim + kDimMediumDistance).x);
-    if (!(s.pdf > 0.0f)) return;
-    const Vec3 point = ray.origin + ray.direction * s.distance;
-    const Vec3 to_light = light.position - point;
-    const float distance = length(to_light);
-    const Vec3 wi = to_light / distance;
-    const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
-                                                -dot(light.normal, wi));
-    if (!(light_pdf > 0.0f)) return;
-    const float weight = fog_density(fog, point.y) * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
-                         fog_transmittance(fog, ray.origin, ray.direction, s.distance) *
-                         fog_transmittance(fog, point, wi, distance) / (light_pdf * s.pdf);
-    const Vec3 contribution = scattered * light_emission(world, light) * weight;
-    if (is_black(contribution)) return;
-    atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
-    if (trace(tlas, world, point, wi, distance, t, true, frame.seed, wave_pixel(wave, path), wave_sample(wave, path),
-              fog_segment(stage.depth))
-            .instance == kNoHit)
-        add_radiance(radiance, path, contribution);
+    const u32 count = fog_samples(stage.depth);
+    Vec3 sum = vec3(0.0f);
+    u32 shadow_rays = 0;
+    for (u32 k = 0; k < count; ++k)
+        sum = sum + fog_light(tlas, world, frame, wave, fog, stage.depth, k, count, ray, end, time[path], shadow_rays);
+    add_radiance(radiance, path, sum * scattered);
+    if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }
 
 // What one path adds to the queues.

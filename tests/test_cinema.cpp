@@ -198,6 +198,12 @@ void test_fog_arithmetic() {
         length_ += 1.0 / s.pdf / kSteps;
     }
     near("equiangular density", length_, 4, 1e-3);
+    // At the end of a ray that never hits anything, no sample may jump to the start, where its weight would be
+    // enormous. One stands for the largest uniforms, which a GPU that fuses multiplications and additions rounds to it.
+    for (float d : {0.0f, 0.5f, 3.0f}) {
+        const DistanceSample s = sample_equiangular({0, 0, 0}, {1, 0, 0}, 1e30f, {1, d, 0}, 1.0f);
+        CHECK(s.pdf == 0.0f || s.distance > 1.0f);
+    }
 }
 
 // --- Textures and holes ----------------------------------------------------------------------
@@ -474,6 +480,21 @@ void test_fog() {
     check_mean("glow of a lamp", glow, settings(32, 32, 256, 1),
                {static_cast<float>(0.9 * expected), static_cast<float>(0.5 * expected), 0.0f}, 0.01 * expected);
     check_parity("glow of a lamp", glow, settings(32, 32, 16, 1), 1e-3);
+
+    // The same lamp with nothing behind it: the ray from the camera has no end.
+    Stage open;
+    open.add(make_quad(), make_emitter(vec3(static_cast<float>(kRadiance))),
+             translation({0, static_cast<float>(kHeight), 0}) * rotation_x(kPi) * scaling({kSide, 1, kSide}));
+    open.delta.set_camera({{0, 0, 3}, {0, 0, 0}, {0, 1, 0}, 0.5f}).set_fog(fog);
+    double endless = 0;
+    for (int i = 0; i < 100000; ++i) {
+        const double z = 3 - 100 * (i + 0.5) / 100000, d2 = kHeight * kHeight + z * z, d = std::sqrt(d2);
+        const double depth_light = (density(0) - density(kHeight)) / (0.5 * kHeight) * d;
+        endless += density(0) * std::exp(-density(0) * (3 - z) - depth_light) * (1 - 0.36) /
+                   (4 * kPiD * std::pow(1.36 - 1.2 * z / d, 1.5)) * kRadiance * kSide * kSide * kHeight / d / d2 / 1000;
+    }
+    check_mean("glow under an open sky", open.commit(), settings(32, 32, 1024, 1),
+               {static_cast<float>(0.9 * endless), static_cast<float>(0.5 * endless), 0.0f}, 0.01 * endless);
 
     // No density, no fog: the same bits, whatever the other parameters say.
     const Snapshot plain = make_builtin_scene("cornell").session.current();

@@ -81,6 +81,13 @@ bool translucent(const TextureDesc& t) {
     return false;
 }
 
+float mean_luminance(const TextureDesc& t) {
+    double sum = 0.0;
+    const std::vector<Texel> values = texels(t);
+    for (const Texel& v : values) sum += static_cast<double>(luminance(v.color));
+    return static_cast<float>(sum / static_cast<double>(values.size()));
+}
+
 void validate(const FogDesc& f) {
     if (!(f.density >= 0.0f && std::isfinite(f.density)) || !(f.height_falloff >= 0.0f && std::isfinite(f.height_falloff)) ||
         !std::isfinite(f.base_height))
@@ -135,6 +142,10 @@ Affine rotation_x(float a) {
 Affine rotation_y(float a) {
     const float c = std::cos(a), s = std::sin(a);
     return {{c, 0, -s}, {0, 1, 0}, {s, 0, c}, {0, 0, 0}};
+}
+Affine rotation_z(float a) {
+    const float c = std::cos(a), s = std::sin(a);
+    return {{c, s, 0}, {-s, c, 0}, {0, 0, 1}, {0, 0, 0}};
 }
 Affine operator*(const Affine& a, const Affine& b) {
     return {transform_vector(a, b.c0), transform_vector(a, b.c1), transform_vector(a, b.c2),
@@ -283,7 +294,7 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                 [&](const SceneDelta::SetTexture& e) {
                     validate(*e.value);
                     slot_for(next->textures, e.h.index, e.h.generation, reserved_textures_, "texture").value =
-                        TextureState{e.value, translucent(*e.value)};
+                        TextureState{e.value, translucent(*e.value), mean_luminance(*e.value)};
                     dirty |= DirtyBits::Texture;
                 },
                 [&](const SceneDelta::SetEnvironmentMap& e) {
@@ -388,8 +399,13 @@ DrawList build_draw_list(const SceneState& state) {
         if (!slot.value || !slot.value->visible) continue;
         const Instance& in = *slot.value;
         DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index};
-        const Vec3 emission = state.materials[in.material.index].value->emission;
+        const MaterialDesc& material = *state.materials[in.material.index].value;
+        const Vec3 emission = material.emission;
         if (!is_black(emission)) {
+            // A texture counts with its mean. Any part of it may be brighter, so its light always keeps some chance.
+            double power = luminance(emission);
+            if (material.emission_tex != kNoTexture)
+                power *= std::max(state.textures[material.emission_tex].value->mean, 1e-3f);
             const Mesh& mesh = *state.meshes[in.mesh.index].value->data;
             // Picking probabilities use the mid-shutter area. The area density itself is computed
             // at each path's own time, so moving lights stay unbiased.
@@ -401,7 +417,7 @@ DrawList build_draw_list(const SceneState& state) {
                 const Vec3 c = transform_point(mid, mesh.positions[mesh.indices[p * 3 + 2]]);
                 const double area = 0.5 * length(cross(b - a, c - a));
                 list.lights.push_back({static_cast<std::uint32_t>(list.instances.size()), p, 0.0f, 0.0f});
-                weights.push_back(std::max(area, 1e-12) * luminance(emission));
+                weights.push_back(std::max(area, 1e-12) * power);
             }
         }
         list.instances.push_back(d);

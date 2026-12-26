@@ -1,13 +1,18 @@
-// PNG through ImageIO and JSON parsing through Foundation: no third-party code on macOS.
+// Images through ImageIO and JSON parsing through Foundation: no third-party code on macOS.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 #include "io/io.hpp"
+#include "io/json_object.hpp"
+#include "io/qoi.hpp"
 
 namespace sora::io {
 
@@ -41,64 +46,122 @@ void write_png(const std::string& path, std::uint32_t width, std::uint32_t heigh
 
 namespace {
 
-[[noreturn]] void bad(const std::string& key, const char* expected) {
-    throw std::runtime_error("shot JSON: \"" + key + "\" " + expected);
+// Draws the image into RGBA floats. Colours are converted to linear sRGB unless `raw`.
+std::vector<float> draw_floats(CGImageRef image, bool raw) {
+    const std::size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    std::vector<float> values(width * height * 4);
+    CGColorSpaceRef own = CGImageGetColorSpace(image);
+    const bool keep = raw && own && CGColorSpaceGetModel(own) == kCGColorSpaceModelRGB;
+    CGColorSpaceRef space = keep  ? CGColorSpaceRetain(own)
+                            : raw ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)  // about that of gray images
+                                  : CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    const auto layout = static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapFloatComponents |
+                        kCGBitmapByteOrder32Host;
+    CGContextRef context = CGBitmapContextCreate(values.data(), width, height, 32, width * 16, space, layout);
+    CGColorSpaceRelease(space);
+    if (!context) return {};
+    CGContextSetBlendMode(context, kCGBlendModeCopy);
+    CGContextDrawImage(context, CGRectMake(0, 0, static_cast<double>(width), static_cast<double>(height)), image);
+    CGContextRelease(context);
+    for (std::size_t i = 0; i < values.size(); i += 4) {
+        const float alpha = values[i + 3];
+        for (std::size_t k = 0; k < 3; ++k) {
+            const float v = alpha > 0.0f ? values[i + k] / alpha : 0.0f;
+            values[i + k] = std::isfinite(v) ? std::max(v, 0.0f) : 0.0f;
+        }
+    }
+    return values;
 }
 
-double number(const std::string& key, id value) {
-    // NSJSONSerialization represents true/false as NSNumber too; reject those.
-    if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
-        bad(key, "must be a number");
-    return [value doubleValue];
+// The bytes of an image as they are in the file, or nothing if they have an unusual layout. Unlike drawing, this keeps
+// the colours of transparent pixels.
+std::vector<std::uint8_t> plain_bytes(CGImageRef image) {
+    CGColorSpaceRef space = CGImageGetColorSpace(image);
+    const CGColorSpaceModel model = space ? CGColorSpaceGetModel(space) : kCGColorSpaceModelUnknown;
+    const std::size_t channels = CGImageGetBitsPerPixel(image) / 8, stride = CGImageGetBytesPerRow(image);
+    const CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+    const CGBitmapInfo order = CGImageGetBitmapInfo(image) & kCGBitmapByteOrderMask;
+    const bool gray = model == kCGColorSpaceModelMonochrome && channels <= 2;
+    const bool rgb = model == kCGColorSpaceModelRGB && (channels == 3 || channels == 4);
+    const bool has_alpha = channels == 2 || channels == 4;
+    if (CGImageGetBitsPerComponent(image) != 8 || !(gray || rgb) ||
+        (order != kCGBitmapByteOrderDefault && !(channels == 4 && order == kCGBitmapByteOrder32Big)) ||
+        !(alpha == kCGImageAlphaNone || (has_alpha && (alpha == kCGImageAlphaLast || alpha == kCGImageAlphaNoneSkipLast))))
+        return {};
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(image));
+    if (!data) return {};
+    const std::size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    std::vector<std::uint8_t> out;
+    if (static_cast<std::size_t>(CFDataGetLength(data)) >= stride * (height - 1) + width * channels) {
+        out.reserve(width * height * 4);
+        for (std::size_t y = 0; y < height; ++y)
+            for (std::size_t x = 0; x < width; ++x) {
+                const std::uint8_t* p = CFDataGetBytePtr(data) + y * stride + x * channels;
+                const std::uint8_t a = alpha == kCGImageAlphaLast ? p[channels - 1] : std::uint8_t{255};
+                out.insert(out.end(), {p[0], p[gray ? 0 : 1], p[gray ? 0 : 2], a});
+            }
+    }
+    CFRelease(data);
+    return out;
 }
 
-std::uint32_t integer(const std::string& key, id value) {
-    const double v = number(key, value);
-    if (v < 0 || v > UINT32_MAX || v != std::floor(v)) bad(key, "must be a non-negative integer");
-    return static_cast<std::uint32_t>(v);
-}
-
-Vec3 triple(const std::string& key, id value) {
-    if (![value isKindOfClass:[NSArray class]] || [value count] != 3) bad(key, "must be an array of three numbers");
-    return vec3(static_cast<float>(number(key, value[0])), static_cast<float>(number(key, value[1])),
-                static_cast<float>(number(key, value[2])));
+// Eight bits are as good as sRGB; other data becomes linear floats.
+scene::TextureDesc from_bytes(std::uint32_t width, std::uint32_t height, std::vector<std::uint8_t> rgba8, bool srgb) {
+    scene::TextureDesc t{width, height, {}, {}};
+    if (srgb) t.srgb8 = std::move(rgba8);
+    else for (std::uint8_t v : rgba8) t.linear.push_back(static_cast<float>(v) / 255.0f);
+    return t;
 }
 
 }  // namespace
 
+scene::TextureDesc load_image(const std::string& path, bool srgb) {
+    if (std::filesystem::path(path).extension() == ".qoi") {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot read " + path);
+        QoiImage image = decode_qoi({std::istreambuf_iterator<char>(file), {}});
+        return from_bytes(image.width, image.height, std::move(image.rgba8), srgb);
+    }
+    scene::TextureDesc texture;
+    @autoreleasepool {
+        NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldAllowFloat : @YES};
+        CGImageSourceRef source =
+            CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(path.c_str())], nullptr);
+        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options) : nullptr;
+        if (image) {
+            const auto width = static_cast<std::uint32_t>(CGImageGetWidth(image));
+            const auto height = static_cast<std::uint32_t>(CGImageGetHeight(image));
+            std::vector<std::uint8_t> bytes = plain_bytes(image);
+            if (!bytes.empty()) texture = from_bytes(width, height, std::move(bytes), srgb);
+            else if (std::vector<float> values = draw_floats(image, !srgb); !values.empty())
+                texture = {width, height, std::move(values), {}};
+        }
+        CGImageRelease(image);
+        if (source) CFRelease(source);
+    }
+    if (texture.width == 0) throw std::runtime_error("cannot read image " + path);
+    return texture;
+}
+
 Shot load_shot(const std::string& path) {
     @autoreleasepool {
-        NSData* data = [NSData dataWithContentsOfFile:@(path.c_str())];
-        if (!data) throw std::runtime_error("cannot read " + path);
-        NSError* error = nil;
-        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-        if (!root) throw std::runtime_error("shot JSON: " + std::string(error.localizedDescription.UTF8String));
-        if (![root isKindOfClass:[NSDictionary class]]) throw std::runtime_error("shot JSON: root must be an object");
-
+        JsonObject root = JsonObject::load(path, "shot JSON");
         Shot shot;
-        for (NSString* name in root) {
-            const std::string key = name.UTF8String;
-            id value = root[name];
-            if (key == "camera") {
-                if (![value isKindOfClass:[NSDictionary class]]) bad(key, "must be an object");
-                for (NSString* sub in value) {
-                    const std::string k = sub.UTF8String;
-                    if (k == "position") shot.camera_position = triple("camera.position", value[sub]);
-                    else if (k == "target") shot.camera_target = triple("camera.target", value[sub]);
-                    else if (k == "up") shot.camera_up = triple("camera.up", value[sub]);
-                    else if (k == "vfov_deg") {
-                        shot.camera_vfov_deg = static_cast<float>(number("camera.vfov_deg", value[sub]));
-                        if (!(*shot.camera_vfov_deg > 0.0f && *shot.camera_vfov_deg < 180.0f))
-                            bad("camera.vfov_deg", "must be between 0 and 180");
-                    } else bad("camera." + k, "is not a known key");
-                }
-            } else if (key == "exposure_ev") shot.exposure_ev = static_cast<float>(number(key, value));
-            else if (key == "time") shot.time = static_cast<float>(number(key, value));
-            else if (key == "spp") shot.spp = integer(key, value);
-            else if (key == "max_bounces") shot.max_bounces = integer(key, value);
-            else if (key == "seed") shot.seed = integer(key, value);
-            else bad(key, "is not a known key");
+        if (auto camera = root.object("camera")) {
+            shot.camera_position = camera->triple("position");
+            shot.camera_target = camera->triple("target");
+            shot.camera_up = camera->triple("up");
+            shot.camera_vfov_deg = camera->number("vfov_deg");
+            if (shot.camera_vfov_deg && !(*shot.camera_vfov_deg > 0.0f && *shot.camera_vfov_deg < 180.0f))
+                camera->fail("vfov_deg", "must be between 0 and 180");
+            camera->finish();
         }
+        shot.exposure_ev = root.number("exposure_ev");
+        shot.time = root.number("time");
+        shot.spp = root.integer("spp");
+        shot.max_bounces = root.integer("max_bounces");
+        shot.seed = root.integer("seed");
+        root.finish();
         return shot;
     }
 }

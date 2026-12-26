@@ -1,0 +1,21 @@
+{
+  "camera": { "position": [0, 1.3, 4.2], "target": [0, 0.55, 0], "vfov_deg": 36 },
+  "environment_map": { "sky": { "overcast": 0.3 }, "scale": 0.6 },
+  "fog": { "density": 0.03, "height_falloff": 0.5, "inscatter_radiance": [0.05, 0.06, 0.08] },
+  "materials": {
+    "floor": { "base_color": [0.35, 0.33, 0.3], "roughness": 0.25 },
+    "glass": { "base_color": 1, "roughness": 0, "ior": 1.5, "transmission": 1, "absorption": [0.8, 0.2, 0.4] },
+    "lamp": { "base_color": 0, "specular": 0, "emission": [14, 11, 8] }
+  },
+  "meshes": {
+    "quad": { "primitive": "quad" },
+    "ball": { "primitive": "sphere" },
+    "house": { "obj": "house.obj" }
+  },
+  "instances": [
+    { "mesh": "quad", "material": "floor", "transform": { "scale": [12, 1, 12] } },
+    { "mesh": "house", "transform": { "translate": [-0.8, 0, -0.4], "rotate_deg": [0, 30, 0] } },
+    { "mesh": "ball", "material": "glass", "transform": { "translate": [0.75, 0.5, 0.2], "scale": 0.5 } },
+    { "mesh": "quad", "material": "lamp", "transform": { "translate": [1.5, 3, 1.5], "rotate_deg": [180, 0, 0] } }
+  ]
+}

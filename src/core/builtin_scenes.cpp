@@ -5,6 +5,8 @@
 #include <map>
 #include <string>
 
+#include "core/scene_builder.hpp"
+
 namespace sora::scene {
 
 Camera track_camera(const Camera& base, std::uint32_t frame) {
@@ -63,38 +65,27 @@ Mesh make_sphere(int subdivisions) {
     return m;
 }
 
+Mesh box_mapped(const Mesh& mesh, Vec3 scale) {
+    Mesh out;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const std::array<Vec3, 3> p = {mesh.positions[mesh.indices[i]] * scale, mesh.positions[mesh.indices[i + 1]] * scale,
+                                       mesh.positions[mesh.indices[i + 2]] * scale};
+        const Vec3 n = cross(p[1] - p[0], p[2] - p[0]);
+        const float x = std::abs(n.x), y = std::abs(n.y), z = std::abs(n.z);
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Vec3 q = p[k] + scale * 0.5f;
+            out.indices.push_back(static_cast<std::uint32_t>(out.positions.size()));
+            out.positions.push_back(p[k]);
+            if (!mesh.normals.empty()) out.normals.push_back(mesh.normals[mesh.indices[i + k]]);
+            if (y >= x && y >= z) out.uvs.push_back({q.x, n.y > 0 ? -q.z : q.z});
+            else if (z >= x) out.uvs.push_back({n.z > 0 ? q.x : -q.x, q.y});
+            else out.uvs.push_back({n.x > 0 ? -q.z : q.z, q.y});
+        }
+    }
+    return out;
+}
+
 namespace {
-
-// Collects the initial delta while handing out handles.
-struct Builder {
-    Program program;
-    SceneDelta delta;
-
-    Handle<Mesh> mesh(Mesh m) {
-        auto h = program.session.reserve_mesh();
-        delta.set_mesh(h, std::move(m));
-        return h;
-    }
-    Handle<MaterialDesc> material(MaterialDesc m) {
-        auto h = program.session.reserve_material();
-        delta.set_material(h, m);
-        return h;
-    }
-    Handle<Instance> instance(Handle<Mesh> mesh, Handle<MaterialDesc> material, MotionTransform transform) {
-        auto h = program.session.reserve_instance();
-        delta.set_instance(h, {mesh, material, transform, true});
-        return h;
-    }
-    Handle<Instance> instance(Handle<Mesh> mesh, Handle<MaterialDesc> material, const Affine& m) {
-        return instance(mesh, material, still(m));
-    }
-    Program finish(std::function<SceneDelta(float)> evaluate = [](float) { return SceneDelta{}; }) {
-        program.session.commit(delta);
-        program.session.commit(evaluate(0.0f));
-        program.evaluate = std::move(evaluate);
-        return std::move(program);
-    }
-};
 
 const Affine kFaceDown = rotation_x(kPi);
 
@@ -214,8 +205,9 @@ Program moving_shadow() {
 }
 
 using Factory = Program (*)();
-constexpr std::array<std::pair<std::string_view, Factory>, 4> kScenes = {{
-    {"furnace", furnace}, {"cornell", cornell}, {"multilight", multilight}, {"moving_shadow", moving_shadow}}};
+constexpr std::array<std::pair<std::string_view, Factory>, 5> kScenes = {{
+    {"furnace", furnace}, {"cornell", cornell}, {"multilight", multilight}, {"moving_shadow", moving_shadow},
+    {"cinema_rain", make_cinema_rain}}};
 
 }  // namespace
 

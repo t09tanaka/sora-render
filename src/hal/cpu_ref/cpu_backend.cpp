@@ -369,27 +369,40 @@ private:
         radiance_[path] = radiance_[path] + scattered * fog_.inscatter_radiance * (1.0f - transmittance);
         if (frame_.light_count == 0) return;
 
+        const std::uint32_t count = fog_samples(depth);
+        for (std::uint32_t k = 0; k < count; ++k)
+            radiance_[path] = radiance_[path] + fog_light(w, depth, k, count, path, ray, end) * scattered;
+    }
+
+    // One estimate of the light that a segment of length `end` scatters from lights towards its start.
+    Vec3 fog_light(const WaveParams& w, std::uint32_t depth, std::uint32_t k, std::uint32_t count, std::uint32_t path,
+                   const RayItem& ray, float end) {
         const std::uint32_t dim = kDimMedium + depth * kDimsPerSegment;
+        const auto draw = [&](std::uint32_t dimension) {
+            return sample_2d(frame_.sampler, frame_.seed, wave_pixel(w, path), wave_sample(w, path) * count + k,
+                             dim + dimension);
+        };
         const float t = time_[path];
-        const LightPoint light = sample_light(random(w, path, dim + kDimMediumLight), t);
-        const DistanceSample s = sample_equiangular(ray.origin, ray.direction, end, light.position,
-                                                    random(w, path, dim + kDimMediumDistance).x);
-        if (!(s.pdf > 0.0f)) return;
+        const LightPoint light = sample_light(draw(kDimMediumLight), t);
+        const DistanceSample s =
+            sample_equiangular(ray.origin, ray.direction, end, light.position, draw(kDimMediumDistance).x);
+        if (!(s.pdf > 0.0f)) return vec3(0.0f);
         const Vec3 point = ray.origin + ray.direction * s.distance;
         const Vec3 to_light = light.position - point;
         const float distance = length(to_light);
         const Vec3 wi = to_light / distance;
         const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area,
                                                     distance * distance, -dot(light.normal, wi));
-        if (!(light_pdf > 0.0f)) return;
+        if (!(light_pdf > 0.0f)) return vec3(0.0f);
         const float weight = fog_density(fog_, point.y) * phase_hg(fog_.anisotropy_g, dot(ray.direction, wi)) *
                              fog_transmittance(fog_, ray.origin, ray.direction, s.distance) *
-                             fog_transmittance(fog_, point, wi, distance) / (light_pdf * s.pdf);
-        const Vec3 contribution = scattered * light_emission(light.item, light.barycentrics) * weight;
-        if (is_black(contribution)) return;
+                             fog_transmittance(fog_, point, wi, distance) /
+                             (light_pdf * s.pdf * static_cast<float>(count));
+        const Vec3 light_in = light_emission(light.item, light.barycentrics) * weight;
+        if (is_black(light_in)) return vec3(0.0f);
         medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
-        if (closest(point, wi, distance, t, true, ray_name(w, path, fog_segment(depth))).instance == kNoHit)
-            radiance_[path] = radiance_[path] + contribution;
+        const RayName name = ray_name(w, path, fog_segment(depth, k));
+        return closest(point, wi, distance, t, true, name).instance == kNoHit ? light_in : vec3(0.0f);
     }
 
     Triangle world_triangle(const scene::DrawInstance& in, std::uint32_t primitive, const Affine& m) const {

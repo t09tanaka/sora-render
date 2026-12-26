@@ -90,6 +90,7 @@ Affine translation(Vec3 t);
 Affine scaling(Vec3 s);
 Affine rotation_x(float radians);
 Affine rotation_y(float radians);
+Affine rotation_z(float radians);
 Affine operator*(const Affine& a, const Affine& b);  // applies b first
 MotionTransform still(const Affine& m);
 
@@ -172,6 +173,7 @@ struct MeshState {
 struct TextureState {
     std::shared_ptr<const TextureDesc> data;  // images never change, so equal pointers mean equal images
     bool translucent = false;                 // is any alpha below one?
+    float mean = 1.0f;                        // luminance of all texels
     friend bool operator==(const TextureState&, const TextureState&) = default;
 };
 

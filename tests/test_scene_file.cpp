@@ -1,0 +1,295 @@
+// OBJ and MTL files, images as textures, and scene files.
+#include "test_util.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#include <unistd.h>
+
+#include "io/obj.hpp"
+#include "io/qoi.hpp"
+
+using namespace sora;
+using namespace sora::scene;
+
+namespace {
+
+namespace fs = std::filesystem;
+fs::path directory;
+
+std::string write(const std::string& name, const std::string& text) {
+    const std::string path = (directory / name).string();
+    io::write_text(path, text);
+    return path;
+}
+
+// Runs f and returns what it complains about.
+template <class F>
+std::string complaint(F&& f) {
+    try {
+        f();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+void test_obj() {
+    write("lib one.mtl",
+          "# materials\n"
+          "newmtl red paint\nKd 0.8 0.1 0.05\nKs 0.5 0.5 0.5\nNs 30\nd 0.25\nmap_Kd -s 1 1 1 color.png\n"
+          "newmtl pane\nKd 0.2 0.2 0.2\nillum 7\nNi 1.45\nTf 0.9 1 0.9\n"
+          "newmtl glow\nKe 3 2 1\nTr 0.0\nPr 0.35\nPm 1\nmap_Kd my color.png\nmap_d mask.png\r\n");
+    const auto file = io::load_obj(write("shapes.obj",
+                                         "mtllib lib one.mtl\n"
+                                         "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0.5 1.5 0 1.0\n"
+                                         "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
+                                         "vn 0 0 2\nvn 0 0 0\n"
+                                         "o first\ng a b\ns off\n"
+                                         "usemtl red paint\n"
+                                         "f 1/1/1 2/2/1 3/3/1 4/4/1   # a quad\n"
+                                         "usemtl pane\n"
+                                         "f -5 -4 \\\n -3\n"
+                                         "usemtl red paint\n"
+                                         "f 4//1 3//1 5//1\n"
+                                         "usemtl glow\n"
+                                         "f 1/1/2 2/2/1 3/3/1\n"));
+    CHECK(file.parts.size() == 3);
+    const auto& paint = file.parts[0];
+    CHECK(paint.material == "red paint");
+    CHECK((paint.mesh.indices == std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3, 4, 5, 6}));
+    CHECK(paint.mesh.positions.size() == 7 && paint.mesh.normals.size() == 7 && paint.mesh.uvs.size() == 7);
+    CHECK((paint.mesh.positions[6] == Vec3{0.5f, 1.5f, 0}));
+    CHECK((paint.mesh.normals[0] == Vec3{0, 0, 1}));  // normalised
+    CHECK(paint.mesh.uvs[2].x == 1 && paint.mesh.uvs[2].y == 1 && paint.mesh.uvs[5].x == 0);
+    const auto& pane = file.parts[1];
+    CHECK(pane.material == "pane" && pane.mesh.normals.empty() && pane.mesh.uvs.empty());
+    CHECK((pane.mesh.positions[0] == Vec3{0, 0, 0}) && (pane.mesh.positions[2] == Vec3{1, 1, 0}));
+    CHECK(file.parts[2].mesh.normals.empty());  // one of them has no direction
+
+    const auto& red = file.materials.at("red paint");
+    CHECK((red.values.base_color == Vec3{0.8f, 0.1f, 0.05f}));
+    CHECK(red.values.specular == 0.5f && red.values.opacity == 0.25f && red.values.transmission == 0.0f);
+    CHECK(std::abs(red.values.roughness - 0.5f) < 1e-6f);  // (2 / (30 + 2))^(1/4)
+    CHECK(fs::path(red.base_color_map) == directory / "color.png");
+    const auto& glass = file.materials.at("pane").values;
+    CHECK(glass.transmission == 1.0f && glass.opacity == 1.0f && glass.ior == 1.45f);
+    CHECK((glass.base_color == Vec3{0.9f, 1, 0.9f}));
+    const auto& glow = file.materials.at("glow");
+    CHECK((glow.values.emission == Vec3{3, 2, 1}) && glow.values.metallic == 1.0f && glow.values.roughness == 0.35f);
+    CHECK(fs::path(glow.base_color_map) == directory / "my color.png");
+    CHECK(fs::path(glow.opacity_map) == directory / "mask.png");
+
+    int n = 0;
+    for (const char* bad : {"f 1 2 3\n", "v 0 0 0\nf 1 1 0\n", "v 0 0 0\nf 1 1\n", "v 0 x 0\n", "v 0 0\n", "v 0 0 nan\n",
+                            "v 0 0 0\nf 1/1 1/1 1/1\n", "v 0 0 0\nf 1 1 -2\n", "", "v 0 0 0\nf 1a 1 1\n",
+                            "mtllib missing.mtl\n"}) {
+        const std::string path = write("bad" + std::to_string(n++) + ".obj", bad);
+        const bool rejected = test::throws([&] { io::load_obj(path); });
+        if (!rejected) std::printf("accepted: %s\n", bad);
+        CHECK(rejected);
+    }
+    CHECK(contains(complaint([&] { io::load_obj((directory / "bad3.obj").string()); }), "bad3.obj:1: not a number: x"));
+    CHECK(test::throws([] { io::load_obj("no/such/file.obj"); }));
+}
+
+void test_images() {
+    // Colours of transparent pixels matter at the edges of leaves, so a file has to keep them. The PNG that write_png()
+    // makes is opaque.
+    const std::vector<std::uint8_t> opaque = {255, 0, 0, 255, 0, 128, 0, 255, 10, 20, 30, 255, 1, 2, 3, 255};
+    const std::string png = (directory / "color.png").string();
+    io::write_png(png, 2, 2, opaque);
+    const auto colors = io::load_image(png, true);
+    CHECK(colors.width == 2 && colors.height == 2 && colors.srgb8 == opaque && colors.linear.empty());
+    const auto numbers = io::load_image(png, false);
+    CHECK(numbers.srgb8.empty() && numbers.linear.size() == 16 && numbers.linear[5] == 128.0f / 255.0f);
+
+    const std::vector<std::uint8_t> clear = {255, 0, 0, 0, 0, 128, 0, 7};
+    const std::string qoi = (directory / "clear.qoi").string();
+    io::write_qoi(qoi, 2, 1, clear);
+    CHECK(io::load_image(qoi, true).srgb8 == clear);
+
+    // Radiance HDR without compression: 2 x 1 pixels, (4, 2, 1) and black.
+    std::ofstream(directory / "light.hdr", std::ios::binary)
+        << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n" << std::string("\x80\x40\x20\x83\0\0\0\0", 8);
+    const auto light = io::load_image((directory / "light.hdr").string(), true);
+    CHECK(light.width == 2 && light.linear.size() == 8);
+    if (light.linear.size() == 8) {
+        std::printf("HDR pixel %.4f %.4f %.4f\n", light.linear[0], light.linear[1], light.linear[2]);
+        CHECK(std::abs(light.linear[0] - 4) < 0.05f && std::abs(light.linear[1] - 2) < 0.05f &&
+              std::abs(light.linear[2] - 1) < 0.05f && light.linear[4] < 1e-3f);
+    }
+    CHECK(test::throws([] { io::load_image("no/such/file.png", true); }));
+    CHECK(test::throws([] { io::load_image(write("text.png", "not an image"), true); }));
+}
+
+hal::RenderOutput render(hal::RenderBackend& backend, const Snapshot& snapshot) {
+    hal::RenderConfig config;
+    config.width = 80;
+    config.height = 45;
+    config.spp = 8;
+    hal::RenderOutput out;
+    backend.upload_snapshot(snapshot);
+    backend.render(config, out);
+    CHECK(out.stats.nan_count + out.stats.inf_count == 0 && out.stats.mean_luminance > 0);
+    return out;
+}
+
+// A file with everything in it gives the same image as the same scene in code.
+void test_scene() {
+    write("sub/tri.obj", "mtllib tri.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl m\nf 1/1 2/2 3/3\n");
+    write("sub/tri.mtl", "newmtl m\nKd 1 1 1\nmap_Kd ../color.png\nmap_d ../mask.png\n");
+    io::write_png((directory / "mask.png").string(), 2, 2,
+                  std::vector<std::uint8_t>{255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255});
+    const std::string path = write("scene.json", R"({
+        "camera": {"position": [0, 1, 4], "target": [0, 0.5, 0], "vfov_deg": 45},
+        "environment": [0.1, 0.2, 0.3],
+        "environment_map": {"image": "light.hdr", "scale": 0.25},
+        "fog": {"density": 0.05, "height_falloff": 0.1, "base_height": 0.5, "scatter_albedo": 0.9,
+                "inscatter_radiance": [0.1, 0.1, 0.2], "anisotropy_g": 0.3},
+        "textures": {"paint": {"image": "color.png"}, "rough": {"image": "clear.qoi", "color_space": "linear"}},
+        "materials": {
+            "floor": {"base_color": [0.9, 0.8, 0.7], "roughness": 0.9, "metallic": 0.1, "specular": 0.8,
+                      "base_color_tex": "paint", "roughness_tex": "rough"},
+            "glass": {"base_color": 1, "roughness": 0, "ior": 1.4, "transmission": 0.9, "absorption": [1, 0, 2]},
+            "lamp": {"emission": [9, 8, 7], "emission_tex": "paint", "opacity": 0.75, "alpha_cutoff": 0.5}
+        },
+        "meshes": {
+            "tri": {"obj": "sub/tri.obj"},
+            "plane": {"positions": [[-3, 0, -3], [-3, 0, 3], [3, 0, 3], [3, 0, -3]], "indices": [0, 1, 2, 0, 2, 3],
+                      "normals": [[0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 1, 0]], "uvs": [[0, 1], [0, 0], [1, 0], [1, 1]]},
+            "ball": {"primitive": "sphere"}, "quad": {"primitive": "quad"}, "box": {"primitive": "box"}
+        },
+        "instances": [
+            {"mesh": "plane", "material": "floor"},
+            {"mesh": "ball", "material": "glass", "transform": {"translate": [1, 0.6, 0], "scale": 0.5},
+             "transform_close": {"translate": [1.2, 0.6, 0], "scale": 0.5}},
+            {"mesh": "quad", "material": "lamp",
+             "transform": {"translate": [0, 2.5, 0], "rotate_deg": [180, 90, 0], "scale": [1, 1, 2]}},
+            {"mesh": "tri", "transform": {"columns": [[1, 0, 0], [0, 1, 0], [0, 0, 1], [-1.5, 0.1, 0]]}},
+            {"mesh": "box"}
+        ]})");
+    const auto loaded = io::load_scene(path);
+    const SceneState& state = *loaded.session.current().state;
+    CHECK(features(state) == 31u);
+    CHECK(state.instances.size() == 5 && state.meshes.size() == 5 && state.camera.vfov_deg == 45.0f);
+    CHECK(state.textures.size() == 3);  // the triangle's colours got their alpha from the mask
+
+    SceneSession session;
+    SceneDelta d;
+    const auto texture = [&](TextureDesc t) {
+        const auto h = session.reserve_texture();
+        d.set_texture(h, std::move(t));
+        return h.index;
+    };
+    const auto add = [&](Mesh mesh, MaterialDesc material, MotionTransform transform) {
+        const auto h = session.reserve_mesh();
+        const auto m = session.reserve_material();
+        d.set_mesh(h, std::move(mesh)).set_material(m, material);
+        d.set_instance(session.reserve_instance(), {h, m, transform, true});
+    };
+    const auto paint = texture(io::load_image((directory / "color.png").string(), true));
+    const auto rough = texture({2, 1, {1, 0, 0, 0, 0, 128 / 255.0f, 0, 7 / 255.0f}, {}});
+    auto floor = make_material({0.9f, 0.8f, 0.7f}, 0.9f, 0.1f, 0.8f);
+    floor.base_color_tex = paint;
+    floor.roughness_tex = rough;
+    add({{{-3, 0, -3}, {-3, 0, 3}, {3, 0, 3}, {3, 0, -3}}, std::vector<Vec3>(4, {0, 1, 0}), {0, 1, 2, 0, 2, 3},
+         {{0, 1}, {0, 0}, {1, 0}, {1, 1}}}, floor, still(identity()));
+    auto glass = make_glass(1.4f, {1, 0, 2});
+    glass.transmission = 0.9f;
+    add(make_sphere(5), glass, {translation({1, 0.6f, 0}) * scaling(vec3(0.5f)), translation({1.2f, 0.6f, 0}) * scaling(vec3(0.5f))});
+    auto lamp = make_material(vec3(0.8f));
+    lamp.emission = {9, 8, 7};
+    lamp.emission_tex = paint;
+    lamp.opacity = 0.75f;
+    lamp.alpha_cutoff = 0.5f;
+    add(box_mapped(make_quad()), lamp,
+        still(translation({0, 2.5f, 0}) * rotation_y(kPi / 2) * rotation_x(kPi) * scaling({1, 1, 2})));
+    auto leaf = make_material(vec3(1.0f));
+    leaf.alpha_cutoff = 0.5f;
+    auto masked = texels(io::load_image((directory / "color.png").string(), true));
+    masked[1].alpha = 0.0f;
+    TextureDesc both{2, 2, {}, {}};
+    for (const Texel& t : masked) both.linear.insert(both.linear.end(), {t.color.x, t.color.y, t.color.z, t.alpha});
+    leaf.base_color_tex = texture(both);
+    add({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, {}, {0, 1, 2}, {{0, 0}, {1, 0}, {0, 1}}}, leaf, still(translation({-1.5f, 0.1f, 0})));
+    add(make_box(), make_material(vec3(0.8f)), still(identity()));
+    TextureDesc map = io::load_image((directory / "light.hdr").string(), true);
+    for (std::size_t i = 0; i < map.linear.size(); ++i)
+        if (i % 4 != 3) map.linear[i] *= 0.25f;
+    FogDesc fog{};
+    fog.density = 0.05f;
+    fog.height_falloff = 0.1f;
+    fog.base_height = 0.5f;
+    fog.scatter_albedo = vec3(0.9f);
+    fog.inscatter_radiance = {0.1f, 0.1f, 0.2f};
+    fog.anisotropy_g = 0.3f;
+    d.set_environment({0.1f, 0.2f, 0.3f}).set_environment_map(map).set_fog(fog);
+    d.set_camera({{0, 1, 4}, {0, 0.5f, 0}, {0, 1, 0}, 45.0f});
+    const Snapshot coded = session.commit(d);
+
+    for (const char* name : {"metal", "cpu"}) {
+        const auto backend = hal::make_backend(name);
+        const auto a = render(*backend, loaded.session.current()), b = render(*backend, coded);
+        double difference = 0, total = 0;
+        for (std::size_t i = 0; i < a.linear.size(); ++i) {
+            difference += static_cast<double>(length(a.linear[i] - b.linear[i]));
+            total += static_cast<double>(length(b.linear[i]));
+        }
+        std::printf("%s: file against code, relative difference %.2e\n", name, difference / total);
+        CHECK(difference / total < 1e-3);
+    }
+
+    int n = 0;
+    const auto complains = [&](const std::string& json, const std::string& about) {
+        const std::string file = write("bad" + std::to_string(n++) + ".json", json);
+        const std::string message = complaint([&] { io::load_scene(file); });
+        if (!contains(message, about)) std::printf("%s\n  gave: %s\n", json.c_str(), message.c_str());
+        CHECK(contains(message, about));
+    };
+    complains("[1]", "root must be an object");
+    complains("{", "scene JSON");
+    complains(R"({"camra": {}})", "\"camra\" is not a known key");
+    complains(R"({"materials": {"a": {"base_colour": 1}}})", "\"materials.a.base_colour\" is not a known key");
+    complains(R"({"materials": {"a": {"base_color_tex": "x"}}})", "names no texture: x");
+    complains(R"({"materials": {"a": {"opacity": 2}}})", "opacity");
+    complains(R"({"textures": {"a": {"image": "none.png"}}})", "none.png");
+    complains(R"({"meshes": {"a": {}}})", "needs one of");
+    complains(R"({"meshes": {"a": {"primitive": "cone"}}})", "must be \"quad\"");
+    complains(R"({"meshes": {"a": {"positions": [[0, 0]]}}})", "must be an array of 3 numbers");
+    complains(R"({"instances": [{"mesh": "a"}]})", "\"instances[0].mesh\" must name a mesh");
+    complains(R"({"fog": {"density": -1}})", "fog density");
+    complains(R"({"fog": {"density": true}})", "\"fog.density\" must be a number");
+    complains(R"({"environment_map": {}})", "is needed");
+}
+
+void test_example_and_show_scene() {
+    const auto metal = hal::make_backend("metal"), cpu = hal::make_backend("cpu");
+    for (const Snapshot& s : {io::load_scene(std::string(SORA_EXAMPLES) + "/still_life.json").session.current(),
+                              make_builtin_scene("cinema_rain").session.current()}) {
+        const auto a = render(*metal, s), b = render(*cpu, s);
+        double difference = 0, total = 0;
+        for (std::size_t i = 0; i < a.linear.size(); ++i) {
+            difference += static_cast<double>(length(a.linear[i] - b.linear[i]));
+            total += static_cast<double>(length(b.linear[i]));
+        }
+        std::printf("metal against cpu, relative difference %.2e\n", difference / total);
+        CHECK(difference / total < 0.01);
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::string pattern = (fs::temp_directory_path() / "sora-scene-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) return 1;
+    directory = pattern;
+    test_obj();
+    test_images();
+    test_scene();
+    test_example_and_show_scene();
+    fs::remove_all(directory);
+    return test::finish();
+}

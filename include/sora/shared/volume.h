@@ -53,8 +53,11 @@ SORA_HD DistanceSample sample_equiangular(Vec3 origin, Vec3 direction, float t_m
     float a = f_atan(-nearest / d), b = f_atan((t_max - nearest) / d);
     float s = d * f_tan(f_lerp(a, b, u));
     DistanceSample r;
-    r.distance = f_clamp(nearest + s, 0.0f, t_max);
-    r.pdf = b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f;
+    r.distance = nearest + s;
+    // At the end of an endless ray the angle may round to beyond a right one, from where the tangent comes back at the
+    // other end.
+    bool inside = r.distance >= 0.0f && r.distance <= t_max;
+    r.pdf = inside && b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f;
     return r;
 }
 

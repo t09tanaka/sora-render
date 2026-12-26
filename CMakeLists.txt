@@ -76,6 +76,7 @@ add_library(sora STATIC
   src/core/scene.cpp
   src/core/texture.cpp
   src/core/builtin_scenes.cpp
+  src/core/cinema_rain.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp
   src/hal/cpu_ref/cpu_backend.cpp
@@ -89,13 +90,16 @@ add_library(sora STATIC
   src/io/qoi.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp
+  src/io/obj.cpp
   src/io/apple_io.mm
+  src/io/scene_file.mm
   ${embedded_shaders})
 target_include_directories(sora PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(sora PUBLIC SORA_HAS_METAL)
 set_source_files_properties(
   src/hal/metal/metal_context.mm src/hal/metal/metal_scene.mm src/hal/metal/metal_present.mm
   src/hal/metal/metal_fast.mm src/hal/metal/metal_backend.mm src/io/apple_io.mm
+  src/io/scene_file.mm
   PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(sora PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreGraphics" "-framework ImageIO")

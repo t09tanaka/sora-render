@@ -20,7 +20,7 @@ __attribute__((device)) float use_cinema_headers(sora::Material m, sora::Fog fog
     const sora::GlassSample g = sora::sample_glass(n, n, wo, 1.0f / m.ior, 0.5f);
     const sora::BilinearTap t = sora::bilinear_tap(sora::equirect_uv(g.wi), 4u, 2u, true);
     const sora::DistanceSample s = sora::sample_equiangular(wo, g.wi, 1.0f, n, t.fx);
-    const float hole = sora::hole_random(1u, i, i, sora::fog_segment(i), i, i) - sora::coverage(m, t.fy);
+    const float hole = sora::hole_random(1u, i, i, sora::fog_segment(i, 0u), i, i) - sora::coverage(m, t.fy);
     return sora::fog_transmittance(fog, wo, g.wi, s.distance) * sora::phase_hg(fog.anisotropy_g, g.wi.z) * hole *
            sora::absorb(m.absorption, s.distance).x;
 }

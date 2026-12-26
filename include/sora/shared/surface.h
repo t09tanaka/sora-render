@@ -77,10 +77,10 @@ SORA_HD float hole_random(u32 seed, u32 pixel, u32 sample_index, u32 segment, u3
     UInt3 h = pcg3d(pixel, sample_index, seed ^ 0x2545f491u);
     return unit_float(pcg3d(h.x ^ instance, h.y ^ primitive, h.z ^ segment).x);
 }
-// Every bounce has three rays: the path's own, the one to its light and the one from the fog to a light.
-SORA_HD u32 path_segment(u32 depth) { return depth * 3u; }
-SORA_HD u32 light_segment(u32 depth) { return depth * 3u + 1u; }
-SORA_HD u32 fog_segment(u32 depth) { return depth * 3u + 2u; }
+// Every bounce has the path's own ray, the one to its light and up to six from the fog to lights.
+SORA_HD u32 path_segment(u32 depth) { return depth * 8u; }
+SORA_HD u32 light_segment(u32 depth) { return depth * 8u + 1u; }
+SORA_HD u32 fog_segment(u32 depth, u32 k) { return depth * 8u + 2u + k; }
 // Where to go on behind a hole: far enough not to find it again.
 SORA_HD float behind_hole(float distance) { return distance * 1.000001f + 1e-7f; }
 

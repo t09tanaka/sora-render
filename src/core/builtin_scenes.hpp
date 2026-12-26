@@ -1,4 +1,4 @@
-// Built-in test scenes: furnace, cornell, multilight, moving_shadow.
+// Built-in scenes: furnace, cornell, multilight and moving_shadow for tests, cinema_rain for show.
 #pragma once
 
 #include <string_view>
@@ -23,5 +23,10 @@ Camera track_camera(const Camera& base, std::uint32_t frame);
 Mesh make_quad();                    // unit square in the xz plane, facing +y
 Mesh make_box();                     // unit cube centred on the origin, facing out
 Mesh make_sphere(int subdivisions);  // unit icosphere with smooth normals
+// The mesh stretched by `scale`, with texture coordinates in units of length: every triangle is projected along the axis
+// it faces most, so that images stand upright on walls.
+Mesh box_mapped(const Mesh& mesh, Vec3 scale = {1, 1, 1});
+
+Program make_cinema_rain();  // a wet street at night, in cinema_rain.cpp
 
 }  // namespace sora::scene

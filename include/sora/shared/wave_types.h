@@ -27,6 +27,9 @@ SORA_CONSTANT u32 kDimMedium = 256u;
 SORA_CONSTANT u32 kDimsPerSegment = 2u;
 SORA_CONSTANT u32 kDimMediumLight = 0u;
 SORA_CONSTANT u32 kDimMediumDistance = 1u;
+// Light samples in the fog along the ray from the camera, whose noise shows most, and along all others.
+SORA_CONSTANT u32 kFogSamplesFirst = 4u;
+SORA_HD u32 fog_samples(u32 depth) { return depth == 0u ? kFogSamplesFirst : 1u; }
 
 SORA_CONSTANT u32 kRouletteStart = 3u;
 
