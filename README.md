@@ -3,20 +3,21 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.4**, with the layered materials of v0.5. Triangles, a PBR material (Lambert + GGX) with textures,
+**Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with textures,
 normal maps, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
-lights, environment maps, fog, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
+lights, environment maps, fog, a thin lens, bloom and halation, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
 two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
 - `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 1 sample per
   pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
-  with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max. It takes opaque, untextured scenes in
-  clear air only.
+  with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max. Textures,
+  cutouts, smooth glass, environment maps and fog cost more. It leaves out normal maps and layered materials,
+  and refuses an aperture.
 
-A CUDA backend for Linux has both integrators for the same opaque, untextured scenes. It is experimental:
-see [Known limits](#known-limits-in-v04).
+A CUDA backend for Linux has both integrators for opaque, untextured scenes in clear air. It is experimental:
+see [Known limits](#known-limits-in-v05).
 
 ## Build and test
 
@@ -43,8 +44,10 @@ compiler, pkg-config, libpng and json-c.
 ./build/sora-cli --scene cornell --backend metal --width 1280 --height 720 --spp 64 \
   --out out/cornell.png --diagnostics-json out/cornell.json
 
-# a wet street at night: textures, glass, leaves that let light through, normal maps, wet coats and fog (--mode pt only)
+# a wet street at night: textures, glass, leaves that let light through, normal maps, wet coats and fog
 ./build/sora-cli --scene cinema_rain --mode pt --spp 64 --out out/cinema_rain.png
+# the same in the fast mode, without the normal maps and coats
+./build/sora-cli --scene cinema_rain --mode fast --spp 1 --out out/cinema_rain_fast.png
 
 # a scene of your own
 ./build/sora-cli --scene-file examples/still_life.json --spp 64 --out out/still_life.png
@@ -264,12 +267,14 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.4
+### Known limits in v0.5
 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
-  have been checked for syntax and run on a CPU only, so their speed is not known. Like the fast mode, the backend
+  have been checked for syntax and run on a CPU only, so their speed is not known. The backend
   refuses textures, cutouts, glass, environment maps, fog and layered materials.
+- The fast mode draws scenes with normal maps, coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
+  thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
 - `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.

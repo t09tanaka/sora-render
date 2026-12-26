@@ -13,7 +13,12 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
     const float width = float(f.width), height = float(f.height);
     const Vec3 direction = camera_direction(f.camera, float(g.x) + 0.5f, float(g.y) + 0.5f, width, height);
     const float t = frame_sample(f, g, kDimSurfaceTime).x;
-    const RayHit hit = trace_closest(tlas, f.camera.position, direction, t);
+    Sight sight;
+    if (kLooks) {
+        NoBranches none;
+        sight = look_along(f, r, tlas, direction, t, true, hole_key(pixel, kCentreRay, 0u), none);
+    }
+    const RayHit hit = kLooks ? sight.hit : trace_closest(tlas, f.camera.position, direction, t);
 
     SurfacePoint surface;
     surface.depth = 0.0f;
@@ -27,9 +32,12 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
     u32 taps = 0u;
 
     if (hit.instance != kNoHit) {
-        const Surface s = surface_at(r, hit, -direction, t);
-        const u32 side = s.cos_front > 0.0f ? kSeenFromFront : 0u;
-        surface.depth = dot(s.position - f.camera.position, f.camera.forward);
+        const Surface s = kLooks ? sight.surface : surface_at(r, hit, -direction, t);
+        const bool bent = kGlass && sight.events > 0u;  // on its way through glass
+        const u32 side = (s.cos_front > 0.0f ? kSeenFromFront : 0u) | (bent ? kThroughGlass : 0u);
+        // Behind glass it is as far away as light has to travel, so that it is in front of the camera in any case.
+        surface.depth = bent ? sight.distance * dot(direction, f.camera.forward)
+                             : dot(s.position - f.camera.position, f.camera.forward);
         surface.shading_normal = pack_normal(s.ns);
         surface.geometric_normal = pack_normal(s.ng);
         surface.instance = hit.instance | side;
@@ -38,8 +46,27 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
         const PreviousTransform before = r.previous_transforms[hit.instance];
         if ((f.flags & kFastHistory) != 0u && before.instance != kNoHit) {
             const Vec3 old = transform_point(lerp(before.open, before.close, t), s.object_position);
-            const FilmPoint film = camera_project(f.previous_camera, old, width, height);
-            if (film.depth > 0.0f) {
+            FilmPoint film = camera_project(f.previous_camera, old, width, height);
+            if (bent) {
+                // Glass shifts what is behind it. It did so by about as much in the previous frame. A reflection of
+                // something behind the camera moves with the glass, for want of anything better.
+                const FilmPoint straight = camera_project(f.camera, s.position, width, height);
+                const PreviousTransform pane = r.previous_transforms[sight.first_instance];
+                if (film.depth > 0.0f && straight.depth > 0.0f) {
+                    film.x += float(g.x) + 0.5f - straight.x;
+                    film.y += float(g.y) + 0.5f - straight.y;
+                } else if (pane.instance != kNoHit) {
+                    film = camera_project(f.previous_camera,
+                                          transform_point(lerp(pane.open, pane.close, t), sight.first_object_position),
+                                          width, height);
+                }
+                if (film.depth > 0.0f) {
+                    track.x = film.x;
+                    track.y = film.y;
+                    taps = kHasPrevious | matching_points(f, r, film.x, film.y, old, surface.depth, surface,
+                                                          before.instance | side);
+                }
+            } else if (film.depth > 0.0f) {
                 track.x = film.x;
                 track.y = film.y;
                 taps = kHasPrevious |
@@ -50,8 +77,29 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
             const bool known = (taps & kAllTaps) != 0u;
             wanted = known ? float(metal::abs(r.previous_needed[nearest_tap(f, track.x, track.y, taps & kAllTaps)]))
                            : float(f.fresh_samples);
-            if (!scatters(r.materials[s.material])) wanted = 0.0f;
+            if (kLooks ? !scatters(sight.material) || is_black(sight.weight) : !scatters(r.materials[s.material]))
+                wanted = 0.0f;
         }
+    }
+    if (kLooks) {
+        PixelLook look;
+        look.base_color = to_half(hit.instance == kNoHit ? vec3(0.0f) : sight.material.base_color, 1.0f);
+        look.roughness = hit.instance == kNoHit ? 1.0h : half(sight.material.roughness);
+        look.weight = to_half(sight.weight, 1.0f);
+        look.glass = u16(kGlass ? sight.glass & 0xffffu : 0u);
+        look.shown = to_half(sight.shown, f.signal_scale);
+        look.events = u16(sight.events);
+        r.looks[pixel] = look;
+    }
+    if (kGlass) {
+        SeenPoint point;
+        point.position = hit.instance == kNoHit ? vec3(0.0f) : sight.surface.position;
+        point.to_eye = pack_normal(-sight.direction);
+        point.medium = sight.medium;
+        r.points[pixel] = point;
+        const u32 more = metal::simd_sum(sight.events);
+        if (metal::simd_is_first() && more > 0u)
+            atomic_fetch_add_explicit(&counters[kPathRays], more, memory_order_relaxed);
     }
     track.wanted = half(wanted);
     track.taps = u16(taps);
@@ -123,8 +171,8 @@ static u32 previous_reservoir(constant FastParams& f, constant FastBindings& r, 
     if (q.x >= 0 && q.y >= 0 && q.x < int(f.width) && q.y < int(f.height)) {
         const u32 other = u32(q.y) * f.width + u32(q.x);
         const SurfacePoint here = r.previous_surfaces[place], there = r.previous_surfaces[other];
-        if (same_surface(view_position(f.previous_camera, f, at, here.depth), here, here.depth,
-                         view_position(f.previous_camera, f, q, there.depth), there, here.instance))
+        if (same_surface(seen_position(f.previous_camera, f, r.previous_points, at, here), here, here.depth,
+                         seen_position(f.previous_camera, f, r.previous_points, q, there), there, here.instance))
             place = other;
     }
     return best_layer * pixels + place;
@@ -138,14 +186,14 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
     const SurfacePoint surface = r.surfaces[pixel];
     // Nothing has been looked for where nothing is reflected, so the count is zero there: otherwise the next frame
     // would leave a share of its light to samples that do not exist.
-    if (surface.depth <= 0.0f || f.light_count == 0u || !scatters(material_of(r, surface))) {
+    if (surface.depth <= 0.0f || f.light_count == 0u || !scatters(material_of(r, surface, pixel))) {
         for (u32 layer = 0; layer < layers; ++layer)
             r.reservoirs[layer * pixels + pixel] = pack_reservoir(empty_reservoir());
         return;
     }
     const Track track = r.tracks[pixel];
-    const Material material = material_of(r, surface);
-    const ShadingPoint x = stored_point(f.camera, f, g, surface, material);
+    const Material material = material_of(r, surface, pixel);
+    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
     const float candidates = float(kLightCandidates);
     for (u32 layer = 0; layer < layers; ++layer) {
         const ChainSample sample = regular_sample(f, g, layer);
@@ -168,19 +216,20 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
         if (count > 0.0f) {
             const u32 q = place % pixels;
             const TargetPoint old = target_point(stored_point(
-                f.previous_camera, f, metal::uint2(q % f.width, q / f.width), r.previous_surfaces[q], material));
+                f.previous_camera, f, r.previous_points, metal::uint2(q % f.width, q / f.width), r.previous_surfaces[q],
+                material));
             const TargetPoint here = target_point(x);
             Selection s = begin_selection(path_sample(key, 0u).x);
             float mine = 0.0f, theirs = 0.0f;
             if (fresh.light != kNoLight) {
-                const float there = target_at(old, light_at(r, fresh.light, t), kept);
+                const float there = target_at(old, light_at(r, fresh.light, t, kept.b1, kept.b2), kept);
                 mine = mis_balance(candidates * kept.target, count * there) * kept.target * kept.weight;
             }
             float target = 0.0f;
             if (before.light != kNoLight) {
                 // Both weights have to judge a sample by the same light, or they would not add up to
                 // one after it has moved or dimmed. So the stored target is of no use here.
-                const LightTriangle l = light_at(r, before.light, t);
+                const LightTriangle l = light_at(r, before.light, t, before.b1, before.b2);
                 target = target_at(here, l, before);
                 theirs = mis_balance(count * target_at(old, l, before), candidates * target) * target * before.weight;
             }
@@ -245,14 +294,14 @@ kernel void fast_prepare_extra(constant FastParams& f [[buffer(kFastBufParams)]]
 
 // --- Paths ------------------------------------------------------------------------------------------
 
-static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, Vec3 throughput) {
+static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, Vec3 throughput, u32 medium) {
     PathRay ray;
     ray.origin = origin;
     ray.slot = slot;
     ray.direction = pack_normal(direction);
     ray.brdf_pdf = pdf;
     ray.throughput = to_half(throughput, 1.0f);
-    ray.pad0 = 0.0h;
+    ray.medium = u16(medium);
     return ray;
 }
 
@@ -266,9 +315,11 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     const metal::uint2 g(pixel % f.width, pixel / f.width);
     const SurfacePoint surface = r.surfaces[pixel];
     if (surface.depth <= 0.0f || f.max_bounces == 0u) return slot;
-    const Material material = material_of(r, surface);
+    const Material material = material_of(r, surface, pixel);
     if (!scatters(material)) return slot;
-    const ShadingPoint x = stored_point(f.camera, f, g, surface, material);
+    if (kGlass && u32(r.looks[pixel].events) >= f.max_bounces) return slot;
+    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
+    const u32 medium = through_glass(surface) ? r.points[pixel].medium : 0u;
     const ChainSample sample = unpack_sample(packed);
     const float t = path_time(f, r, g, sample);
 
@@ -285,9 +336,11 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     // light the pixels that go on with it, and the weights that divide the work between pixels ignore
     // shadows, so a weight set to zero here would be missing there.
     if (c.light != kNoLight) {
-        const LightTriangle l = light_at(r, c.light, t);
+        LightTriangle l = light_at(r, c.light, t, c.b1, c.b2);
         const LightContribution value = light_contribution(x, l, c.b1, c.b2, kLightShare);
         if (value.target > 0.0f) {
+            if (kAirMatters)
+                l.emission = l.emission * transmitted(f, r, medium, x.origin, value.direction, value.distance);
             slot.diffuse = to_half(l.emission * (value.diffuse * c.weight), f.signal_scale);
             slot.specular = to_half(value.specular * l.emission * c.weight, f.signal_scale);
             direct = {x.origin, index, value.direction * value.distance};
@@ -306,7 +359,7 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival);
     slot.diffuse_weight = to_half(terms.diffuse * scale);
     slot.specular_weight = to_half(terms.specular, scale);
-    ray = scattered_ray(x.origin, index, direction, terms.pdf, vec3(1.0f));
+    ray = scattered_ray(x.origin, index, direction, terms.pdf, vec3(1.0f), medium);
     alive = true;
     return slot;
 }
@@ -425,8 +478,10 @@ kernel void fast_trace(constant FastParams& f [[buffer(kFastBufParams)]],
                        u32 i [[thread_position_in_grid]]) {
     if (i >= c.ray_count[pass.in_queue]) return;
     device const PathRay& ray = r.rays[pass.in_queue][i];
-    const float t = time_of(f, r, path_name(f, r, pass, ray.slot));
-    r.hits[i] = trace_closest(tlas, ray.origin, unpack_normal(ray.direction), t);
+    const PathName name = path_name(f, r, pass, ray.slot);
+    const float t = time_of(f, r, name);
+    r.hits[i] = trace_closest(f, r, tlas, ray.origin, unpack_normal(ray.direction), t,
+                              hole_key(name.pixel, name.sample, path_segment(pass.depth)));
 }
 
 // Diffuse light that the previous frame shows at a surface point, if it shows the point at all, without
@@ -460,6 +515,7 @@ static bool cached_light(constant FastParams& f, constant FastBindings& r, Surfa
 // A light sample that waits for its visibility.
 struct PendingLight {
     bool valid;
+    Vec3 origin;
     Vec3 to_light;  // all the way
     Vec3 radiance;  // that arrives if nothing is in between
 };
@@ -469,15 +525,19 @@ struct PendingLight {
 SORA_CONSTANT u32 kDimGoOn = 1024u;
 
 // One scattering event at the end of a ray: returns the light that the surface itself sends back, chooses
-// one light sample, and replaces the ray by the scattered one. `alive` tells whether there is one.
-static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHit hit, u32 depth, bool mirrored,
-                         u32 key, float t, thread Vec3& origin, thread Vec3& direction, thread float& pdf,
-                         thread Vec3& throughput, thread PendingLight& sample, thread bool& alive) {
+// one light sample, and replaces the ray by the scattered one, which may be in another `medium`. `alive` tells whether
+// there is one. No path is scattered more than `last` times. With `solid` the surface is taken for one without glass.
+static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHit hit, u32 depth, u32 last,
+                         bool mirrored, bool solid, u32 key, float t, thread Vec3& origin, thread Vec3& direction, thread float& pdf,
+                         thread Vec3& throughput, thread u32& medium, thread PendingLight& sample, thread bool& alive) {
     alive = sample.valid = false;
-    if (hit.instance == kNoHit) return throughput * f.environment;
+    if (kFog || (kGlass && hit.instance != kNoHit))
+        throughput = throughput * transmitted(f, r, medium, origin, direction, hit.instance == kNoHit ? 1e30f : hit.distance);
+    if (hit.instance == kNoHit) return throughput * sky(f, r, direction);
     const Vec3 wo = -direction;
     const Surface s = surface_at(r, hit, wo, t);
-    const Material m = r.materials[s.material];
+    Material m = kTextures ? material_at(r, hit) : r.materials[s.material];
+    if (kGlass && solid) m.transmission = 0.0f;
     Vec3 light = vec3(0.0f);
     if (s.cos_front > 0.0f && s.first_light != kNoLight) {
         light = throughput * m.emission *
@@ -489,31 +549,54 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     Vec3 known;
     float share = 1.0f;
     bool reflection_only = false;
-    if (m.metallic < 1.0f && !is_black(m.base_color) && cached_light(f, r, s, hit, mirrored, known)) {
+    if (m.metallic < 1.0f && !is_black(m.base_color) && !(kGlass && m.transmission > 0.0f) &&
+        cached_light(f, r, s, hit, mirrored, known)) {
         const float cos_o = dot(s.ns, wo);
         light = light + throughput * m.base_color * known * diffuse_transmission(m, cos_o);
         reflection_only = true;
         share = f_clamp(max_component(throughput * specular_albedo(m, cos_o)), kLeastSurvival, 1.0f);
         if (m.metallic <= 0.0f && m.specular <= 0.0f) share = 0.0f;
     }
-    if (depth >= f.max_bounces || !scatters(m) || path_sample(key, kDimGoOn + depth).x >= share) return light;
+    if (depth >= last || !scatters(m) || path_sample(key, kDimGoOn + depth).x >= share) return light;
     ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
     if (reflection_only) {
         x.brdf.diffuse = 0.0f;
         x.brdf.p_spec = 1.0f;
     }
-    origin = x.origin;
-    const LightChoice c = choose_light(f, r, x, kBounceCandidates, kBounceLightShare, path_sample(key, dim),
-                                       path_sample(key, dim + 1u), t);
+    origin = sample.origin = x.origin;
+    const float opaque = kGlass ? 1.0f - m.transmission : 1.0f;
+    LightChoice c;
+    c.light = kNoLight;
+    if (!kGlass || opaque > 0.0f)
+        c = choose_light(f, r, x, kBounceCandidates, kBounceLightShare, path_sample(key, dim), path_sample(key, dim + 1u), t);
     if (c.light != kNoLight) {
-        const LightTriangle l = light_at(r, c.light, t);
+        const LightTriangle l = light_at(r, c.light, t, c.b1, c.b2);
         const LightContribution value = light_contribution(x, l, c.b1, c.b2, kBounceLightShare);
         sample.valid = value.target > 0.0f;
         sample.to_light = value.direction * value.distance;
         sample.radiance =
             throughput * (m.base_color * value.diffuse + value.specular) * l.emission * (c.weight / share);
+        if (kGlass) sample.radiance = sample.radiance * opaque;
+        if (kAirMatters && sample.valid)
+            sample.radiance = sample.radiance * transmitted(f, r, medium, x.origin, value.direction, value.distance);
     }
-    const Sample2 lobe = path_sample(key, dim + 2u);
+    Sample2 lobe = path_sample(key, dim + 2u);
+    if (kGlass && lobe.x < m.transmission) {
+        const GlassSample g = sample_glass(s.ng, s.ns, wo, s.cos_front > 0.0f ? 1.0f / m.ior : m.ior, lobe.x / m.transmission);
+        if (g.refracted) {
+            throughput = throughput * m.base_color;
+            origin = offset_origin(s.position, -s.ng);
+            medium = s.cos_front > 0.0f ? s.material + 1u : 0u;
+        }
+        const float survival = f_clamp(max_component(throughput), kLeastSurvival, 1.0f);
+        if (is_black(throughput) || lobe.y >= survival) return light;
+        direction = g.wi;
+        pdf = kDeltaPdf;
+        throughput = throughput / survival;
+        alive = true;
+        return light;
+    }
+    if (kGlass) lobe.x = (lobe.x - m.transmission) / opaque;
     const Vec3 wi = sample_direction(x.brdf, lobe.x, path_sample(key, dim + 3u));
     direction = to_world(x.basis, wi);
     if (!(x.brdf.wo.z > 0.0f && wi.z > 0.0f && dot(s.ng, direction) > 0.0f)) return light;
@@ -552,22 +635,24 @@ kernel void fast_bounce(constant FastParams& f [[buffer(kFastBufParams)]],
         if (pass.depth == 1u && hit.instance != kNoHit)
             slot.nearness = to_half(nearness(r.surfaces[name.pixel].depth, hit.distance));
         Vec3 origin, direction = unpack_normal(ray.direction), throughput = from_half(ray.throughput, 1.0f);
+        if (kAirMatters) origin = ray.origin;
         float pdf = ray.brdf_pdf;
+        u32 medium = kGlass ? u32(ray.medium) : 0u;
         const float t = time_of(f, r, name);
         PendingLight sample;
         const bool mirrored = pass.depth == 1u && slot.diffuse_weight == 0.0h;
-        const Vec3 light = scatter_once(f, r, hit, pass.depth, mirrored, path_key(f, name), t, origin, direction, pdf,
-                                        throughput, sample, alive);
+        const Vec3 light = scatter_once(f, r, hit, pass.depth, f.max_bounces, mirrored, false, path_key(f, name), t, origin,
+                                        direction, pdf, throughput, medium, sample, alive);
         lit = sample.valid;
         if (lit) {
-            shadow.origin = origin;
+            shadow.origin = sample.origin;
             shadow.slot = ray.slot;
             shadow.to_light = sample.to_light;
             shadow.shutter_t = t;
             shadow.radiance = to_half(sample.radiance, f.signal_scale);
             shadow.pad0 = 0.0h;
         }
-        if (alive) next = scattered_ray(origin, ray.slot, direction, pdf, throughput);
+        if (alive) next = scattered_ray(origin, ray.slot, direction, pdf, throughput, medium);
         if (!is_black(light))  // most rays end on something that does not shine
             add_arrived(slot, light, f.signal_scale);
     }
@@ -575,6 +660,32 @@ kernel void fast_bounce(constant FastParams& f [[buffer(kFastBufParams)]],
     if (alive) r.rays[pass.in_queue ^ 1u][at] = next;
     const u32 shadow_at = append({&group_totals[1], &group_bases[1], lane}, &counters[kShadowCount], lit ? 1u : 0u);
     if (lit) r.shadow_rays[shadow_at] = shadow;
+}
+
+// What the fog on the way of each ray adds to its path. The light that it takes away is up to scatter_once(). Exists only
+// for scenes with fog, and runs on its own: a slot takes light from one thread at a time.
+kernel void fast_medium(constant FastParams& f [[buffer(kFastBufParams)]],
+                        constant FastBindings& r [[buffer(kFastBufBindings)]],
+                        constant FastPass& pass [[buffer(kFastBufPass)]],
+                        Tlas tlas [[buffer(kFastBufTlas)]],
+                        device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                        u32 i [[thread_position_in_grid]]) {
+    u32 shadow_rays = 0u;
+    if (i < atomic_load_explicit(&counters[pass.in_queue], memory_order_relaxed)) {
+        const PathRay ray = r.rays[pass.in_queue][i];
+        if (!kGlass || ray.medium == 0u) {
+            const PathName name = path_name(f, r, pass, ray.slot);
+            const RayHit hit = r.hits[i];
+            const Vec3 light = fog_on_the_way(f, r, tlas, ray.origin, unpack_normal(ray.direction),
+                                              hit.instance == kNoHit ? 1e30f : hit.distance, time_of(f, r, name),
+                                              pass.depth, path_key(f, name), hole_key(name.pixel, name.sample, 0u),
+                                              shadow_rays);
+            if (!is_black(light)) add_arrived(r.slots[ray.slot], from_half(ray.throughput, 1.0f) * light, f.signal_scale);
+        }
+    }
+    shadow_rays = metal::simd_sum(shadow_rays);
+    if (metal::simd_is_first() && shadow_rays > 0u)
+        atomic_fetch_add_explicit(&counters[kShadowRays], shadow_rays, memory_order_relaxed);
 }
 
 // All that is left of the paths, in one go. Few get this far, and a dispatch for each scattering event
@@ -595,17 +706,25 @@ kernel void fast_finish(constant FastParams& f [[buffer(kFastBufParams)]],
         Vec3 origin = ray.origin, direction = unpack_normal(ray.direction);
         Vec3 throughput = from_half(ray.throughput, 1.0f), sum = vec3(0.0f);
         float pdf = ray.brdf_pdf;
+        u32 medium = kGlass ? u32(ray.medium) : 0u;
         bool alive = true;
         for (u32 depth = pass.depth; alive; ++depth) {
-            const RayHit hit = trace_closest(tlas, origin, direction, t);
+            const RayHit hit =
+                trace_closest(f, r, tlas, origin, direction, t, hole_key(name.pixel, name.sample, path_segment(depth)));
             ++path_rays;
+            if (kFog && medium == 0u)
+                sum = sum + throughput * fog_on_the_way(f, r, tlas, origin, direction,
+                                                        hit.instance == kNoHit ? 1e30f : hit.distance, t, depth, key,
+                                                        hole_key(name.pixel, name.sample, 0u), shadow_rays);
             PendingLight sample;
-            sum = sum +
-                  scatter_once(f, r, hit, depth, false, key, t, origin, direction, pdf, throughput, sample, alive);
+            sum = sum + scatter_once(f, r, hit, depth, f.max_bounces, false, false, key, t, origin, direction, pdf,
+                                     throughput, medium, sample, alive);
             if (!sample.valid) continue;
             ++shadow_rays;
             const float distance = length(sample.to_light);
-            if (visible(tlas, origin, sample.to_light / distance, distance, t)) sum = sum + sample.radiance;
+            if (visible(f, r, tlas, sample.origin, sample.to_light / distance, distance, t,
+                        hole_key(name.pixel, name.sample, light_segment(depth))))
+                sum = sum + sample.radiance;
         }
         add_arrived(slot, sum, f.signal_scale);
     }
@@ -629,8 +748,11 @@ kernel void fast_shadow(constant FastParams& f [[buffer(kFastBufParams)]],
     device const ShadowRay& s = r.shadow_rays[i];
     const Vec3 to_light = s.to_light;
     const float distance = length(to_light);
-    if (!visible(tlas, s.origin, to_light / distance, distance, s.shutter_t)) return;
-    if (s.shutter_t != time_of(f, r, path_name(f, r, pass, s.slot)))
+    const PathName name = path_name(f, r, pass, s.slot);
+    if (!visible(f, r, tlas, s.origin, to_light / distance, distance, s.shutter_t,
+                 hole_key(name.pixel, name.sample, light_segment(pass.depth - 1u))))
+        return;
+    if (s.shutter_t != time_of(f, r, name))
         atomic_fetch_add_explicit(&counters[kTimeMismatchCount], 1u, memory_order_relaxed);
     add_arrived(r.slots[s.slot], from_half(s.radiance, 1.0f), 1.0f);
 }
@@ -648,17 +770,200 @@ kernel void fast_direct(constant FastParams& f [[buffer(kFastBufParams)]],
     const Vec3 to_light = s.to_light;
     const float distance = length(to_light);
     device PathSlot& slot = r.slots[s.slot];
-    if (!visible(tlas, s.origin, to_light / distance, distance, time_of(f, r, path_name(f, r, pass, s.slot))))
+    const PathName name = path_name(f, r, pass, s.slot);
+    if (!visible(f, r, tlas, s.origin, to_light / distance, distance, time_of(f, r, name),
+                 hole_key(name.pixel, name.sample, light_segment(0u))))
         slot.diffuse = slot.specular = metal::half3(0.0h);
 }
 
-// --- Per-pixel sums -----------------------------------------------------------------------------------
+// --- The veil -----------------------------------------------------------------------------------------
 
 static bool finite(Vec3 v) {
     return ((float_bits(v.x) & 0x7f800000u) != 0x7f800000u) && ((float_bits(v.y) & 0x7f800000u) != 0x7f800000u) &&
            ((float_bits(v.z) & 0x7f800000u) != 0x7f800000u);
 }
 static bool any_nan(Vec3 v) { return is_nan_bits(v.x) || is_nan_bits(v.y) || is_nan_bits(v.z); }
+
+struct RayCounts {
+    u32 path, shadow;
+};
+
+// Light that comes along a ray, by a path of its own with no filter behind it. If the first surface is known already, `hit`
+// tells it; then the result is what that reflects, without its own light and without what it lets pass if it is glass in
+// part. `depth` is at least one: light samples at the first hits of other paths have weights of their own. `reach` is the
+// length of the first ray.
+static Vec3 follow_path(constant FastParams& f, constant FastBindings& r, Tlas tlas, bool known, RayHit hit, u32 depth,
+                        u32 last, Vec3 origin, Vec3 direction, u32 medium, u32 key, HoleKey hole, float t,
+                        thread RayCounts& rays, thread float& reach) {
+    Vec3 sum = vec3(0.0f), throughput = vec3(1.0f);
+    reach = -1.0f;
+    float pdf = known ? 0.0f : kDeltaPdf;
+    if (known) hit.distance = 0.0f;  // whatever is on the way has been taken care of
+    bool alive = true;
+    for (; alive; ++depth) {
+        if (!known) {
+            hole.segment = path_segment(depth);
+            hit = trace_closest(f, r, tlas, origin, direction, t, hole);
+            ++rays.path;
+            if (reach < 0.0f) reach = hit.instance == kNoHit ? 1e6f : hit.distance;
+            if (kFog && medium == 0u)
+                sum = sum + throughput * fog_on_the_way(f, r, tlas, origin, direction,
+                                                        hit.instance == kNoHit ? 1e30f : hit.distance, t, depth, key, hole,
+                                                        rays.shadow);
+        }
+        PendingLight sample;
+        sum = sum + scatter_once(f, r, hit, depth, last, false, known, key, t, origin, direction, pdf, throughput, medium, sample,
+                                 alive);
+        if (known) reach = 0.0f;
+        known = false;
+        if (!sample.valid) continue;
+        ++rays.shadow;
+        const float distance = length(sample.to_light);
+        hole.segment = light_segment(depth);
+        if (visible(f, r, tlas, sample.origin, sample.to_light / distance, distance, t, hole)) sum = sum + sample.radiance;
+    }
+    return sum;
+}
+
+// Collects the veil along the way to the surface of a pixel: the light of lamps in the fog, and one of the branches that
+// light may take at glass, which are chosen by how much of it takes them.
+struct VeilBranches {
+    constant FastParams& f;
+    constant FastBindings& r;
+    Tlas tlas;
+    float t;
+    Sample2 pick, point;
+    float along;
+    HoleKey hole;
+    Vec3 light;
+    Selection selection;
+    Branch chosen;
+    float target;
+    thread RayCounts& rays;
+
+    void add(Branch b) {
+        const float weight = max_component(b.throughput);
+        selection = select(selection, weight);
+        if (!selection.taken) return;
+        chosen = b;
+        target = weight;
+    }
+    void segment(Vec3 origin, Vec3 direction, float end, Vec3 weight, u32 events) {
+        if (events >= f.max_bounces || f.light_count == 0u) return;
+        hole.segment = fog_segment(events, 0u);
+        const Vec3 found = fog_light(f, r, tlas, origin, direction, end, t, kFogCandidates, rotate_r2(pick, events),
+                                     rotate_r2(point, events), fraction(along + float(events) * 0.61803399f), hole, rays.shadow);
+        light = light + weight * f.fog.scatter_albedo * found;
+    }
+};
+
+// The light of one frame, and what is known of its noise.
+struct VeilSum {
+    Vec3 light;
+    float mean, squares;
+    void add(Vec3 v) {
+        const float level = luminance(v);
+        light = light + v;
+        mean += level;
+        squares += level * level;
+    }
+};
+static void store_veil(constant FastParams& f, constant FastBindings& r, device atomic_uint* counters, u32 pixel, VeilSum sum,
+                       float near, RayCounts rays) {
+    const float share = 1.0f / float(f.veil_samples), unit = f.signal_scale * share;
+    if (!finite(sum.light)) {
+        atomic_fetch_add_explicit(&counters[any_nan(sum.light) ? kNanCount : kInfCount], 1u, memory_order_relaxed);
+        sum = {vec3(0.0f), 0.0f, 0.0f};
+    }
+    VeilHistory fresh;
+    fresh.color = metal::half4(to_half(sum.light, unit), 0.0h);
+    fresh.near = near;
+    fresh.pad0 = 0.0f;
+    fresh.mean = sum.mean * unit;
+    fresh.squares = sum.squares * unit * f.signal_scale;
+    r.veil_history[pixel] = fresh;
+    r.veil[0][pixel] = fresh.color;
+    rays.path = metal::simd_sum(rays.path);
+    rays.shadow = metal::simd_sum(rays.shadow);
+    if (metal::simd_is_first() && rays.path + rays.shadow > 0u) {
+        atomic_fetch_add_explicit(&counters[kPathRays], rays.path, memory_order_relaxed);
+        atomic_fetch_add_explicit(&counters[kShadowRays], rays.shadow, memory_order_relaxed);
+    }
+}
+struct VeilRandom {
+    Sample2 pick, point, along;
+    HoleKey hole;
+};
+static VeilRandom veil_random(constant FastParams& f, metal::uint2 g, u32 k) {
+    const u32 code = morton_code(g.x, g.y), number = f.first_sample * kVeilSamples + k;
+    return {sample_2d_screen(f.seed, code, number, kDimVeil * 4u), sample_2d_screen(f.seed, code, number, (kDimVeil + 1u) * 4u),
+            sample_2d_screen(f.seed, code, number, (kDimVeil + 2u) * 4u),
+            hole_key(g.y * f.width + g.x, kVeilRay + (number & 0xffffffu), 0u)};
+}
+
+// Fog in front of the pixels that show no glass, which are most of them.
+kernel void fast_veil(constant FastParams& f [[buffer(kFastBufParams)]],
+                      constant FastBindings& r [[buffer(kFastBufBindings)]],
+                      Tlas tlas [[buffer(kFastBufTlas)]],
+                      device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                      metal::uint2 g [[thread_position_in_grid]]) {
+    const u32 pixel = g.y * f.width + g.x;
+    if (kGlass && r.looks[pixel].glass != 0u) return;  // see fast_veil_glass()
+    VeilSum sum = {vec3(0.0f), 0.0f, 0.0f};
+    RayCounts rays = {0u, 0u};
+    if (kFog && f.max_bounces > 0u && f.light_count > 0u) {
+        const Vec3 direction =
+            camera_direction(f.camera, float(g.x) + 0.5f, float(g.y) + 0.5f, float(f.width), float(f.height));
+        const float t = frame_sample(f, g, kDimSurfaceTime).x, depth = r.surfaces[pixel].depth;
+        const float end = depth > 0.0f ? depth / dot(direction, f.camera.forward) : 1e30f;
+        for (u32 k = 0; k < f.veil_samples; ++k) {
+            VeilRandom u = veil_random(f, g, k);
+            u.hole.segment = fog_segment(0u, 0u);
+            sum.add(f.fog.scatter_albedo * fog_light(f, r, tlas, f.camera.position, direction, end, t, kFogCandidates, u.pick,
+                                                     u.point, u.along.x, u.hole, rays.shadow));
+        }
+    }
+    store_veil(f, r, counters, pixel, sum, 0.0f, rays);
+}
+
+// The same for pixels that show glass, on every part of the way through it, and one of its branches.
+kernel void fast_veil_glass(constant FastParams& f [[buffer(kFastBufParams)]],
+                            constant FastBindings& r [[buffer(kFastBufBindings)]],
+                            Tlas tlas [[buffer(kFastBufTlas)]],
+                            device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                            metal::uint2 g [[thread_position_in_grid]]) {
+    const u32 pixel = g.y * f.width + g.x;
+    if (r.looks[pixel].glass == 0u) return;
+    const Vec3 direction = camera_direction(f.camera, float(g.x) + 0.5f, float(g.y) + 0.5f, float(f.width), float(f.height));
+    const float t = frame_sample(f, g, kDimSurfaceTime).x;
+    VeilSum sum = {vec3(0.0f), 0.0f, 0.0f};
+    RayCounts rays = {0u, 0u};
+    float near = 0.0f, near_weight = 0.0f;
+    for (u32 k = 0; k < f.veil_samples; ++k) {
+        const VeilRandom u = veil_random(f, g, k);
+        VeilBranches way = {f, r, tlas, t, u.pick, u.point, u.along.x, u.hole, vec3(0.0f), begin_selection(u.along.y),
+                            {}, 0.0f, rays};
+        // The same way as in fast_gbuffer(), whose random numbers for holes these are.
+        const Sight sight = look_along(f, r, tlas, direction, t, false, hole_key(pixel, kCentreRay, 0u), way);
+        rays.path += sight.events + 1u;
+        if (way.target > 0.0f) {
+            const Branch b = way.chosen;
+            const u32 before = b.on_surface ? 1u : 0u;
+            float reach = 0.0f;
+            const Vec3 light = b.throughput * follow_path(f, r, tlas, b.on_surface, b.hit, b.event + before,
+                                                          f.max_bounces + before, b.origin, b.direction, b.medium,
+                                                          pcg3d(pixel, u.hole.sample, f.seed).y, u.hole, t, rays, reach);
+            const float weight = luminance(light) + 1e-6f;
+            near += weight / f_max(b.distance + reach, 1e-3f);
+            near_weight += weight;
+            way.light = way.light + light * contribution_weight(way.selection.sum, way.target);
+        }
+        sum.add(way.light);
+    }
+    store_veil(f, r, counters, pixel, sum, near_weight > 0.0f ? near / near_weight : 0.0f, rays);
+}
+
+// --- Per-pixel sums -----------------------------------------------------------------------------------
 
 // The samples that a pixel has got in this frame, up to the round of `pass`: sums over its two chains.
 struct FreshSamples {

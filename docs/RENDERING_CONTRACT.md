@@ -185,8 +185,10 @@ image only; `include/sora/shared/optics.h` defines them. All are off at strength
 
 ## 8. Fast mode
 
-`--mode fast` does not support textures, holes, glass, environment maps, fog and sections 3.4 to 3.8 yet, and refuses scenes that use them.
-It estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
+`--mode fast` leaves out sections 3.4 to 3.8. Scenes that use them are drawn as if they did not: without normal maps and
+layers, with rough glass as smooth glass and with panes that block shadow rays. `sora-cli` says so on stderr.
+Everything else, textures, holes, glass, environment maps and fog included, is supported on Metal. The CUDA backend
+refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
 
 - **Pixels.** Light is computed for the surface at the pixel centre only. Pixels that show several surfaces
@@ -197,6 +199,11 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   something in front of the light, be it a part of its own mesh, or another light; or the light also
   scatters light, so that both have to be seen together. Detail of the light on a surface below the size of
   a pixel is lost.
+- **Textures and glass.** Colour and roughness of a textured surface are averaged over the pixel, with up to 8 x 8
+  lookups. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
+  surface that is lit and filtered as if it were seen directly.
+- **Veil.** Light of lamps scattered in fog on the way to that surface, and whatever glass shows besides it, are
+  estimated apart from it, with a history and a filter of their own.
 - **Reuse.** A light sample may come from the previous frame, where another pixel of the same surface has
   used it. Weights that sum to one (balance heuristic) keep the estimate unbiased, provided that whatever can
   be chosen now could have been chosen then. For that

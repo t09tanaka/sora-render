@@ -438,11 +438,30 @@ void test_settings() {
     CHECK(rejects([](auto& m) { m.thin = 2; }));
     CHECK(rejects([](auto& m) { m.normal_tex = 7; }));
 
-    MaterialDesc silk = make_material(vec3(0.5f));
-    silk.sheen = 1;
-    auto fast = settings(16, 1, 2);
+}
+
+// The fast mode has none of this, and shows the plain material below it: the very same image, not something in between.
+void test_fast_mode() {
+    std::printf("fast mode\n");
+    auto fast = settings(64, 1, 4);
     fast.mode = hal::RenderMode::kFast;
-    CHECK(test::throws([&] { render(*metal, ball(silk, false), fast); }));
+    const auto same = [&](MaterialDesc layered, const MaterialDesc& plain) {
+        const auto a = render(*metal, ball(layered, true), fast), b = render(*metal, ball(plain, true), fast);
+        CHECK(a.stats.nan_count + a.stats.inf_count == 0 && a.stats.mean_luminance > 0);
+        CHECK(std::equal(a.linear.begin(), a.linear.end(), b.linear.begin(), b.linear.end()));
+    };
+    const MaterialDesc paint = make_material({0.6f, 0.4f, 0.2f}, 0.4f, 0.3f);
+    MaterialDesc layered = paint;
+    layered.clearcoat = layered.sheen = layered.anisotropy = layered.multiscatter = layered.subsurface = 0.8f;
+    layered.thin = 1;
+    same(layered, paint);
+    same(frosted(0.5f), make_glass(1.5f));
+    MaterialDesc pane = make_glass(1.5f);
+    pane.thin = 1;
+    same(pane, make_glass(1.5f));
+
+    const auto street = render(*metal, make_cinema_rain(), fast);
+    CHECK(street.stats.nan_count + street.stats.inf_count == 0 && street.stats.mean_luminance > 0);
 }
 
 }  // namespace
@@ -458,5 +477,6 @@ int main() {
     test_panes();
     test_parity();
     test_settings();
+    test_fast_mode();
     return test::finish();
 }

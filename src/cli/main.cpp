@@ -327,6 +327,10 @@ int run(Options o) {
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = ms_since(start);  // charged to the first frame only
 
+    if (o.config.mode == sora::hal::RenderMode::kFast &&
+        (sora::scene::features(*program.session.current().state) & ~sora::hal::kFastFeatures) != 0)
+        std::fprintf(stderr, "sora-cli: the fast mode leaves out normal maps, coats and the like; --mode pt shows them\n");
+
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
     const auto sequence_start = Clock::now();
