@@ -240,7 +240,7 @@ SORA_CONSTANT float kDiffuseMemory = 32.0f;
 // samples, but what they lack shows less.
 SORA_CONSTANT float kGoodDiffuse = 0.001f;
 SORA_CONSTANT float kGoodSpecular = 0.004f;
-SORA_CONSTANT float kMaxExtraSamples = 8.0f;
+SORA_CONSTANT float kMaxExtraSamples = 3.0f;
 SORA_CONSTANT u32 kFirstFrameSamples = 64u;  // without any history
 SORA_CONSTANT u32 kHiddenFirstSamples = 16u;  // the same if nobody sees that frame
 SORA_CONSTANT u32 kRevealedSamples = 4u;     // for a surface that has just come into view
