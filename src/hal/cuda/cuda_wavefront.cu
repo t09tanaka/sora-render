@@ -35,7 +35,9 @@ __global__ void raygen(FrameData f, WaveParams w, Paths p, RayItem* rays) {
     p.throughput[id] = vec3(1);
     p.radiance[id] = vec3(0);
     p.pdf[id] = 0;
-    rays[id] = {frame.camera.position, 1e30f, d, id};
+    LensRay through{frame.camera.position, d};
+    if (frame.lens.radius > 0.0f) through = thin_lens_ray(frame.camera, frame.lens, d, random_pair(frame, w, id, kDimLens));
+    rays[id] = {through.origin, 1e30f, through.direction, id};
 }
 
 __global__ void intersect(FrameData f, Paths p, const RayItem* rays, u32 depth) {

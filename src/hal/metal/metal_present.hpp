@@ -2,6 +2,7 @@
 #pragma once
 
 #include "hal/metal/metal_context.hpp"
+#include "hal/metal/metal_types.h"
 #include "hal/render_backend.hpp"
 
 namespace sora::hal {
@@ -22,19 +23,25 @@ class Presenter {
 public:
     explicit Presenter(MetalContext& context) : context_(context) {}
 
-    void prepare();  // compiles the kernel
+    void prepare();  // compiles the kernels
     // Makes room for an image, not in the memory of one that the host still holds. Returns the buffer the
     // linear image ends up in; an integrator may write its result there and pass the same buffer to encode().
     id<MTLBuffer> allocate(std::uint32_t pixels);
-    // `film` holds the sum of `samples` samples per pixel.
+    // `film` holds the sum of `samples` samples per pixel. The camera matters for optics only.
     void encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config, id<MTLBuffer> film,
-                std::uint32_t samples);
+                std::uint32_t samples, const CameraBasis& camera);
     // Hands over the finished image without copying it; the command buffer must have completed.
     void read(const RenderConfig& config, RenderOutput& out);
 
 private:
+    void encode_optics(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config,
+                       const PresentParams& display, const CameraBasis& camera);
+
     MetalContext& context_;
     id<MTLComputePipelineState> pipeline_;
+    id<MTLLibrary> library_;
+    id<MTLComputePipelineState> extract_, down_, up_, develop_;  // of the optics, compiled when first needed
+    id<MTLBuffer> glow_;
     SharedBuffers linear_buffers_, rgba_buffers_;
     std::shared_ptr<SharedBuffers::Buffer> linear_, rgba_;  // of the image being made
     id<MTLBuffer> sums_, lut_;

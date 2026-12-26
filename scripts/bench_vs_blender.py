@@ -54,7 +54,9 @@ DEFAULT_SPP = {"pt": 64, "fast": 1}
 # Options of sora-cli that the harness sets itself, and those that change the image on purpose.
 RESERVED_OPTIONS = {"--scene", "--backend", "--mode", "--width", "--height", "--spp", "--max-bounces", "--seed",
                     "--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--export-scene-json", "--diagnostics-json", "--shot-json", "--lut", "--grain"}
+                    "--export-scene-json", "--diagnostics-json", "--shot-json", "--lut", "--grain",
+                    "--bloom", "--bloom-threshold", "--halation", "--vignette", "--ca", "--aperture", "--f-stop",
+                    "--focus-distance", "--aperture-blades"}
 # Parts of a frame as sora-cli reports them. fixed_ms is what remains without trace and restir, the
 # cost that fewer samples cannot reduce; io_ms runs beside the next frame and is not part of its time.
 BREAKDOWN = ("sync_ms", "trace_ms", "restir_ms", "denoise_ms", "post_ms", "fixed_ms", "io_ms")

@@ -3,7 +3,7 @@ add_library(sora-oracle STATIC oracle/oracle.cpp)
 
 set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning)
 if(APPLE)
-  list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes memory_guard cinema scene_file gltf_loader)
+  list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes memory_guard cinema scene_file gltf_loader camera_optics)
 elseif(SORA_ENABLE_CUDA)
   list(APPEND sora_tests cuda_backend parity)
 endif()

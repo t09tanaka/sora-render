@@ -162,6 +162,13 @@ Shot load_shot(const std::string& path) {
             shot.camera_vfov_deg = camera->number("vfov_deg");
             if (shot.camera_vfov_deg && !(*shot.camera_vfov_deg > 0.0f && *shot.camera_vfov_deg < 180.0f))
                 camera->fail("vfov_deg", "must be between 0 and 180");
+            shot.aperture = camera->number("aperture");
+            shot.f_stop = camera->number("f_stop");
+            shot.focus_distance = camera->number("focus_distance");
+            shot.aperture_blades = camera->integer("aperture_blades");
+            if (shot.aperture && shot.f_stop) camera->fail("f_stop", "and aperture exclude each other");
+            if (shot.aperture && !(*shot.aperture >= 0.0f)) camera->fail("aperture", "must not be negative");
+            if (shot.f_stop && !(*shot.f_stop > 0.0f)) camera->fail("f_stop", "must be positive");
             camera->finish();
         }
         shot.exposure_ev = root.number("exposure_ev");

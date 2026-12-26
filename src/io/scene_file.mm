@@ -69,6 +69,13 @@ private:
         assign(c.up, o.triple("up"));
         assign(c.vfov_deg, o.number("vfov_deg"));
         if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f)) o.fail("vfov_deg", "must be between 0 and 180");
+        const auto aperture = o.number("aperture"), f_stop = o.number("f_stop");
+        if (aperture && f_stop) o.fail("f_stop", "and aperture exclude each other");
+        if (f_stop && !(*f_stop > 0.0f)) o.fail("f_stop", "must be positive");
+        assign(c.aperture_radius, aperture);
+        assign(c.f_stop, f_stop);
+        assign(c.focus_distance, o.number("focus_distance"));
+        assign(c.aperture_blades, o.integer("aperture_blades"));
         o.finish();
         builder_.delta.set_camera(c);
     }

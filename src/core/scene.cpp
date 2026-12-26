@@ -165,6 +165,22 @@ void validate(const Camera& c) {
         throw std::invalid_argument("degenerate camera: position equals target, or up is parallel to the view");
     if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f))
         throw std::invalid_argument("the camera's vfov_deg must be between 0 and 180");
+    const auto length_or_zero = [](float v) { return v >= 0.0f && std::isfinite(v); };
+    if (!length_or_zero(c.aperture_radius) || !length_or_zero(c.f_stop) || !length_or_zero(c.focus_distance))
+        throw std::invalid_argument("the camera's aperture, f_stop and focus_distance must be finite and not negative");
+    if (c.aperture_blades != 0 && (c.aperture_blades < 5 || c.aperture_blades > 9))
+        throw std::invalid_argument("the camera's aperture_blades must be 0 or from 5 to 9");
+}
+
+Lens camera_lens(const Camera& c) {
+    float radius = c.aperture_radius;
+    if (c.f_stop > 0.0f) {
+        // Half the height of 35 mm film is 12 mm; the focal length follows from the field of view.
+        const float focal = 0.012f / std::tan(c.vfov_deg * kPi / 360.0f);
+        radius = focal / (2.0f * c.f_stop);
+    }
+    const float focus = c.focus_distance > 0.0f ? c.focus_distance : length(c.target - c.position);
+    return {radius, focus, c.aperture_blades, 0u};
 }
 
 CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_t height) {

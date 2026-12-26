@@ -71,6 +71,60 @@ SORA_HD FilmPoint camera_project(CameraBasis c, Vec3 p, float width, float heigh
     return r;
 }
 
+// Thin lens of the camera. radius == 0 is the pinhole, and then nothing below is used.
+struct Lens {
+    float radius;          // of the aperture, in scene units; of a polygon, to its corners
+    float focus_distance;  // of the sharp plane, measured along CameraBasis::forward
+    u32 blades;            // of the diaphragm: 0 for a round aperture, else 5 to 9
+    u32 pad;
+};
+static_assert(sizeof(Lens) == 16, "Lens layout");
+
+// Uniform point of the unit disk (Shirley and Chiu 1997, concentric map, which keeps strata together),
+// or of the regular polygon with `blades` corners on the unit circle, one corner to the right.
+SORA_HD Sample2 sample_aperture(Sample2 u, u32 blades) {
+    Sample2 r;
+    if (blades < 3u) {
+        const float a = 2.0f * u.x - 1.0f, b = 2.0f * u.y - 1.0f;
+        if (a == 0.0f && b == 0.0f) {
+            r.x = r.y = 0.0f;
+            return r;
+        }
+        const bool wide = f_abs(a) > f_abs(b);
+        const float radius = wide ? a : b;
+        const float phi = wide ? 0.25f * kPi * (b / a) : 0.5f * kPi - 0.25f * kPi * (a / b);
+        r.x = radius * f_cos(phi);
+        r.y = radius * f_sin(phi);
+        return r;
+    }
+    // u.x picks one of the equal triangles around the centre; what is left of it is used again.
+    const float scaled = u.x * (float)blades;
+    u32 side = (u32)scaled;
+    if (side >= blades) side = blades - 1u;
+    u.x = f_clamp(scaled - (float)side, 0.0f, 0.99999994f);
+    const Sample2 b = sample_triangle(u);
+    const float a0 = 2.0f * kPi * (float)side / (float)blades;
+    const float a1 = 2.0f * kPi * (float)(side + 1u) / (float)blades;
+    r.x = b.x * f_cos(a0) + b.y * f_cos(a1);
+    r.y = b.x * f_sin(a0) + b.y * f_sin(a1);
+    return r;
+}
+
+// Primary ray through a lens: from a point of the aperture to where the pinhole ray `direction` meets the
+// plane of focus.
+struct LensRay {
+    Vec3 origin, direction;
+};
+SORA_HD LensRay thin_lens_ray(CameraBasis c, Lens lens, Vec3 direction, Sample2 u) {
+    const Sample2 a = sample_aperture(u, lens.blades);
+    const Vec3 offset = (normalize(c.right) * a.x + normalize(c.up) * a.y) * lens.radius;
+    const Vec3 focus = direction * (lens.focus_distance / dot(direction, c.forward));
+    LensRay r;
+    r.origin = c.position + offset;
+    r.direction = normalize(focus - offset);
+    return r;
+}
+
 }  // namespace sora
 
 #endif

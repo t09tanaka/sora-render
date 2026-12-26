@@ -34,6 +34,12 @@ void validate(const RenderConfig& c) {
     if (c.hidden && c.mode != RenderMode::kFast)
         throw std::invalid_argument("only the fast mode makes use of frames that nobody sees");
     if (!(c.look.grain >= 0.0f && c.look.grain <= 1.0f)) throw std::invalid_argument("grain must be in [0, 1]");
+    const auto strength = [](float v) { return v >= 0.0f && v <= 1.0f; };
+    if (!strength(c.look.bloom) || !strength(c.look.halation) || !strength(c.look.vignette) ||
+        !strength(c.look.chromatic_aberration))
+        throw std::invalid_argument("bloom, halation, vignette and chromatic aberration must be in [0, 1]");
+    if (!(c.look.bloom_threshold >= 0.0f && std::isfinite(c.look.bloom_threshold)))
+        throw std::invalid_argument("the bloom threshold must be finite and not negative");
     if (c.look.lut) validate(*c.look.lut);
 }
 
@@ -50,6 +56,10 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.light_count = light_count;
     f.total_spp = c.spp;
     f.environment_tex = state.environment_map ? static_cast<std::uint32_t>(state.textures.size()) : kNoTexture;
+    f.lens = scene::camera_lens(state.camera);
+    // Its reprojection and filters rebuild positions from the depth along the ray through a pixel centre.
+    if (c.mode == RenderMode::kFast && f.lens.radius > 0.0f)
+        throw std::invalid_argument("the fast mode has no depth of field; use the path tracing mode");
     return f;
 }
 

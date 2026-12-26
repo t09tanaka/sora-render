@@ -24,6 +24,8 @@ SORA_CONSTANT u32 kDimLight = 2u;
 
 // The medium stage has its own dimensions, beyond those of the deepest bounce.
 SORA_CONSTANT u32 kDimMedium = 256u;
+// Point of the aperture; far above the dimensions of the longest path.
+SORA_CONSTANT u32 kDimLens = 512u;
 SORA_CONSTANT u32 kDimsPerSegment = 2u;
 SORA_CONSTANT u32 kDimMediumLight = 0u;
 SORA_CONSTANT u32 kDimMediumDistance = 1u;
@@ -95,8 +97,9 @@ struct FrameParams {
     u32 light_count;
     u32 total_spp;
     u32 environment_tex;  // or kNoTexture
+    Lens lens;
 };
-static_assert(sizeof(FrameParams) == 96, "FrameParams layout");
+static_assert(sizeof(FrameParams) == 112, "FrameParams layout");
 
 // One batch: `pixel_count * sample_count` paths, path_id = pixel * sample_count + sample.
 struct WaveParams {
