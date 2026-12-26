@@ -157,6 +157,27 @@ def convert_lights(bpy, warnings):
     return made
 
 
+def fill_materials(bpy):
+    """Without a material Blender draws a grey diffuse surface, but glTF means a rough white metal."""
+    default = None
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or obj.hide_render or all(slot.material for slot in obj.material_slots) \
+                and obj.material_slots:
+            continue
+        if default is None:
+            default = bpy.data.materials.new("sora_default")
+            if default.node_tree is None:
+                default.use_nodes = True
+            inputs = default.node_tree.nodes["Principled BSDF"].inputs
+            inputs["Base Color"].default_value = (0.8, 0.8, 0.8, 1)
+            inputs["Roughness"].default_value = 0.5
+        if not obj.material_slots:
+            obj.data.materials.append(default)
+        for slot in obj.material_slots:
+            if slot.material is None:
+                slot.material = default
+
+
 def camera_shot(bpy, frame_start, frame_end):
     """The camera at the first frame and whether it ever changes."""
     scene = bpy.context.scene
@@ -207,6 +228,7 @@ def export(args):
 
     scene.frame_set(start)
     camera, camera_moves = camera_shot(bpy, start, end)
+    fill_materials(bpy)
     lights = convert_lights(bpy, warnings)
     if not lights:
         warnings.append("no light; emissive materials, or else a uniform environment, light the scene")

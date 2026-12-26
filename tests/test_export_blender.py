@@ -135,13 +135,17 @@ class EndToEnd(unittest.TestCase):
             data = (out / "rig.glb").read_bytes()
             document = json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])
             self.assertEqual(len(document["cameras"]), 1)
+            # The arm and the floor have no material in Blender.
+            self.assertIn("sora_default", [m["name"] for m in document["materials"]])
             self.assertEqual((len(document["skins"]), len(document["animations"])), (1, 1))
 
             images = []
+            # --frame k samples with seed + k. Both frames get the same sum, so that only motion can tell them apart.
             for frame in (0, 12):
                 raw = d / f"{frame}.bin"
                 result = self.run_checked(CLI, "--gltf", out / "rig.glb", "--shot-json", out / "rig.sora_shot.json",
-                                          "--frame", frame, "--width", 160, "--height", 90, "--spp", 32,
+                                          "--frame", frame, "--seed", 13 - frame,
+                                          "--width", 160, "--height", 90, "--spp", 32,
                                           "--out-hdr", raw)
                 stats = json.loads(result.stdout)
                 self.assertGreater(stats["mean_luminance"], 0.01)
