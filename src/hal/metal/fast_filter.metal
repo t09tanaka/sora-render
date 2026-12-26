@@ -508,6 +508,9 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
         metal::half4(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)), metal::half2(samples));
 }
 
+// The eight pixels around one.
+SORA_CONSTANT metal::int2 kRing[8] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+
 kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
                          constant FastPass& pass [[buffer(kFastBufPass)]],
@@ -540,40 +543,55 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     const float lobe = f_max(unpack_unorm16(packed_lobe >> 16) * kMaxLobe, 0.5f);
     const float falloff = float(pass.step * pass.step) / (2.0f * lobe * lobe);
     const float per_distance = 1.0f / (kPlaneTolerance * p.depth);
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            const metal::int2 q = metal::int2(g) + metal::int2(dx, dy) * int(pass.step);
-            if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
-            const u32 index = u32(q.y) * f.width + u32(q.x);
-            const FilterGuide other = r.guides[index];
-            if (other.depth <= 0.0f || !same_instance(other.surface, p.surface)) continue;
-            const FilteredSignal s = source[index];
-            const metal::float4 there = metal::float4(noise[index]);
-            const metal::float2 v = there.xy * there.xy;
-            const float plane = f_abs(distance_along(along, float(dx), float(dy), other.depth) - place) * per_distance;
-            const metal::float2 geometry =
-                -power * tilt(n, filter_normal(other.surface)) - plane - metal::float2(0.0f, falloff * float(dx * dx + dy * dy));
-            // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
-            // two pixels closer together stops at the first and averages the second away. One chain has
-            // twice the variance of the mean; the noise of the pixels counts half each.
-            const metal::float4 dd = metal::float4(s.diffuse) - metal::float4(c.diffuse),
-                                ds = metal::float4(s.specular) - metal::float4(c.specular);
-            const metal::float2 distance2(chain_distance2(vec3(dd.x, dd.y, dd.z), dd.w),
-                                          chain_distance2(vec3(ds.x, ds.y, ds.z), ds.w));
-            const metal::float2 tolerance = kColorEdge * metal::sqrt(vc + v) + 1e-6f;
-            const float kernel_weight = (dx == 0 || dy == 0) ? 0.125f : 0.0625f;
-            // Pixels with fewer samples count less. Not the other way round: more samples also mean an older
-            // history, which must not take over where the light has just changed.
-            const metal::float2 w = kernel_weight * metal::min(there.zw / own.zw, 1.0f) *
-                                    metal::exp(geometry - metal::sqrt(distance2) / tolerance);
-            diffuse += metal::float4(s.diffuse) * w.x;
-            specular += metal::float4(s.specular) * w.y;
-            total += w;
-            squares += w * w;
-            sum_wv += w * v;
-            sum_w2v += w * w * v;
-        }
+    // All neighbours are read before any of them is looked at, so that the GPU waits for memory once and not eight
+    // times in turn. Whatever does not count gets the weight zero instead of a branch.
+    FilterGuide guides[8];
+    FilteredSignal signals[8];
+    metal::half4 noises[8];
+    bool inside[8];
+    const metal::int2 last = metal::int2(int(f.width), int(f.height)) - 1;
+#pragma unroll
+    for (u32 k = 0; k < 8u; ++k) {
+        const metal::int2 q = metal::int2(g) + kRing[k] * int(pass.step), held = metal::clamp(q, metal::int2(0), last);
+        const u32 index = u32(held.y) * f.width + u32(held.x);
+        inside[k] = metal::all(q == held);
+        guides[k] = r.guides[index];
+        signals[k] = source[index];
+        noises[k] = noise[index];
+    }
+    const metal::float2 own_count = 1.0f / own.zw;
+#pragma unroll
+    for (u32 k = 0; k < 8u; ++k) {
+        const FilterGuide other = guides[k];
+        const FilteredSignal s = signals[k];
+        const metal::float4 there = metal::float4(noises[k]);
+        const metal::float2 v = there.xy * there.xy, offset = metal::float2(kRing[k]);
+        const float kernel_weight = metal::any(kRing[k] == 0) ? 0.125f : 0.0625f;
+        const bool counts = inside[k] && other.depth > 0.0f && same_instance(other.surface, p.surface);
+        const float plane = f_abs(distance_along(along, offset.x, offset.y, other.depth) - place) * per_distance;
+        const metal::float2 geometry = -power * tilt(n, filter_normal(other.surface)) - plane -
+                                       metal::float2(0.0f, falloff * metal::dot(offset, offset));
+        // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
+        // two pixels closer together stops at the first and averages the second away. One chain has
+        // twice the variance of the mean; the noise of the pixels counts half each.
+        const metal::float4 dd = metal::float4(s.diffuse) - metal::float4(c.diffuse),
+                            ds = metal::float4(s.specular) - metal::float4(c.specular);
+        const metal::float2 distance2(chain_distance2(vec3(dd.x, dd.y, dd.z), dd.w),
+                                      chain_distance2(vec3(ds.x, ds.y, ds.z), ds.w));
+        const metal::float2 tolerance = kColorEdge * metal::sqrt(vc + v) + 1e-6f;
+        // Pixels with fewer samples count less. Not the other way round: more samples also mean an older
+        // history, which must not take over where the light has just changed.
+        const metal::float2 w = metal::select(metal::float2(0.0f),
+                                              kernel_weight * metal::min(there.zw * own_count, 1.0f) *
+                                                  metal::exp(geometry - metal::sqrt(distance2) / tolerance),
+                                              counts);
+        diffuse += metal::float4(s.diffuse) * w.x;
+        specular += metal::float4(s.specular) * w.y;
+        total += w;
+        squares += w * w;
+        sum_wv += w * v;
+        sum_w2v += w * w * v;
+    }
     FilteredSignal out;
     out.diffuse = metal::half4(diffuse / total.x);
     out.specular = metal::half4(specular / total.y);

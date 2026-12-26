@@ -71,10 +71,12 @@ public:
         if (encoder_) [encoder_ setBytes:&pass_ length:sizeof pass_ atIndex:kFastBufPass];
     }
     void run(Kernel kernel, MTLSize threads) {
-        run(kernel, threads, threads.height > 1 ? MTLSizeMake(8, 8, 1) : MTLSizeMake(kGroupSize, 1, 1));
+        run(kernel, threads, threads.height > 1 ? MTLSizeMake(16, 16, 1) : MTLSizeMake(kGroupSize, 1, 1));
     }
     void run(Kernel kernel, MTLSize threads, MTLSize group) {
         select(kernel);
+        // Kernels that need many registers may not run in groups that large.
+        if (group.width * group.height > kernels_[kernel].maxTotalThreadsPerThreadgroup) group = MTLSizeMake(8, 8, 1);
         [encoder_ dispatchThreads:threads threadsPerThreadgroup:group];
     }
     void run(Kernel kernel) { run(kernel, MTLSizeMake(1, 1, 1)); }
