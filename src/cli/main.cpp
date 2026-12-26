@@ -22,13 +22,21 @@
 
 namespace {
 
+#if defined(SORA_HAS_METAL)
+constexpr auto kDefaultBackend = "metal";
+#elif defined(SORA_HAS_CUDA)
+constexpr auto kDefaultBackend = "cuda";
+#else
+constexpr auto kDefaultBackend = "cpu";
+#endif
+
 constexpr const char* kUsage = R"(usage: sora-cli --scene <name> | --scene-file <file.json> [options]
   --scene <furnace|cornell|multilight|moving_shadow|cinema_rain>
   --scene-file <file.json>     a scene of your own instead, see docs/SCENE_FILE.md
-  --backend <metal|cpu>        default: metal
+  --backend <metal|cuda|cpu>   default: metal on macOS, cuda when built on Linux, otherwise cpu
   --mode <pt|fast>             pt: unbiased path tracing, the default. fast: light samples reused
                                across frames and pixels, adaptive sampling and a denoiser; meant
-                               for 1 to 4 spp, needs metal
+                               for 1 to 4 spp, needs metal or cuda
   --restir <on|off>            fast mode: reuse of light samples, default: on
   --denoise <on|off>           fast mode: denoiser, history and extra samples, default: on
   --width <px> --height <px>   default: 1280 x 720
@@ -63,7 +71,8 @@ struct FrameRange {
 };
 
 struct Options {
-    std::string scene, scene_file, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
+    std::string scene, scene_file, backend = kDefaultBackend, out, out_qoi, out_hdr, lut, diagnostics, shot,
+        export_scene;
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;

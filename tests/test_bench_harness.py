@@ -741,6 +741,7 @@ class BlenderScript(unittest.TestCase):
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
 class Cli(unittest.TestCase):
     width, height = 64, 36
+    gpu = "metal" if sys.platform == "darwin" else "cuda"
 
     @classmethod
     def setUpClass(cls):
@@ -816,7 +817,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(part("more", "--warmup", 100)[1], image)  # there are only six frames before frame 6
 
     def test_startup_work_is_charged_to_the_first_frame_only(self):
-        for backend in ("metal", "cpu"):
+        for backend in (self.gpu, "cpu"):
             run = json.loads(self.cli("--backend", backend, "--frames", 3, "--out-hdr", self.dir / "t.bin"))
             first, *others = run["frames"]
             # The track only moves the camera: nothing is rebuilt after the first upload.
@@ -858,7 +859,7 @@ class Cli(unittest.TestCase):
         lut = self.dir / "invert.cube"
         corners = [(r, g, b) for b in (0, 1) for g in (0, 1) for r in (0, 1)]
         lut.write_text("LUT_3D_SIZE 2\n" + "".join(f"{1 - r} {1 - g} {1 - b}\n" for r, g, b in corners))
-        for backend in ("metal", "cpu"):
+        for backend in (self.gpu, "cpu"):
             for name, extra in (("plain", ()), ("look", ("--lut", lut)), ("grain", ("--grain", 0.2))):
                 files = "--out-hdr", self.dir / f"{name}.bin", "--out", self.dir / f"{name}.png"
                 self.cli("--backend", backend, *files, *extra)

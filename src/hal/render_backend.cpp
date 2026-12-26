@@ -11,6 +11,9 @@ std::unique_ptr<RenderBackend> make_backend(const std::string& name) {
 #if defined(SORA_HAS_METAL)
     if (name == "metal") return make_metal_backend();
 #endif
+#if defined(SORA_HAS_CUDA)
+    if (name == "cuda") return make_cuda_backend();
+#endif
     throw std::invalid_argument("unknown or unavailable backend: " + name);
 }
 

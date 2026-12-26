@@ -15,6 +15,15 @@
 #define SORA_MATH(name) metal::name
 #define SORA_FAST_MATH(name) metal::fast::name
 
+#elif defined(__NVCC__)
+
+#include <cuda_runtime.h>
+#include <bit>
+#define SORA_HD __host__ __device__ inline
+#define SORA_CONSTANT static constexpr
+#define SORA_MATH(name) ::name##f
+#define SORA_FAST_MATH(name) SORA_MATH(name)
+
 #elif defined(__CUDACC__) || defined(__CUDA__)
 
 // compile-only checks may run without the CUDA toolkit, hence the compiler builtins.
@@ -42,9 +51,20 @@ typedef unsigned int u32;
 SORA_HD u32 float_bits(float x) { return as_type<u32>(x); }
 SORA_HD float bits_float(u32 x) { return as_type<float>(x); }
 SORA_HD u32 reverse_bits32(u32 x) { return metal::reverse_bits(x); }
-#elif defined(__CUDACC__) || defined(__CUDA__)
+#elif defined(__CUDA_ARCH__) && defined(__NVCC__)
+SORA_HD u32 float_bits(float x) { return __float_as_uint(x); }
+SORA_HD float bits_float(u32 x) { return __uint_as_float(x); }
+SORA_HD u32 reverse_bits32(u32 x) { return __brev(x); }
+#elif defined(__clang__) && defined(__CUDA__)
 SORA_HD u32 float_bits(float x) { return __builtin_bit_cast(u32, x); }
 SORA_HD float bits_float(u32 x) { return __builtin_bit_cast(float, x); }
+SORA_HD u32 reverse_bits32(u32 x) { return __builtin_bitreverse32(x); }
+#else
+SORA_HD u32 float_bits(float x) { return std::bit_cast<u32>(x); }
+SORA_HD float bits_float(u32 x) { return std::bit_cast<float>(x); }
+#if defined(__clang__)
+SORA_HD u32 reverse_bits32(u32 x) { return __builtin_bitreverse32(x); }
+#else
 SORA_HD u32 reverse_bits32(u32 x) {
     x = (x << 16) | (x >> 16);
     x = ((x & 0x00ff00ffu) << 8) | ((x & 0xff00ff00u) >> 8);
@@ -52,10 +72,7 @@ SORA_HD u32 reverse_bits32(u32 x) {
     x = ((x & 0x33333333u) << 2) | ((x & 0xccccccccu) >> 2);
     return ((x & 0x55555555u) << 1) | ((x & 0xaaaaaaaau) >> 1);
 }
-#else
-SORA_HD u32 float_bits(float x) { return std::bit_cast<u32>(x); }
-SORA_HD float bits_float(u32 x) { return std::bit_cast<float>(x); }
-SORA_HD u32 reverse_bits32(u32 x) { return __builtin_bitreverse32(x); }
+#endif
 #endif
 
 SORA_CONSTANT float kPi = 3.14159265358979323846f;
