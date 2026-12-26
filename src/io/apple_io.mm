@@ -19,11 +19,12 @@ namespace sora::io {
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
                std::span<const std::uint8_t> rgba8) {
     if (rgba8.size() != std::size_t{width} * height * 4) throw std::invalid_argument("write_png: size mismatch");
+    NSString* name = path_string(path);
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
     bool ok = false;
     @autoreleasepool {
-        NSURL* url = [NSURL fileURLWithPath:@(path.c_str())];
+        NSURL* url = [NSURL fileURLWithPath:name];
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, rgba8.data(), rgba8.size(), nullptr);
         CGImageRef image =
@@ -119,16 +120,20 @@ scene::TextureDesc load_image(const std::string& path, bool srgb) {
     if (std::filesystem::path(path).extension() == ".qoi") {
         std::ifstream file(path, std::ios::binary);
         if (!file) throw std::runtime_error("cannot read " + path);
-        QoiImage image = decode_qoi({std::istreambuf_iterator<char>(file), {}});
+        QoiImage image = decode_qoi({std::istreambuf_iterator<char>(file), {}}, scene::kMaxTextureSide);
         return from_bytes(image.width, image.height, std::move(image.rgba8), srgb);
     }
     scene::TextureDesc texture;
+    bool too_large = false;
+    NSString* name = path_string(path);
     @autoreleasepool {
         NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldAllowFloat : @YES};
         CGImageSourceRef source =
-            CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(path.c_str())], nullptr);
+            CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:name], nullptr);
         CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options) : nullptr;
-        if (image) {
+        // So far only the header has been read. The pixels take memory from here on.
+        too_large = image && (CGImageGetWidth(image) > scene::kMaxTextureSide || CGImageGetHeight(image) > scene::kMaxTextureSide);
+        if (image && !too_large) {
             const auto width = static_cast<std::uint32_t>(CGImageGetWidth(image));
             const auto height = static_cast<std::uint32_t>(CGImageGetHeight(image));
             std::vector<std::uint8_t> bytes = plain_bytes(image);
@@ -139,6 +144,9 @@ scene::TextureDesc load_image(const std::string& path, bool srgb) {
         CGImageRelease(image);
         if (source) CFRelease(source);
     }
+    if (too_large)
+        throw std::runtime_error(path + ": images may have at most " + std::to_string(scene::kMaxTextureSide) +
+                                 " pixels along a side");
     if (texture.width == 0) throw std::runtime_error("cannot read image " + path);
     return texture;
 }

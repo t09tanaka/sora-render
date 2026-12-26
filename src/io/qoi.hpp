@@ -19,7 +19,8 @@ struct QoiImage {
     std::vector<std::uint8_t> rgba8;  // always RGBA, even when the file has 3 channels
 };
 // Throws std::runtime_error on anything malformed or truncated; never reads out of bounds.
-QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes);
+// Images with more than `max_side` pixels along a side are refused before any memory is set aside for them.
+QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes, std::uint32_t max_side = UINT32_MAX);
 // Creates missing parent directories; throws std::runtime_error("cannot write <path>").
 void write_qoi(const std::string& path, std::uint32_t width, std::uint32_t height,
                std::span<const std::uint8_t> rgba8);

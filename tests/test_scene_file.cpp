@@ -129,6 +129,20 @@ void test_images() {
     }
     CHECK(test::throws([] { io::load_image("no/such/file.png", true); }));
     CHECK(test::throws([] { io::load_image(write("text.png", "not an image"), true); }));
+
+    // Names that are no UTF-8, as in an MTL file written in another encoding.
+    const std::string foreign = (directory / "\x96\xd8\x96\xda.png").string();
+    CHECK(contains(complaint([&] { io::load_image(foreign, true); }), "UTF-8"));
+    CHECK(contains(complaint([&] { io::write_png(foreign, 2, 2, opaque); }), "UTF-8"));
+    CHECK(contains(complaint([&] { io::load_shot(foreign); }), "UTF-8"));
+    CHECK(contains(complaint([&] { io::load_scene(foreign); }), "UTF-8"));
+
+    // Images that are too large are turned away by their header. Behind that of the QOI file there is nothing.
+    const std::string row = (directory / "row.png").string();
+    io::write_png(row, 16385, 1, std::vector<std::uint8_t>(16385 * 4, 255));
+    CHECK(contains(complaint([&] { io::load_image(row, true); }), "16384"));
+    const std::string wide = "qoif" + std::string("\0\0\x40\x01\0\0\x40\0\4\0\0\0\0\0\0\0\0\1", 18);
+    CHECK(contains(complaint([&] { io::load_image(write("wide.qoi", wide), true); }), "16384"));
 }
 
 hal::RenderOutput render(hal::RenderBackend& backend, const Snapshot& snapshot) {
@@ -268,6 +282,9 @@ void test_scene() {
     complains(R"({"instances": [{"mesh": "a"}]})", "\"instances[0].mesh\" must name a mesh");
     complains(R"({"fog": {"density": -1}})", "fog density");
     complains(R"({"fog": {"density": true}})", "\"fog.density\" must be a number");
+    complains(R"({"materials": {"a": {"ior": 1e50}}})", "\"materials.a.ior\" must be finite");
+    complains(R"({"materials": {"a": {"emission": [1, 1e39, 1]}}})", "\"materials.a.emission\" must be finite");
+    complains(R"({"materials": {"a": {"ior": -1}}})", "index of refraction");
     complains(R"({"environment_map": {}})", "is needed");
 }
 

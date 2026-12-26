@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 
 #include "io/qoi.hpp"
 
@@ -136,7 +137,7 @@ std::vector<std::uint8_t> encode_qoi(std::uint32_t width, std::uint32_t height,
     return out;
 }
 
-QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes) {
+QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes, std::uint32_t max_side) {
     if (bytes.size() < kHeaderSize + kEndSize) throw std::runtime_error("qoi: file too short");
     const std::uint8_t* data = bytes.data();
     if (std::memcmp(data, kMagic, 4) != 0) throw std::runtime_error("qoi: bad magic");
@@ -146,6 +147,8 @@ QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes) {
     image.height = get_be32(data + 8);
     image.channels = data[12];
     if (image.width == 0 || image.height == 0) throw std::runtime_error("qoi: zero dimension");
+    if (image.width > max_side || image.height > max_side)
+        throw std::runtime_error("qoi: images may have at most " + std::to_string(max_side) + " pixels along a side");
     const std::uint64_t count = std::uint64_t(image.width) * image.height;
     if (count > kMaxPixels) throw std::runtime_error("qoi: image has too many pixels");
     if (image.channels != 3 && image.channels != 4) throw std::runtime_error("qoi: channels must be 3 or 4");

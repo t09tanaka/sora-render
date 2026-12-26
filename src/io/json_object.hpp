@@ -15,11 +15,19 @@
 
 namespace sora::io {
 
+// For the paths that go to Foundation. It has no string for bytes that are no UTF-8, and most of its functions abort the
+// program when they get nil instead.
+inline NSString* path_string(const std::string& path) {
+    NSString* s = @(path.c_str());
+    if (!s) throw std::runtime_error("the path is not valid UTF-8: " + path);
+    return s;
+}
+
 class JsonObject {
 public:
     // `title` begins all error messages.
     static JsonObject load(const std::string& path, const std::string& title) {
-        NSData* data = [NSData dataWithContentsOfFile:@(path.c_str())];
+        NSData* data = [NSData dataWithContentsOfFile:path_string(path)];
         if (!data) throw std::runtime_error("cannot read " + path);
         NSError* error = nil;
         id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
@@ -126,7 +134,11 @@ private:
             fail(key, "must be a number");
         return [value doubleValue];
     }
-    float to_number(const std::string& key, id value) const { return static_cast<float>(to_double(key, value)); }
+    float to_number(const std::string& key, id value) const {
+        const float v = static_cast<float>(to_double(key, value));
+        if (!std::isfinite(v)) fail(key, "must be finite");  // 1e50 is a number, but not one of these
+        return v;
+    }
     std::uint32_t to_integer(const std::string& key, id value) const {
         const double v = to_double(key, value);
         if (v < 0 || v > UINT32_MAX || v != std::floor(v)) fail(key, "must be a non-negative integer");
