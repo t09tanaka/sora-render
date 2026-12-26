@@ -699,9 +699,10 @@ static void cover_points(u32 i, thread metal::float4& x, thread metal::float4& y
     y = metal::select(y, y - 1.0f, y >= 1.0f);
 }
 
-// Adds a light as it is at step `k` of `steps` to the rows `band`, `band` + `bands` and so on.
+// Adds a light as it is at step `k` of `steps` to the rows `band`, `band` + `bands` and so on, and there to every
+// kLightParts-th piece of kLightPiece pixels, from number `part` on.
 static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 light, u32 k, u32 steps, u32 band,
-                         u32 bands) {
+                         u32 bands, u32 part) {
     const float share = 1.0f / float(steps);
     const LightTriangle l = light_at(r, light, (float(k) + 0.5f) * share);
     const Vec3 v0 = light_corner(l) - f.camera.position;
@@ -763,11 +764,16 @@ static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 l
         inner_lo = metal::ceil(inner_lo);
         inner_hi = f_floor(inner_hi);
         for (float x = f_floor(f_max(lo, 0.0f)); x < f_min(hi, float(f.width)); x += 1.0f) {
+            const u32 piece = u32(x) / kLightPiece, ahead = (part + kLightParts - piece % kLightParts) % kLightParts;
+            if (ahead > 0u) {  // on to the next one
+                x = float((piece + ahead) * kLightPiece) - 1.0f;
+                continue;
+            }
             // Between two edges that cross the whole row lie pixels that are covered entirely. Their centres show
             // the light already, unless it is there for a part of the time only.
             const bool whole = through == 2u && x >= inner_lo && x < inner_hi;
             if (whole && steps == 1u) {
-                x = inner_hi - 1.0f;
+                x = f_min(inner_hi, float((piece + 1u) * kLightPiece)) - 1.0f;
                 continue;
             }
             float area = 0.0f;
@@ -813,17 +819,18 @@ static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 l
     }
 }
 
-// The rows of a light are shared among several threads, or a large one would keep the GPU waiting. One that moves is
+// The pixels of a light are shared among several threads, or a large one would keep the GPU waiting. One that moves is
 // drawn at every step, inside and out, by as many threads each.
 kernel void fast_mark_lights(constant FastParams& f [[buffer(kFastBufParams)]],
                              constant FastBindings& r [[buffer(kFastBufBindings)]],
                              metal::uint2 g [[thread_position_in_grid]]) {
 #if SORA_MOTION
-    const u32 steps = moves(r.instances[r.light_items[g.x].instance]) ? kLightSteps : 1u;
+    const u32 steps = moves(r.instances[r.light_items[g.x / kLightParts].instance]) ? kLightSteps : 1u;
     const u32 step = g.y / f.light_bands;
-    if (step < steps) mark_outline(f, r, g.x, step, steps, g.y % f.light_bands, f.light_bands);
+    if (step < steps)
+        mark_outline(f, r, g.x / kLightParts, step, steps, g.y % f.light_bands, f.light_bands, g.x % kLightParts);
 #else
-    mark_outline(f, r, g.x, 0u, 1u, g.y, f.light_bands);
+    mark_outline(f, r, g.x / kLightParts, 0u, 1u, g.y, f.light_bands, g.x % kLightParts);
 #endif
 }
 

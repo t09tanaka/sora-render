@@ -276,6 +276,8 @@ SORA_CONSTANT u32 kMovingEdgeRays = 32u;  // in scenes with motion blur
 SORA_CONSTANT u32 kOutlineRays = 64u;     // where something covers a part of a light's outline
 SORA_CONSTANT u32 kEdgeThreads = 4u;      // that share the rays of a pixel
 SORA_CONSTANT u32 kLightSteps = 16u;      // positions of a moving light over the shutter interval
+SORA_CONSTANT u32 kLightParts = 8u;       // threads that share a row of a light, in turns of so many pixels:
+SORA_CONSTANT u32 kLightPiece = 8u;
 SORA_CONSTANT u32 kLightThreads = 65536u;  // that draw lights, roughly; those of one light share its rows
 
 // --- Parameters -----------------------------------------------------------------------------------
