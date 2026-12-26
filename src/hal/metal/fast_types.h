@@ -60,6 +60,7 @@ struct Track {
                       // kHasPrevious is set if there is a previous position at all
 };
 static_assert(sizeof(Track) == 16, "Track layout");
+SORA_CONSTANT u32 kDirectionBins = 16u;  // in which the first rays of the paths are sorted
 SORA_CONSTANT float kAnyTime = -1.0f;
 SORA_CONSTANT u32 kAllTaps = 15u;
 SORA_CONSTANT u32 kHasPrevious = 16u;

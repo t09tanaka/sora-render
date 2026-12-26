@@ -318,7 +318,7 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
         gpu.wait();
         gpu.run_queue(kScatterExtra, offsetof(FastCounters, extra_groups));
     }
-    if (pass.round == 0) gpu.run(kScatter, MTLSizeMake(f.width, f.height, f.spp));
+    if (pass.round == 0) gpu.run(kScatter, MTLSizeMake(f.width, f.height, f.spp), MTLSizeMake(32, 16, 1));
     gpu.wait();
     const u32 single = std::min(f.max_bounces, kSingleBounces);
     for (pass.depth = 1; pass.depth <= f.max_bounces; ++pass.depth) {

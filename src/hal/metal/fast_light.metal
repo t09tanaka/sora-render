@@ -302,12 +302,40 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     return slot;
 }
 
+// Rays of a threadgroup that have about the same direction become neighbours in the queue. The lanes of a SIMD group
+// then take similar ways through the scene, and wait less for each other.
+struct SortedGroup {
+    threadgroup atomic_uint* sizes;  // of the bins, kDirectionBins of them
+    threadgroup u32* base;
+    u32 lane;  // index of the thread in its threadgroup
+};
+static u32 direction_bin(u32 direction) {  // octahedral, as from pack_normal()
+    const u32 biased = direction ^ 0x80008000u;
+    return (biased >> 14 & 3u) | (biased >> 28 & 12u);
+}
+// Like append(). Every thread of the group must call this.
+static u32 append_sorted(SortedGroup a, device atomic_uint* queue, bool wanted, u32 bin) {
+    if (a.lane < kDirectionBins) atomic_store_explicit(&a.sizes[a.lane], 0u, memory_order_relaxed);
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    u32 at = wanted ? atomic_fetch_add_explicit(&a.sizes[bin], 1u, memory_order_relaxed) : 0u;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    u32 total = 0u;
+    for (u32 k = 0; k < kDirectionBins; ++k) {
+        if (k == bin) at += total;
+        total += atomic_load_explicit(&a.sizes[k], memory_order_relaxed);
+    }
+    if (a.lane == 0u) *a.base = total > 0u ? atomic_fetch_add_explicit(queue, total, memory_order_relaxed) : 0u;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    return *a.base + at;
+}
+
 // The first rays of a path: the scattered one, and the one that looks whether the light sample is hidden.
-static void queue_rays(constant FastBindings& r, device atomic_uint* counters, Appender rays, Appender directs,
+static void queue_rays(constant FastBindings& r, device atomic_uint* counters, SortedGroup rays, SortedGroup directs,
                        PathRay ray, bool alive, DirectRay direct, bool lit) {
-    const u32 at = append(rays, &counters[kRayCount], alive ? 1u : 0u);
+    const u32 at = append_sorted(rays, &counters[kRayCount], alive, alive ? direction_bin(ray.direction) : 0u);
     if (alive) r.rays[0][at] = ray;
-    const u32 direct_at = append(directs, &counters[kDirectCount], lit ? 1u : 0u);
+    const u32 direct_at = append_sorted(directs, &counters[kDirectCount], lit,
+                                        lit ? direction_bin(pack_normal(direct.to_light)) : 0u);
     if (lit) r.direct_rays[direct_at] = direct;
 }
 
@@ -329,7 +357,7 @@ kernel void fast_scatter(constant FastParams& f [[buffer(kFastBufParams)]],
                                      g.z < 2u ? g.z * f.width * f.height + pixel : kNoHit, survival, ray, alive,
                                      direct, lit);
     r.slots[index] = slot;
-    queue_rays(r, counters, {&group_totals[0], &group_bases[0], lane}, {&group_totals[1], &group_bases[1], lane}, ray,
+    queue_rays(r, counters, {group_totals, &group_bases[0], lane}, {group_totals + kDirectionBins, &group_bases[1], lane}, ray,
                alive, direct, lit);
 }
 
@@ -350,7 +378,7 @@ kernel void fast_scatter_extra(constant FastParams& f [[buffer(kFastBufParams)]]
         r.slots[index] = start_path(f, r, r.slots[index].pixel, r.slots[index].sample, index, kNoHit, 1.0f, ray,
                                     alive, direct, lit);
     }
-    queue_rays(r, counters, {&group_totals[0], &group_bases[0], lane}, {&group_totals[1], &group_bases[1], lane}, ray,
+    queue_rays(r, counters, {group_totals, &group_bases[0], lane}, {group_totals + kDirectionBins, &group_bases[1], lane}, ray,
                alive, direct, lit);
 }
 
