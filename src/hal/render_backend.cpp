@@ -18,10 +18,14 @@ void validate(const RenderConfig& c) {
     if (c.width == 0 || c.height == 0 || c.width > 16384 || c.height > 16384)
         throw std::invalid_argument("width and height must be in [1, 16384]");
     if (c.spp == 0 || c.spp > (1u << 20)) throw std::invalid_argument("spp must be in [1, 1048576]");
+    if (c.mode == RenderMode::kFast && c.spp < 2)
+        throw std::invalid_argument("the fast mode needs at least 2 spp, one for each half of its noise estimate");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
     if (c.max_wave_rays == 0 || c.max_wave_rays > kMaxWaveRays)
         throw std::invalid_argument("max_wave_rays must be in [1, 1048576]");
     if (!std::isfinite(c.exposure_ev)) throw std::invalid_argument("exposure must be finite");
+    if (!(c.look.grain >= 0.0f && c.look.grain <= 1.0f)) throw std::invalid_argument("grain must be in [0, 1]");
+    if (c.look.lut) validate(*c.look.lut);
 }
 
 FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& state, std::uint32_t light_count) {

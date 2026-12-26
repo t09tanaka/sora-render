@@ -3,34 +3,8 @@
 // All arithmetic lives in include/sora/shared; this file only moves records between buffers and
 // drives the Metal intersector. Every ray is traced at time[path_id].
 //
-// Compiled at run time from an embedded, include-flattened copy (see cmake/EmbedShader.cmake).
-#include <metal_stdlib>
-#include <metal_raytracing>
-
-#include "hal/metal/metal_types.h"
-#include "sora/shared/tonemap.h"
-
-using namespace sora;
-using metal::atomic_fetch_add_explicit;
-using metal::atomic_uint;
-using metal::memory_order_relaxed;
-
-typedef metal::raytracing::acceleration_structure<metal::raytracing::instancing, metal::raytracing::instance_motion> Tlas;
-typedef metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing,
-                                       metal::raytracing::instance_motion>
-    Intersector;
-
-static Intersector make_intersector(bool any_hit) {
-    Intersector i;
-    i.assume_geometry_type(metal::raytracing::geometry_type::triangle);
-    i.force_opacity(metal::raytracing::forced_opacity::opaque);
-    i.accept_any_intersection(any_hit);
-    return i;
-}
-
-static metal::raytracing::ray make_ray(Vec3 o, Vec3 d, float t_max) {
-    return metal::raytracing::ray(metal::float3(o.x, o.y, o.z), metal::float3(d.x, d.y, d.z), 0.0f, t_max);
-}
+// Compiled at run time from an embedded, include-flattened copy (see cmake/EmbedShader.cmake), once
+// for each value of SORA_MOTION.
 
 static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
     Vec3 current = radiance[path];
@@ -79,25 +53,22 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (path == 0) queues.ray_count[0] = wave.pixel_count * wave.sample_count;
 }
 
-// Turns queue lengths into indirect dispatches and clears the queues about to be filled.
-kernel void prepare_rays(constant StageParams& stage [[buffer(kBufStage)]],
-                         device QueueState& queues [[buffer(kBufQueues)]],
-                         device WaveStats& stats [[buffer(kBufStats)]]) {
-    const u32 count = queues.ray_count[stage.in_queue];
-    queues.ray_groups[0] = (count + kGroupSize - 1) / kGroupSize;
-    queues.ray_groups[1] = 1;
-    queues.ray_groups[2] = 1;
+// Turns queue lengths into indirect dispatches and clears the queues about to be filled. The shadow
+// rays of one bounce are traced side by side with the scattered rays that lead to the next.
+kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
+                    device QueueState& queues [[buffer(kBufQueues)]],
+                    device WaveStats& stats [[buffer(kBufStats)]]) {
+    const u32 rays = queues.ray_count[stage.in_queue];
+    const u32 shadows = stage.depth > 0 ? queues.shadow_count : 0;
+    queues.ray_groups[0] = (rays + kGroupSize - 1) / kGroupSize;
+    queues.shadow_groups[0] = (shadows + kGroupSize - 1) / kGroupSize;
+    queues.ray_groups[1] = queues.ray_groups[2] = 1;
+    queues.shadow_groups[1] = queues.shadow_groups[2] = 1;
+    queues.shadow_pending = shadows;
     queues.ray_count[stage.in_queue ^ 1u] = 0;
     queues.shadow_count = 0;
-    stats.path_rays += count;
-}
-
-kernel void prepare_shadows(device QueueState& queues [[buffer(kBufQueues)]],
-                            device WaveStats& stats [[buffer(kBufStats)]]) {
-    queues.shadow_groups[0] = (queues.shadow_count + kGroupSize - 1) / kGroupSize;
-    queues.shadow_groups[1] = 1;
-    queues.shadow_groups[2] = 1;
-    stats.shadow_rays += queues.shadow_count;
+    stats.path_rays += rays;
+    stats.shadow_rays += shadows;
 }
 
 kernel void intersect(constant StageParams& stage [[buffer(kBufStage)]],
@@ -109,8 +80,8 @@ kernel void intersect(constant StageParams& stage [[buffer(kBufStage)]],
                       u32 i [[thread_position_in_grid]]) {
     if (i >= queues.ray_count[stage.in_queue]) return;
     const RayItem ray = rays[i];
-    const auto r = make_intersector(false).intersect(make_ray(ray.origin, ray.direction, ray.t_max), tlas, 0xffu,
-                                                     time[ray.path_id]);
+    const auto r = make_intersector(false).intersect(make_ray(ray.origin, ray.direction, ray.t_max), tlas,
+                                                     0xffu SORA_AT_TIME(time[ray.path_id]));
     HitItem hit;
     hit.distance = r.distance;
     hit.instance = kNoHit;
@@ -126,31 +97,24 @@ kernel void intersect(constant StageParams& stage [[buffer(kBufStage)]],
     hits[i] = hit;
 }
 
-kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
-                  constant WaveParams& wave [[buffer(kBufWave)]],
-                  constant StageParams& stage [[buffer(kBufStage)]],
-                  device const float* time [[buffer(kBufTime)]],
-                  device Vec3* throughputs [[buffer(kBufThroughput)]],
-                  device Vec3* radiance [[buffer(kBufRadiance)]],
-                  device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
-                  device const RayItem* rays [[buffer(kBufRaysIn)]],
-                  device RayItem* next_rays [[buffer(kBufRaysOut)]],
-                  device const HitItem* hits [[buffer(kBufHits)]],
-                  device ShadowRayItem* shadows [[buffer(kBufShadows)]],
-                  device atomic_uint* queues [[buffer(kBufQueues)]],
-                  device const GpuInstance* instances [[buffer(kBufInstances)]],
-                  device const Material* materials [[buffer(kBufMaterials)]],
-                  device const LightItem* lights [[buffer(kBufLights)]],
-                  u32 i [[thread_position_in_grid]]) {
-    // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
-    if (i >= atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed)) return;
-    const RayItem ray = rays[i];
-    const HitItem hit = hits[i];
+// What one path adds to the queues.
+struct Scattering {
+    RayItem ray;
+    ShadowRayItem shadow;
+    bool continues, lit;
+};
+
+static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
+                          RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
+                          device Vec3* radiance, device float* bsdf_pdf, device const GpuInstance* instances,
+                          device const Material* materials, device const LightItem* lights) {
+    Scattering out;
+    out.continues = out.lit = false;
     const u32 path = ray.path_id;
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
         add_radiance(radiance, path, throughput * frame.environment);
-        return;
+        return out;
     }
     const float t = time[path];
     device const GpuInstance& in = instances[hit.instance];
@@ -182,7 +146,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
         }
         add_radiance(radiance, path, throughput * material.emission * weight);
     }
-    if (stage.depth >= frame.max_bounces) return;
+    if (stage.depth >= frame.max_bounces) return out;
 
     const u32 dim = kDimBounce + stage.depth * kDimsPerBounce;
     const Frame basis = make_frame(normals.shading);
@@ -222,36 +186,65 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
             const Vec3 emission = materials[lin.material].emission;
             const Vec3 contribution = throughput * e.f * emission * weight;
             if (!is_black(contribution)) {
-                ShadowRayItem s;
-                s.origin = origin;
-                s.t_max = distance;
-                s.direction = wi;
-                s.shutter_t = t;
-                s.radiance = contribution;
-                s.path_id = path;
-                s.light = light;
-                s.pad0 = s.pad1 = s.pad2 = 0;
-                shadows[atomic_fetch_add_explicit(&queues[2], 1u, memory_order_relaxed)] = s;
+                out.lit = true;
+                out.shadow.origin = origin;
+                out.shadow.t_max = distance;
+                out.shadow.direction = wi;
+                out.shadow.shutter_t = t;
+                out.shadow.radiance = contribution;
+                out.shadow.path_id = path;
             }
         }
     }
 
     const Sample2 lobe = path_random(frame, wave, path, dim + kDimLobeAndRoulette);
     const BrdfSample s = sample_brdf(material, wo_local, lobe.x, path_random(frame, wave, path, dim + kDimBsdf));
-    if (s.pdf <= 0.0f) return;
+    if (s.pdf <= 0.0f) return out;
     const Vec3 wi = to_world(basis, s.wi);
-    if (dot(normals.geometric, wi) <= 0.0f) return;
+    if (dot(normals.geometric, wi) <= 0.0f) return out;
     throughput = throughput * s.weight;
     const float survival = roulette_survival(throughput, stage.depth);
-    if (is_black(throughput) || lobe.y >= survival) return;
+    if (is_black(throughput) || lobe.y >= survival) return out;
     throughputs[path] = throughput / survival;
     bsdf_pdf[path] = s.pdf;
-    RayItem next;
-    next.origin = origin;
-    next.t_max = 1e30f;
-    next.direction = wi;
-    next.path_id = path;
-    next_rays[atomic_fetch_add_explicit(&queues[stage.in_queue ^ 1u], 1u, memory_order_relaxed)] = next;
+    out.continues = true;
+    out.ray.origin = origin;
+    out.ray.t_max = 1e30f;
+    out.ray.direction = wi;
+    out.ray.path_id = path;
+    return out;
+}
+
+kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
+                  constant WaveParams& wave [[buffer(kBufWave)]],
+                  constant StageParams& stage [[buffer(kBufStage)]],
+                  device const float* time [[buffer(kBufTime)]],
+                  device Vec3* throughputs [[buffer(kBufThroughput)]],
+                  device Vec3* radiance [[buffer(kBufRadiance)]],
+                  device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
+                  device const RayItem* rays [[buffer(kBufRaysIn)]],
+                  device RayItem* next_rays [[buffer(kBufRaysOut)]],
+                  device const HitItem* hits [[buffer(kBufHits)]],
+                  device ShadowRayItem* shadows [[buffer(kBufShadows)]],
+                  device atomic_uint* queues [[buffer(kBufQueues)]],
+                  device const GpuInstance* instances [[buffer(kBufInstances)]],
+                  device const Material* materials [[buffer(kBufMaterials)]],
+                  device const LightItem* lights [[buffer(kBufLights)]],
+                  threadgroup atomic_uint* group_totals [[threadgroup(0)]],
+                  threadgroup u32* group_bases [[threadgroup(1)]],
+                  u32 lane [[thread_index_in_threadgroup]],
+                  u32 i [[thread_position_in_grid]]) {
+    Scattering s;
+    s.continues = s.lit = false;
+    // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
+    if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
+        s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, instances, materials,
+                    lights);
+    const u32 ray =
+        append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
+    if (s.continues) next_rays[ray] = s.ray;
+    const u32 shadow = append({&group_totals[1], &group_bases[1], lane}, &queues[2], s.lit ? 1u : 0u);
+    if (s.lit) shadows[shadow] = s.shadow;
 }
 
 // A path has at most one shadow ray per bounce, so radiance[path_id] has a single writer.
@@ -262,10 +255,11 @@ kernel void shadow(device const float* time [[buffer(kBufTime)]],
                    device atomic_uint* stats [[buffer(kBufStats)]],
                    Tlas tlas [[buffer(kBufTlas)]],
                    u32 i [[thread_position_in_grid]]) {
-    if (i >= queues.shadow_count) return;
+    if (i >= queues.shadow_pending) return;
     const ShadowRayItem s = shadows[i];
     if (s.shutter_t != time[s.path_id]) atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed);
-    const auto r = make_intersector(true).intersect(make_ray(s.origin, s.direction, s.t_max), tlas, 0xffu, s.shutter_t);
+    const auto r = make_intersector(true).intersect(make_ray(s.origin, s.direction, s.t_max), tlas,
+                                                    0xffu SORA_AT_TIME(s.shutter_t));
     if (r.type == metal::raytracing::intersection_type::none) add_radiance(radiance, s.path_id, s.radiance);
 }
 
@@ -286,18 +280,9 @@ kernel void accumulate(constant WaveParams& wave [[buffer(kBufWave)]],
             sum = sum + c;
         }
     }
-    add_radiance(film, wave.first_pixel + local_pixel, sum);
+    const u32 pixel = wave.first_pixel + local_pixel;
+    if (wave.first_sample > 0) sum = Vec3(film[pixel]) + sum;  // the first wave starts the film
+    film[pixel] = sum;
     if (nans > 0) atomic_fetch_add_explicit(&stats[2], nans, memory_order_relaxed);
     if (infs > 0) atomic_fetch_add_explicit(&stats[3], infs, memory_order_relaxed);
-}
-
-kernel void tonemap(constant FrameParams& frame [[buffer(kBufFrame)]],
-                    device const Vec3* film [[buffer(kBufFilm)]],
-                    device Vec3* linear [[buffer(kBufLinear)]],
-                    device metal::uchar4* rgba [[buffer(kBufRgba)]],
-                    u32 i [[thread_position_in_grid]]) {
-    const Vec3 c = Vec3(film[i]) / float(frame.total_spp);
-    linear[i] = c;
-    const Vec3 d = tonemap_agx(c, frame.exposure_scale);
-    rgba[i] = metal::uchar4(quantize_unorm8(d.x), quantize_unorm8(d.y), quantize_unorm8(d.z), 255);
 }

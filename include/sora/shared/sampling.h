@@ -56,6 +56,21 @@ SORA_HD Vec3 camera_direction(CameraBasis c, float film_x, float film_y, float w
     return normalize(c.forward + c.right * u + c.up * v);
 }
 
+// Inverse of camera_direction(): continuous film position of a world point. `depth` is measured
+// along `forward`; the point is behind the camera when it is not positive.
+struct FilmPoint {
+    float x, y, depth;
+};
+SORA_HD FilmPoint camera_project(CameraBasis c, Vec3 p, float width, float height) {
+    Vec3 q = p - c.position;
+    FilmPoint r;
+    r.depth = dot(q, c.forward);
+    float scale = r.depth > 0.0f ? 1.0f / r.depth : 0.0f;
+    r.x = 0.5f * width * (1.0f + scale * dot(q, c.right) / dot(c.right, c.right));
+    r.y = 0.5f * height * (1.0f - scale * dot(q, c.up) / dot(c.up, c.up));
+    return r;
+}
+
 }  // namespace sora
 
 #endif

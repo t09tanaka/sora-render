@@ -3,6 +3,8 @@
 
     python3 scripts/bench_vs_blender.py --lock                      # golden + Blender baseline, once
     python3 scripts/bench_vs_blender.py --label <tag> --spp <n>     # render, score, gate
+    python3 scripts/bench_vs_blender.py --label <tag> --mode fast   # the same for the fast mode, 2 spp
+    python3 scripts/bench_vs_blender.py --lock --rescore            # new metrics for the saved Cycles frames
 
 Exit codes: 0 QUALITY_PASS, 1 quality gate failed, 2 the benchmark itself could not run.
 `speedup_vs_blender` is null unless QUALITY_PASS and TIMING_VALID both hold; the raw quotient is
@@ -18,6 +20,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,6 +50,14 @@ GOLDEN_STILL_SPP = 8192
 
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+DEFAULT_SPP = {"pt": 64, "fast": 2}
+# Options of sora-cli that the harness sets itself, and those that change the image on purpose.
+RESERVED_OPTIONS = {"--scene", "--backend", "--mode", "--width", "--height", "--spp", "--max-bounces", "--seed",
+                    "--frame", "--frames", "--out", "--out-qoi", "--out-hdr", "--export-scene-json",
+                    "--diagnostics-json", "--shot-json", "--lut", "--grain"}
+# Parts of a frame as sora-cli reports them. fixed_ms is what remains without trace and restir, the
+# cost that fewer samples cannot reduce; io_ms runs beside the next frame and is not part of its time.
+BREAKDOWN = ("sync_ms", "trace_ms", "restir_ms", "denoise_ms", "post_ms", "fixed_ms", "io_ms")
 BASELINE_SCHEMA = 2  # bump when the baseline's metrics or its render settings change meaning
 
 # Timing is trusted only on a quiet machine and with steady frame times.
@@ -180,6 +191,7 @@ def score(frames, golden, exposure_ev):
 
 
 BULKY = ("per_frame", "tile_mse", "tile_gradient_mse")  # not repeated in history.jsonl
+ALIGNMENT_FRAMES = (0, FRAMES - 1)
 
 
 def alignment_problems(entry):
@@ -352,7 +364,8 @@ class Bench:
         new_golden = self.args.force_golden or not (golden / "manifest.json").is_file()
         if not new_golden and not self.args.force and baseline.is_file():
             if read_json(baseline).get("schema") != BASELINE_SCHEMA:
-                raise BenchError("the locked baseline is from an older harness: --lock --force")
+                raise BenchError("the locked baseline is from an older harness: --lock --rescore keeps its frames, "
+                                 "--lock --force measures again")
             print("golden and baseline are already locked (--force measures the baseline again)")
             return
         # Cheap reasons to give up come before hours of rendering.
@@ -423,6 +436,38 @@ class Bench:
         wall_ms, shared, _ = timed(command, f"Blender {spp} spp")
         return read_json(out_dir / "result.json"), wall_ms, shared
 
+    def score_condition(self, directory, golden, golden_still, exposure, size):
+        """Metrics of the denoised Cycles sequence saved in `directory`."""
+        frames = [sora_image.load_hdr(directory / f"frame_{k:04d}.bin", *size) for k in range(FRAMES)]
+        metrics = score(frames, golden, exposure)
+        if metrics["image_nan_count"] or metrics["image_inf_count"] or metrics["negative_count"]:
+            raise BenchError("Blender produced NaN, Inf or negative radiance")
+        metrics["still_psnr_db"] = sora_image.psnr_db(sora_image.tonemap_agx(frames[0], exposure),
+                                                      sora_image.tonemap_agx(golden_still, exposure))
+        return metrics
+
+    def check_alignment(self, directory, spp, golden, exposure, size):
+        """How far Cycles can get from the golden at all: nearly converged, no denoiser. This is the
+        residual of the differing shading models, and the proof that camera and lights line up."""
+        alignment = []
+        for k in ALIGNMENT_FRAMES:
+            image = sora_image.load_hdr(directory / f"frame_{k:04d}.bin", *size)
+            display = sora_image.tonemap_agx(image, exposure)
+            reference = sora_image.tonemap_agx(golden[k], exposure)
+            entry = {
+                "frame": k, "spp": spp,
+                "shift_dy_dx": shift_pixels(display, reference),
+                "mean_rgb_ratio": sora_image.mean_rgb_ratio(image, golden[k]).tolist(),
+                "psnr_db": sora_image.psnr_db(display, reference),
+                "ssim": sora_image.ssim(display, reference),
+                "rel_mse": sora_image.rel_mse(image, golden[k]),
+            }
+            misaligned = alignment_problems(entry)
+            if misaligned:
+                raise BenchError(f"Cycles does not line up with the golden in frame {k}: " + "; ".join(misaligned))
+            alignment.append(entry)
+        return alignment
+
     def build_baseline(self, stage, golden_dir, blender):
         manifest, golden, golden_still = self.load_golden(golden_dir)
         size = manifest["width"], manifest["height"]
@@ -438,13 +483,6 @@ class Bench:
             unsteady = timing_problems(shared, result["frame_ms"])
             self.require_valid_timing(unsteady)
             problems += [f"{name} {p}" for p in unsteady]
-            frames = [sora_image.load_hdr(blender_dir / name / f"frame_{k:04d}.bin", *size)
-                      for k in range(FRAMES)]
-            metrics = score(frames, golden, exposure)
-            if metrics["image_nan_count"] or metrics["image_inf_count"] or metrics["negative_count"]:
-                raise BenchError("Blender produced NaN, Inf or negative radiance")
-            metrics["still_psnr_db"] = sora_image.psnr_db(sora_image.tonemap_agx(frames[0], exposure),
-                                                          sora_image.tonemap_agx(golden_still, exposure))
             conditions[name] = {
                 "spp": spp, "denoise": True,
                 "steady_ms_per_frame": result["steady_ms_per_frame"],
@@ -454,50 +492,74 @@ class Bench:
                 "contention": shared,
                 "blender_version": result["blender_version"],
                 "devices": result["devices"],
-                **metrics,
+                **self.score_condition(blender_dir / name, golden, golden_still, exposure, size),
             }
-
-        # How far Cycles can get from the golden at all: nearly converged, no denoiser. This is the
-        # residual of the differing shading models, and the proof that camera and lights line up.
         print(f"Blender Cycles: {self.args.alignment_spp} spp alignment reference", flush=True)
-        check = [0, FRAMES - 1]
-        self.run_blender(blender, blender_dir / "alignment", scene_json, self.args.alignment_spp, False, check)
-        alignment = []
-        for k in check:
-            image = sora_image.load_hdr(blender_dir / "alignment" / f"frame_{k:04d}.bin", *size)
-            display = sora_image.tonemap_agx(image, exposure)
-            reference = sora_image.tonemap_agx(golden[k], exposure)
-            entry = {
-                "frame": k, "spp": self.args.alignment_spp,
-                "shift_dy_dx": shift_pixels(display, reference),
-                "mean_rgb_ratio": sora_image.mean_rgb_ratio(image, golden[k]).tolist(),
-                "psnr_db": sora_image.psnr_db(display, reference),
-                "ssim": sora_image.ssim(display, reference),
-                "rel_mse": sora_image.rel_mse(image, golden[k]),
-            }
-            misaligned = alignment_problems(entry)
-            if misaligned:
-                raise BenchError(f"Cycles does not line up with the golden in frame {k}: " + "; ".join(misaligned))
-            alignment.append(entry)
+        directory = blender_dir / "alignment"
+        self.run_blender(blender, directory, scene_json, self.args.alignment_spp, False, ALIGNMENT_FRAMES)
+        alignment = self.check_alignment(directory, self.args.alignment_spp, golden, exposure, size)
+        write_json(stage / "blender_baseline.json", self.baseline_record(manifest, conditions, alignment, problems))
 
+    @staticmethod
+    def baseline_record(manifest, conditions, alignment, problems, **extra):
         primary = f"spp{PRIMARY_SPP}_oidn"
         keys = ("steady_ms_per_frame", "wall_ms_per_frame", "psnr_db", "ssim", "rel_mse", "temporal_flicker")
-        write_json(stage / "blender_baseline.json", {
+        return {
             "schema": BASELINE_SCHEMA,
             "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "scene_sha256": manifest["scene_sha256"],
             "golden_files": manifest["files"],
             "primary": primary,
             **{key: conditions[primary][key] for key in keys},
-            "TIMING_VALID": not problems,  # false: locked with --allow-contended, not official
+            "TIMING_VALID": not problems,  # false: locked with --allow-contended or scored again, not official
             "timing_problems": problems,
             "definitions": {
                 "steady_ms_per_frame": "mean render call of frames 1..7 (sync + path trace + denoise)",
                 "wall_ms_per_frame": "whole process, including startup and file output, divided by 8",
             },
+            **extra,
             "conditions": conditions,
             "alignment": alignment,
-        })
+        }
+
+    def rescore(self):
+        """Scores the saved Cycles frames again, after the metrics have changed. Renders nothing and
+        leaves the golden and the frames as they are. Timings are carried over from the old baseline,
+        whatever harness measured them, so they are never official."""
+        path, kept = self.dir / "blender_baseline.json", self.dir / "blender_baseline.before-rescore.json"
+        if not path.is_file():
+            raise BenchError("there is no baseline to score again: --lock first")
+        old = read_json(path)
+        manifest, golden, golden_still = self.load_golden()
+        if (old["golden_files"], old["scene_sha256"]) != (manifest["files"], manifest["scene_sha256"]):
+            raise BenchError("the baseline was measured against another golden: --lock --force")
+        size = manifest["width"], manifest["height"]
+        exposure = read_json(self.dir / "golden" / "scene.json")["exposure_ev"]
+        carried = ("spp", "denoise", "steady_ms_per_frame", "wall_ms_per_frame", "warmup_frame_ms", "frame_ms",
+                   "contention", "blender_version", "devices")
+        conditions, notes = {}, []
+        for name, measured in old["conditions"].items():
+            print(f"scoring the saved frames of {name}", flush=True)
+            directory = self.dir / "blender" / name
+            conditions[name] = {**{key: measured[key] for key in carried},
+                                **self.score_condition(directory, golden, golden_still, exposure, size)}
+            result = read_json(directory / "result.json") if (directory / "result.json").is_file() else {}
+            if "max_bounces" in result and "cycles_max_bounces" not in result:
+                notes.append(f"{name}: rendered with {result['max_bounces']} Cycles bounces, one more than the "
+                             f"golden's {result['max_bounces']} scattering events allow")
+        alignment = self.check_alignment(self.dir / "blender" / "alignment", old["alignment"][0]["spp"], golden,
+                                         exposure, size)
+        problems = [*old.get("timing_problems", []), "timings carried over from an earlier measurement"]
+        with staging(self.dir) as stage:
+            write_json(stage / "new.json", self.baseline_record(manifest, conditions, alignment, problems, notes=notes))
+            moves = [(stage / "new.json", path)]
+            if not kept.exists():
+                shutil.copy2(path, stage / "old.json")
+                moves.append((stage / "old.json", kept))
+            publish(moves)
+        for note in notes:
+            print(f"  note: {note}")
+        print(f"scored again; the first baseline is kept as {kept.name}")
 
     # --- one run under test ----------------------------------------------------------------------
 
@@ -511,7 +573,8 @@ class Bench:
             raise BenchError("no Blender baseline: run scripts/bench_vs_blender.py --lock first")
         baseline = read_json(baseline_path)
         if baseline.get("schema") != BASELINE_SCHEMA:
-            raise BenchError("the locked baseline is from an older harness: --lock --force")
+            raise BenchError("the locked baseline is from an older harness: --lock --rescore keeps its frames, "
+                             "--lock --force measures again")
         manifest, golden, _ = self.load_golden()
         if (baseline["golden_files"], baseline["scene_sha256"]) != (manifest["files"], manifest["scene_sha256"]):
             raise BenchError("the baseline was measured against another golden: --lock --force")
@@ -527,9 +590,10 @@ class Bench:
         reference = baseline["conditions"][baseline["primary"]]
         report(record, reference, gates)
         sheet = self.dir / f"compare_{args.label}.jpg"
-        cycles = sora_image.load_hdr(self.dir / "blender" / baseline["primary"] / "frame_0000.bin",
+        k = int(np.argmin([f["psnr_db"] for f in metrics["per_frame"]]))  # the worst frame of the run
+        cycles = sora_image.load_hdr(self.dir / "blender" / baseline["primary"] / f"frame_{k:04d}.bin",
                                      manifest["width"], manifest["height"])
-        compare_sheet(sheet, golden[0], cycles, frames[0], exposure, reference, record, metrics["per_frame"][0])
+        compare_sheet(sheet, k, golden[k], cycles, frames[k], exposure, reference, record, metrics["per_frame"][k])
         print(f"sheet: {os.path.relpath(sheet)}")
         return 0 if record["QUALITY_PASS"] else 1
 
@@ -545,7 +609,8 @@ class Bench:
         wall_ms, shared, exit_code = timed(
             self.cli_command(width, height, "--frames", FRAMES, "--spp", args.spp, "--seed", args.seed,
                              "--out-hdr", out / "frame.bin", "--out", out / "frame.png",
-                             "--diagnostics-json", out / "diagnostics.json"), "sora-cli", accept=(0, 3))
+                             "--diagnostics-json", out / "diagnostics.json", "--mode", args.mode, *args.cli_args),
+            "sora-cli", accept=(0, 3))
         diagnostics = read_json(out / "diagnostics.json")
         frames = [sora_image.load_hdr(out / f"frame_{k:04d}.bin", width, height) for k in range(FRAMES)]
         self.check_display_matches(out, frames, exposure)
@@ -569,12 +634,16 @@ class Bench:
             "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "label": args.label,
             "git": git_revision(),
+            "mode": args.mode,
+            "cli_args": args.cli_args,
             "spp": args.spp,
             "seed": args.seed,
             "resolution": [width, height],
             "steady_ms_per_frame": steady,
+            "fastest_frame_ms": min(frame_ms[1:]),
             "warmup_frame_ms": frame_ms[0],
             "wall_ms_per_frame": wall_ms / FRAMES,
+            **steady_parts(diagnostics["frames"]),
             "speedup_vs_blender": speedup if passed and timing_valid else None,
             "raw_speedup_unverified": None if passed and timing_valid else speedup,
             "baseline": baseline["primary"],
@@ -602,6 +671,17 @@ class Bench:
                 raise BenchError(f"frame {k}: sora-cli's PNG is not the AgX transform of its HDR output")
 
 
+def steady_parts(frames):
+    """Means over the frames after the first: time per part, and samples actually taken per pixel."""
+    def mean(key):
+        return float(np.mean([f[key] for f in frames[1:]]))
+
+    parts = {"breakdown_ms": {key: mean(key) for key in BREAKDOWN if all(key in f for f in frames)}}
+    if all("mean_spp" in f for f in frames):
+        parts.update(mean_spp=mean("mean_spp"), first_frame_spp=frames[0]["mean_spp"])
+    return parts
+
+
 def git_revision():
     def git(*args):
         return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True).stdout.strip()
@@ -615,17 +695,19 @@ def heatmap(display, reference):
     return np.stack([np.clip(e * 3.0, 0, 1), np.clip(e * 3.0 - 1.0, 0, 1), np.clip(e * 3.0 - 2.0, 0, 1)], axis=-1)
 
 
-def compare_sheet(path, golden, blender, sora, exposure, baseline, record, sora_frame):
+def compare_sheet(path, k, golden, blender, sora, exposure, baseline, record, sora_frame):
+    """Frame `k` of the golden, of Cycles and of the run, and the error of the run."""
     from PIL import Image, ImageDraw, ImageFont
 
     shown = [sora_image.tonemap_agx(x, exposure) for x in (golden, blender, sora)]
-    blender_frame = baseline["per_frame"][0]
+    blender_frame = baseline["per_frame"][k]
     note = "" if record["TIMING_VALID"] else " (unverified)"
+    mode = " fast mode" if record["mode"] == "fast" else ""
     panels = [
-        ("Golden reference (sora-render, frame 0)", shown[0]),
+        (f"Golden reference (sora-render, frame {k}, the worst one of the run)", shown[0]),
         (f"Blender Cycles {baseline['spp']} spp + OIDN  PSNR {blender_frame['psnr_db']:.2f} dB  "
          f"{baseline['steady_ms_per_frame']:.0f} ms{note}", shown[1]),
-        (f"sora-render {record['spp']} spp  PSNR {sora_frame['psnr_db']:.2f} dB  "
+        (f"sora-render{mode} {record['spp']} spp  PSNR {sora_frame['psnr_db']:.2f} dB  "
          f"{record['steady_ms_per_frame']:.0f} ms{note}", shown[2]),
         ("sora-render error vs golden (luma x10)", heatmap(shown[2], shown[0])),
     ]
@@ -648,6 +730,10 @@ def report(record, baseline, gates):
     for key, digits in (("steady_ms_per_frame", 1), ("warmup_frame_ms", 1), ("wall_ms_per_frame", 1),
                         ("psnr_db", 2), ("ssim", 4), ("rel_mse", 5), ("temporal_flicker", 5)):
         print(f"{key:22}{baseline[key]:16.{digits}f}{record[key]:16.{digits}f}")
+    if record["breakdown_ms"]:
+        print("\nsteady frame: " + "  ".join(f"{key} {value:.2f}" for key, value in record["breakdown_ms"].items()))
+    if "mean_spp" in record:
+        print(f"samples per pixel: {record['mean_spp']:.2f}, first frame {record['first_frame_spp']:.2f}")
     if record["speedup_vs_blender"] is not None:
         print(f"\nspeedup_vs_blender = {record['speedup_vs_blender']:.2f}x")
     else:
@@ -665,10 +751,15 @@ def parse_args(argv=None):
     parser.add_argument("--lock", action="store_true", help="build the golden and baseline if missing")
     parser.add_argument("--force", action="store_true", help="with --lock: measure the Blender baseline again")
     parser.add_argument("--force-golden", action="store_true", help="with --lock: rebuild golden and baseline")
+    parser.add_argument("--rescore", action="store_true",
+                        help="with --lock: keep golden and Cycles frames and only score them again")
     parser.add_argument("--allow-contended", action="store_true",
                         help="with --lock: accept a busy machine and mark the baseline as unofficial")
     parser.add_argument("--label", help="name of the run to score")
-    parser.add_argument("--spp", type=int, default=64)
+    parser.add_argument("--mode", choices=sorted(DEFAULT_SPP), default="pt", help="integrator under test, default: pt")
+    parser.add_argument("--spp", type=int, help="default: 64, or 2 with --mode fast")
+    parser.add_argument("--cli-args", type=shlex.split, default=[], metavar="ARGS",
+                        help="more options for the run under test, as in --cli-args='--restir off'")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--bench-dir", default=ROOT / "bench")
     parser.add_argument("--cli", default=ROOT / "build" / "sora-cli")
@@ -683,6 +774,13 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not args.lock and args.label is None:
         parser.error("pass --lock and / or --label")
+    if args.rescore and (not args.lock or args.force or args.force_golden):
+        parser.error("--rescore goes with --lock, and without --force or --force-golden")
+    if args.spp is None:
+        args.spp = DEFAULT_SPP[args.mode]
+    reserved = RESERVED_OPTIONS.intersection(a.split("=")[0] for a in args.cli_args)
+    if reserved:
+        parser.error(f"--cli-args must not contain {', '.join(sorted(reserved))}")
     if args.label is not None and not LABEL.fullmatch(args.label):
         parser.error("--label must start with a letter or digit and may only contain letters, digits, '.', '_' and '-'")
     if min(args.width, args.height) < sora_image.SSIM_WINDOW:
@@ -694,7 +792,9 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         bench = Bench(args)
-        if args.lock:
+        if args.rescore:
+            bench.rescore()
+        elif args.lock:
             bench.lock()
         return bench.run() if args.label else 0
     except BenchError as error:

@@ -136,6 +136,76 @@ SORA_HD BrdfSample sample_brdf(Material m, Vec3 wo, float u_lobe, Sample2 u) {
     return s;
 }
 
+// The same BRDF split as f = base_color * diffuse + specular, with everything that depends only on
+// wo evaluated once. Used where one point is lit by many candidates and where the two parts are
+// filtered separately.
+struct BrdfPoint {
+    Vec3 wo;
+    float alpha;
+    float lambda_o;
+    float diffuse;  // (1 - metallic) (1 - Fd(cos_o)) / pi
+    float p_spec;
+};
+
+struct BrdfTerms {
+    float diffuse;
+    Vec3 specular;
+    float pdf;  // as in BrdfEval
+};
+
+SORA_HD BrdfPoint brdf_point(Material m, Vec3 wo) {
+    BrdfPoint b;
+    b.wo = wo;
+    b.alpha = ggx_alpha(m.roughness);
+    b.lambda_o = wo.z > 0.0f ? ggx_lambda(wo, b.alpha) : 0.0f;
+    b.diffuse = (1.0f - m.metallic) * (1.0f - fresnel_dielectric(m, wo.z)) * kInvPi;
+    b.p_spec = specular_probability(m, wo.z);
+    return b;
+}
+
+SORA_HD BrdfTerms eval_brdf_terms(Material m, BrdfPoint b, Vec3 wi) {
+    BrdfTerms r;
+    r.diffuse = 0.0f;
+    r.specular = vec3(0.0f);
+    r.pdf = 0.0f;
+    if (b.wo.z <= 0.0f || wi.z <= 0.0f) return r;
+    if (m.metallic < 1.0f) {
+        r.diffuse = b.diffuse * (1.0f - fresnel_dielectric(m, wi.z));
+        r.pdf = (1.0f - b.p_spec) * wi.z * kInvPi;
+    }
+    if (b.p_spec > 0.0f) {
+        Vec3 h = normalize(b.wo + wi);
+        float d = ggx_d(h, b.alpha);
+        float g2 = 1.0f / (1.0f + b.lambda_o + ggx_lambda(wi, b.alpha));
+        r.specular = fresnel_specular(m, dot(b.wo, h)) * (d * g2 / (4.0f * b.wo.z * wi.z));
+        r.pdf += b.p_spec * d / ((1.0f + b.lambda_o) * 4.0f * b.wo.z);
+    }
+    return r;
+}
+
+// How much each part of the BRDF changes with the viewing direction alone. Signals are divided by
+// these before they are filtered across pixels and frames and multiplied back afterwards, so that a
+// turning view does not leave old brightness behind. Whatever the approximation, nothing is lost.
+//
+// The diffuse part is exact.
+SORA_HD float diffuse_transmission(Material m, float cos_o) {
+    return f_max((1.0f - m.metallic) * (1.0f - fresnel_dielectric(m, cos_o)), 1e-3f);
+}
+// Directional albedo of the specular lobe: an analytic fit of the split-sum integral (Karis 2014,
+// "Physically Based Shading on Mobile").
+SORA_HD Vec3 specular_albedo(Material m, float cos_o) {
+    float r0 = (m.ior - 1.0f) / (m.ior + 1.0f);
+    Vec3 f0 = lerp(vec3(m.specular * r0 * r0), m.base_color, m.metallic);
+    float f90 = f_lerp(m.specular, 1.0f, m.metallic);
+    float x = 1.0f - m.roughness;
+    float y = 0.0425f - 0.0275f * m.roughness;
+    float a004 = f_min(x * x, f_pow(2.0f, -9.28f * cos_o)) * x + y;
+    float a = -1.04f * a004 + 1.04f - 0.572f * m.roughness;
+    float b = 1.04f * a004 - 0.04f + 0.022f * m.roughness;
+    Vec3 e = f0 * a + vec3(f90 * f_max(b, 0.0f));
+    return vec3(f_max(e.x, 1e-3f), f_max(e.y, 1e-3f), f_max(e.z, 1e-3f));
+}
+
 }  // namespace sora
 
 #endif

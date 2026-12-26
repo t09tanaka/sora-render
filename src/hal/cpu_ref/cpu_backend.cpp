@@ -98,10 +98,12 @@ public:
 
     void render(const RenderConfig& config, RenderOutput& out) override {
         validate(config);
+        if (config.mode == RenderMode::kFast) throw std::invalid_argument("the cpu backend has no fast mode");
         if (!state_) throw std::logic_error("render() called before upload_snapshot()");
         const auto start = Clock::now();
         frame_ = make_frame_params(config, *state_, static_cast<std::uint32_t>(lights_.size()));
-        out = {};
+        out.stats = {};
+        out.stats.stage_ms.emplace();
         out.width = config.width;
         out.height = config.height;
         out.linear.assign(std::size_t{config.width} * config.height, vec3(0.0f));
@@ -110,18 +112,21 @@ public:
         allocate(waves.front().pixel_count * waves.front().sample_count);
         for (const WaveParams& w : waves) run_wave(w, out);
         out.stats.waves = static_cast<std::uint32_t>(waves.size());
+        out.stats.samples = std::uint64_t{config.width} * config.height * config.spp;
 
         const auto tone = Clock::now();
         out.rgba8.resize(out.linear.size() * 4);
         parallel_for(static_cast<std::uint32_t>(out.linear.size()), [&](std::uint32_t i) {
             out.linear[i] = out.linear[i] / static_cast<float>(config.spp);
-            const Vec3 c = tonemap_agx(out.linear[i], frame_.exposure_scale);
+            const Vec3 c = apply_look(config.look, tonemap_agx(out.linear[i], frame_.exposure_scale), config.seed,
+                                      i % config.width, i / config.width, config.height);
             out.rgba8[i * 4 + 0] = static_cast<std::uint8_t>(quantize_unorm8(c.x));
             out.rgba8[i * 4 + 1] = static_cast<std::uint8_t>(quantize_unorm8(c.y));
             out.rgba8[i * 4 + 2] = static_cast<std::uint8_t>(quantize_unorm8(c.z));
             out.rgba8[i * 4 + 3] = 255;
         });
-        out.stats.stage_ms.tonemap = ms_since(tone);
+        out.stats.stage_ms->tonemap = out.stats.post_ms = ms_since(tone);
+        out.stats.trace_ms = ms_since(start) - out.stats.post_ms;
         out.stats.nan_count = nan_count_.exchange(0);
         out.stats.inf_count = inf_count_.exchange(0);
         out.stats.time_mismatch_count = time_mismatch_.exchange(0);
@@ -170,7 +175,7 @@ private:
 
     void run_wave(const WaveParams& w, RenderOutput& out) {
         const std::uint32_t paths = w.pixel_count * w.sample_count;
-        StageTimes& ms = out.stats.stage_ms;
+        StageTimes& ms = *out.stats.stage_ms;
         auto timed = [](double& slot, std::uint32_t count, auto&& kernel) {
             const auto start = Clock::now();
             parallel_for(count, kernel);
@@ -324,14 +329,13 @@ private:
                 const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
                 const Vec3 contribution = throughput * e.f * materials_[lin.material].emission * weight;
                 if (!is_black(contribution)) {
-                    ShadowRayItem s{};
+                    ShadowRayItem s;
                     s.origin = origin;
                     s.t_max = distance;
                     s.direction = wi;
                     s.shutter_t = t;
                     s.radiance = contribution;
                     s.path_id = path;
-                    s.light = light;
                     shadows_.push(s);
                 }
             }

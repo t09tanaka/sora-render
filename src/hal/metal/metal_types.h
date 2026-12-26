@@ -1,4 +1,4 @@
-// Records and binding slots shared by metal_backend.mm and wavefront.metal only.
+// Records shared by the Metal host code and its kernels, and the binding slots of wavefront.metal.
 #ifndef SORA_HAL_METAL_TYPES_H
 #define SORA_HAL_METAL_TYPES_H
 
@@ -25,11 +25,11 @@ static_assert(sizeof(GpuInstance) == 128, "GpuInstance layout");
 // Queue lengths and indirect dispatch arguments, rewritten by the GPU for every bounce.
 struct QueueState {
     u32 ray_count[2];
-    u32 shadow_count;
-    u32 pad;
+    u32 shadow_count;    // being filled by the current bounce
+    u32 shadow_pending;  // left by the bounce before, being traced
     u32 ray_groups[3];
     u32 shadow_groups[3];
-    u32 pad2[2];
+    u32 pad[2];
 };
 static_assert(sizeof(QueueState) == 48, "QueueState layout");
 
@@ -66,8 +66,20 @@ SORA_CONSTANT u32 kBufMaterials = 14u;
 SORA_CONSTANT u32 kBufLights = 15u;
 SORA_CONSTANT u32 kBufTlas = 16u;
 SORA_CONSTANT u32 kBufFilm = 17u;
-SORA_CONSTANT u32 kBufLinear = 18u;
-SORA_CONSTANT u32 kBufRgba = 19u;
+
+// Display transform (present.metal).
+struct PresentParams {
+    Vec3 lut_min;
+    u32 lut_size;  // entries per axis, zero for none
+    Vec3 lut_max;
+    float exposure_scale;
+    float samples;  // the film holds the sum of this many samples per pixel
+    float grain;    // strength, zero for none
+    u32 seed;       // of the grain
+    u32 width, height;
+    u32 pad0, pad1, pad2;
+};
+static_assert(sizeof(PresentParams) == 64, "PresentParams layout");
 
 }  // namespace sora
 

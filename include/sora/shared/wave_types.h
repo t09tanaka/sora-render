@@ -46,10 +46,8 @@ struct ShadowRayItem {
     float shutter_t;
     Vec3 radiance;  // contribution if the light is visible, FP32
     u32 path_id;
-    u32 light;
-    u32 pad0, pad1, pad2;
 };
-static_assert(sizeof(ShadowRayItem) == 64, "ShadowRayItem layout");
+static_assert(sizeof(ShadowRayItem) == 48, "ShadowRayItem layout");
 
 // One emissive triangle. `pick_pdf` is the discrete probability of choosing it.
 struct LightItem {

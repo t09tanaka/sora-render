@@ -1,0 +1,58 @@
+// Writes finished frames on a background thread, so that the GPU can start on the next one meanwhile.
+#pragma once
+
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "hal/render_backend.hpp"
+
+namespace sora::io {
+
+class FrameWriter {
+public:
+    // Where a frame goes; an empty path means that this kind of file is not wanted.
+    struct Files {
+        std::string png, qoi, hdr;
+    };
+
+    FrameWriter();
+    // Writes what is still waiting. Errors are lost here: call finish() to see them.
+    ~FrameWriter();
+    FrameWriter(const FrameWriter&) = delete;
+    FrameWriter& operator=(const FrameWriter&) = delete;
+
+    // An output to render into, with the memory of a frame already written. If files take longer than
+    // frames, this waits until fewer than kPending of them are left. Throws the first error of the
+    // writing thread.
+    hal::RenderOutput acquire();
+    void submit(hal::RenderOutput output, Files files);
+    // Waits for all files and returns the milliseconds that each submitted frame took, in order. Throws
+    // the first error of the writing thread.
+    std::vector<double> finish();
+
+private:
+    static constexpr std::size_t kPending = 3;
+    struct Job {
+        hal::RenderOutput output;
+        Files files;
+    };
+
+    void run();
+    void check() const;
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Job> jobs_;  // the first one is being written
+    std::vector<hal::RenderOutput> spare_;
+    std::vector<double> milliseconds_;
+    std::exception_ptr error_;
+    bool stop_ = false;
+    std::thread thread_;  // last, so that it starts after everything it uses
+};
+
+}  // namespace sora::io

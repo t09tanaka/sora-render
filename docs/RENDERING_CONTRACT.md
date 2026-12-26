@@ -1,8 +1,9 @@
-# Rendering contract (v0.1)
+# Rendering contract (v0.2)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
-text, never against each other. All quantities are linear, scene-referred RGB.
+text, never against each other. All quantities are linear, scene-referred RGB. Sections 1 to 7
+define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
 
 ## 1. Geometry
 
@@ -77,3 +78,33 @@ roulette, where used, must be unbiased.
 
 AgX is applied only when producing 8-bit images. Every statistic (`mean_luminance`, tests)
 uses linear radiance. Luminance is Rec. 709: `0.2126 R + 0.7152 G + 0.0722 B`.
+
+LUT and film grain (`RenderConfig::look`) follow AgX and also reach the 8-bit image only. Grain
+multiplies the decoded sRGB value by `exp(a g - a^2 / 2)` with a standard normal `g`, so the mean light
+stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
+
+## 8. Fast mode
+
+`--mode fast` estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
+path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
+
+- **Pixels.** Light is computed for the surface at the pixel centre only. Pixels that show several
+  surfaces then average 8 more primary rays (32 with motion blur, 128 on the outline of a light), each
+  of which takes the light of its own surface from the pixel centres around. Detail of the light
+  itself below the size of a pixel is lost.
+- **Reuse.** A light sample may come from another pixel or an earlier frame. Weights that sum to one
+  (balance heuristic between frames, pairwise MIS between pixels) keep the estimate unbiased. For that
+  - the stored target of an old sample is evaluated again with the lights of today, or the weights
+    would not match after a light has changed;
+  - an occluded sample is not removed from its reservoir: it may be visible from the pixel that
+    reuses it, and the weights, which ignore visibility, count on finding it there.
+
+  With `--denoise off` the result is therefore an unbiased estimate of the light at pixel centres.
+- **Filter.** The denoiser averages over pixels and frames, which is a bias. It must not change the
+  brightness of an image by more than 1%. Signals never mix across instances or across the two sides
+  of a surface. An instance has one material, so this includes every edge of the albedo.
+- **Length of the history.** An image may depend on earlier frames only as far as those agree with the
+  new samples. History is cut where the difference is statistically significant (4.5 standard
+  deviations in 8 x 8 pixels, 3 in 40 x 40).
+- **Samples.** `spp` is a lower limit. Noisy pixels get up to 32 more, the first frame of a sequence
+  64 in total and surfaces that have just come into view 16.

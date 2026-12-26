@@ -1,0 +1,79 @@
+#include "io/frame_writer.hpp"
+
+#include <chrono>
+#include <utility>
+
+#include "io/io.hpp"
+#include "io/qoi.hpp"
+
+namespace sora::io {
+
+FrameWriter::FrameWriter() : thread_([this] { run(); }) {}
+
+FrameWriter::~FrameWriter() {
+    {
+        const std::lock_guard lock(mutex_);
+        stop_ = true;
+    }
+    changed_.notify_all();
+    thread_.join();
+}
+
+void FrameWriter::check() const {
+    if (error_) std::rethrow_exception(error_);
+}
+
+hal::RenderOutput FrameWriter::acquire() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [this] { return jobs_.size() < kPending || error_; });
+    check();
+    if (spare_.empty()) return {};
+    hal::RenderOutput output = std::move(spare_.back());
+    spare_.pop_back();
+    return output;
+}
+
+void FrameWriter::submit(hal::RenderOutput output, Files files) {
+    {
+        const std::lock_guard lock(mutex_);
+        jobs_.push_back({std::move(output), std::move(files)});
+    }
+    changed_.notify_all();
+}
+
+std::vector<double> FrameWriter::finish() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [this] { return jobs_.empty() || error_; });
+    check();
+    return std::exchange(milliseconds_, {});
+}
+
+void FrameWriter::run() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        changed_.wait(lock, [this] { return !jobs_.empty() || stop_; });
+        if (jobs_.empty()) return;
+        const Job& job = jobs_.front();  // submit() only appends, which leaves this one in place
+        lock.unlock();
+        const auto start = std::chrono::steady_clock::now();
+        std::exception_ptr error;
+        try {
+            const hal::RenderOutput& o = job.output;
+            if (!job.files.png.empty()) write_png(job.files.png, o.width, o.height, o.rgba8);
+            if (!job.files.qoi.empty()) write_qoi(job.files.qoi, o.width, o.height, o.rgba8);
+            if (!job.files.hdr.empty()) write_hdr(job.files.hdr, o.linear);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+        lock.lock();
+        milliseconds_.push_back(elapsed.count());
+        spare_.push_back(std::move(jobs_.front().output));
+        jobs_.pop_front();
+        error_ = error;
+        changed_.notify_all();
+        if (error_) return;
+    }
+}
+
+}  // namespace sora::io

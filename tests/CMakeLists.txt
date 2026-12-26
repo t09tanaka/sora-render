@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-foreach(name shared furnace statistics parity scene_sync scene_export time)
+foreach(name shared restir film qoi frame_writer furnace statistics parity scene_sync scene_export time fast)
   add_executable(test_${name} test_${name}.cpp)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_${name} PRIVATE sora sora-oracle)

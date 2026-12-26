@@ -186,4 +186,12 @@ struct DrawList {
 };
 DrawList build_draw_list(const SceneState& state);
 
+// Alias table (Vose 1991) over the lights' pick_pdf: a uniform slot, then the slot's own light with
+// probability `threshold`, else its alias. Constant time per draw for any number of lights.
+struct AliasEntry {
+    float threshold;
+    std::uint32_t alias;
+};
+std::vector<AliasEntry> build_alias_table(const std::vector<LightItem>& lights);
+
 }  // namespace sora::scene

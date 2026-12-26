@@ -1,0 +1,194 @@
+#include "hal/metal/metal_scene.hpp"
+
+#include <algorithm>
+
+namespace sora::hal {
+
+UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
+    const auto start = Clock::now();
+    UploadStats stats;
+    if (scene::only_view_changed(state_, snapshot)) {
+        state_ = snapshot.state;  // render() reads the camera and environment from here
+        stats.build_ms = ms_since(start);
+        return stats;
+    }
+    const scene::SceneState& state = *snapshot.state;
+    const scene::DrawList list = scene::build_draw_list(state);
+    meshes_.resize(state.meshes.size());
+    for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);
+    std::vector<Material> values(state.materials.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+        if (state.materials[i].value) values[i] = *state.materials[i].value;
+    materials = context_.shared_buffer(values);
+    moving_ = std::any_of(list.instances.begin(), list.instances.end(), [](const scene::DrawInstance& in) {
+        return !(in.transform.open == in.transform.close);
+    });
+    build_lights(state, list);
+    build_instances(list);
+    build_tlas(list);
+    stats.tlas_builds = 1;
+    ++revision_;
+    state_ = snapshot.state;
+    stats.build_ms = ms_since(start);
+    return stats;
+}
+
+void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger index) const {
+    [encoder setAccelerationStructure:tlas_ atBufferIndex:index];
+    if (!resident_.empty()) [encoder useResources:resident_.data() count:resident_.size() usage:MTLResourceUsageRead];
+}
+
+id<MTLAccelerationStructure> MetalScene::build(MTLAccelerationStructureDescriptor* descriptor) {
+    const MTLAccelerationStructureSizes sizes = [context_.device accelerationStructureSizesWithDescriptor:descriptor];
+    id<MTLAccelerationStructure> structure =
+        [context_.device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = context_.buffer(sizes.buildScratchBufferSize, MTLResourceStorageModePrivate);
+    if (!structure) throw std::runtime_error("acceleration structure allocation failed");
+    context_.track_memory();
+    id<MTLCommandBuffer> commands = [context_.queue commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
+    [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
+    [encoder endEncoding];
+    [commands commit];
+    wait_for(commands);
+    return structure;
+}
+
+void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst, UploadStats& stats) {
+    if (!slot.value) {
+        dst = {};
+        return;
+    }
+    const scene::MeshState& src = *slot.value;
+    const bool known = dst.topology_version != 0;
+    const bool new_topology = dst.topology_version != src.topology_version;
+    if (!new_topology && dst.points_version == src.points_version) return;
+
+    const scene::Mesh& mesh = *src.data;
+    std::uint64_t& vertex_bytes = known ? stats.vertex_reupload_bytes : stats.vertex_upload_bytes;
+    dst.positions = context_.shared_buffer(mesh.positions);
+    vertex_bytes += mesh.positions.size() * sizeof(Vec3);
+    dst.normals = mesh.normals.empty() ? nil : context_.shared_buffer(mesh.normals);
+    vertex_bytes += mesh.normals.size() * sizeof(Vec3);
+    if (new_topology) {
+        dst.indices = context_.shared_buffer(mesh.indices);
+        stats.index_bytes += mesh.indices.size() * sizeof(std::uint32_t);
+    }
+
+    MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = dst.positions;
+    geometry.vertexStride = sizeof(Vec3);
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.indexBuffer = dst.indices;
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = mesh.indices.size() / 3;
+    geometry.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    descriptor.geometryDescriptors = @[ geometry ];
+    dst.blas = build(descriptor);
+    ++stats.blas_builds;
+    dst.topology_version = src.topology_version;
+    dst.points_version = src.points_version;
+}
+
+void MetalScene::build_instances(const scene::DrawList& list) {
+    std::vector<GpuInstance> data;
+    for (const scene::DrawInstance& in : list.instances) {
+        const Mesh& m = meshes_[in.mesh];
+        data.push_back({in.transform.open, in.transform.close, m.positions.gpuAddress,
+                        m.normals ? m.normals.gpuAddress : 0, m.indices.gpuAddress, in.material, in.first_light});
+    }
+    instances = context_.shared_buffer(data);
+}
+
+void MetalScene::build_tlas(const scene::DrawList& list) {
+    NSMutableArray<id<MTLAccelerationStructure>>* blases = [NSMutableArray array];
+    std::vector<std::uint32_t> blas_index(meshes_.size(), 0);
+    resident_.clear();
+    for (std::size_t i = 0; i < meshes_.size(); ++i) {
+        const Mesh& m = meshes_[i];
+        if (!m.blas) continue;
+        blas_index[i] = static_cast<std::uint32_t>(blases.count);
+        [blases addObject:m.blas];
+        resident_.insert(resident_.end(), {m.blas, m.positions, m.indices});
+        if (m.normals) resident_.push_back(m.normals);
+    }
+
+    static_assert(sizeof(MTLPackedFloat4x3) == sizeof(Affine));
+    MTLInstanceAccelerationStructureDescriptor* descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    descriptor.instancedAccelerationStructures = blases;
+    descriptor.instanceCount = list.instances.size();
+    if (moving_) {
+        std::vector<MTLAccelerationStructureMotionInstanceDescriptor> descriptors;
+        std::vector<Affine> keys;
+        for (const scene::DrawInstance& in : list.instances) {
+            MTLAccelerationStructureMotionInstanceDescriptor d{};
+            d.options = MTLAccelerationStructureInstanceOptionOpaque;
+            d.mask = 0xff;
+            d.accelerationStructureIndex = blas_index[in.mesh];
+            d.motionTransformsStartIndex = static_cast<std::uint32_t>(keys.size());
+            d.motionTransformsCount = 2;
+            d.motionStartBorderMode = d.motionEndBorderMode = MTLMotionBorderModeClamp;
+            d.motionStartTime = 0.0f;
+            d.motionEndTime = 1.0f;
+            descriptors.push_back(d);
+            keys.push_back(in.transform.open);
+            keys.push_back(in.transform.close);
+        }
+        descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
+        descriptor.instanceDescriptorBuffer = context_.shared_buffer(descriptors);
+        descriptor.instanceDescriptorStride = sizeof descriptors[0];
+        descriptor.motionTransformBuffer = context_.shared_buffer(keys);
+        descriptor.motionTransformCount = keys.size();
+    } else {
+        std::vector<MTLAccelerationStructureInstanceDescriptor> descriptors;
+        for (const scene::DrawInstance& in : list.instances) {
+            MTLAccelerationStructureInstanceDescriptor d{};
+            d.options = MTLAccelerationStructureInstanceOptionOpaque;
+            d.mask = 0xff;
+            d.accelerationStructureIndex = blas_index[in.mesh];
+            std::memcpy(&d.transformationMatrix, &in.transform.open, sizeof(Affine));
+            descriptors.push_back(d);
+        }
+        descriptor.instanceDescriptorBuffer = context_.shared_buffer(descriptors);
+        descriptor.instanceDescriptorStride = sizeof descriptors[0];
+    }
+    tlas_ = build(descriptor);
+}
+
+void MetalScene::build_lights(const scene::SceneState& state, const scene::DrawList& list) {
+    const bool same_lights = std::equal(
+        list.lights.begin(), list.lights.end(), light_items_.begin(), light_items_.end(),
+        [](const LightItem& a, const LightItem& b) { return a.instance == b.instance && a.primitive == b.primitive; });
+    if (!same_lights) ++light_revision_;
+    light_items_ = list.lights;
+    light_count_ = static_cast<std::uint32_t>(list.lights.size());
+    lights = context_.shared_buffer(list.lights);
+    const std::vector<scene::AliasEntry> table = scene::build_alias_table(list.lights);
+    std::vector<LightTriangle> triangles;
+    std::vector<LightMotion> motion;
+    brightest_light_ = 0.0f;
+    for (std::size_t i = 0; i < list.lights.size(); ++i) {
+        const LightItem& item = list.lights[i];
+        const scene::DrawInstance& in = list.instances[item.instance];
+        const scene::Mesh& mesh = *state.meshes[in.mesh].value->data;
+        const auto corner = [&](const Affine& m, std::uint32_t k) {
+            return transform_point(m, mesh.positions[mesh.indices[item.primitive * 3 + k]]);
+        };
+        const auto edges = [&](const Affine& m) {
+            const Vec3 v0 = corner(m, 0);
+            return LightMotion{v0, corner(m, 1) - v0, corner(m, 2) - v0};
+        };
+        const LightMotion open = edges(in.transform.open), close = edges(in.transform.close);
+        triangles.push_back({open.v0, item.pick_pdf, open.edge1, table[i].threshold, open.edge2, table[i].alias,
+                             state.materials[in.material].value->emission,
+                             0.5f * length(cross(open.edge1, open.edge2))});
+        motion.push_back({close.v0 - open.v0, close.edge1 - open.edge1, close.edge2 - open.edge2});
+        brightest_light_ = std::max(brightest_light_, max_component(triangles.back().emission));
+    }
+    light_triangles = context_.shared_buffer(triangles);
+    light_motion = context_.shared_buffer(motion);
+}
+
+}  // namespace sora::hal

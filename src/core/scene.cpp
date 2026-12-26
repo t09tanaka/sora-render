@@ -259,4 +259,31 @@ DrawList build_draw_list(const SceneState& state) {
     return list;
 }
 
+std::vector<AliasEntry> build_alias_table(const std::vector<LightItem>& lights) {
+    const auto count = static_cast<std::uint32_t>(lights.size());
+    std::vector<AliasEntry> table(count);
+    std::vector<double> scaled(count);
+    std::vector<std::uint32_t> small, large;
+    double total = 0.0;
+    for (const LightItem& l : lights) total += static_cast<double>(l.pick_pdf);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        scaled[i] = static_cast<double>(lights[i].pick_pdf) / total * count;
+        (scaled[i] < 1.0 ? small : large).push_back(i);
+    }
+    while (!small.empty() && !large.empty()) {
+        const std::uint32_t s = small.back(), l = large.back();
+        small.pop_back();
+        table[s] = {static_cast<float>(scaled[s]), l};
+        scaled[l] -= 1.0 - scaled[s];
+        if (scaled[l] < 1.0) {
+            large.pop_back();
+            small.push_back(l);
+        }
+    }
+    // What is left differs from one only by rounding.
+    for (const auto& rest : {small, large})
+        for (std::uint32_t i : rest) table[i] = {1.0f, i};
+    return table;
+}
+
 }  // namespace sora::scene

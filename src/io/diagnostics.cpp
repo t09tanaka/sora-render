@@ -26,6 +26,8 @@ public:
         if constexpr (std::is_floating_point_v<T>) {
             if (std::isfinite(value)) text_ << value;
             else text_ << "null";
+        } else if constexpr (std::is_same_v<T, bool>) {
+            text_ << (value ? "true" : "false");
         } else {
             text_ << value;
         }
@@ -53,26 +55,39 @@ void write_text(const std::string& path, const std::string& text) {
 
 std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s) {
     const double build_ms = info.initial_upload.build_ms + info.frame_upload.build_ms;
+    const double sync_ms = info.frame_upload.build_ms;
+    const bool fast = info.config.mode == hal::RenderMode::kFast;
     const std::uint64_t rays = s.path_rays + s.shadow_rays;
     JsonObject stages(2);
-    stages.add("build", build_ms)
-        .add("raygen", s.stage_ms.raygen)
-        .add("trace", s.stage_ms.trace)
-        .add("shade", s.stage_ms.shade)
-        .add("shadow", s.stage_ms.shadow)
-        .add("accumulate", s.stage_ms.accumulate)
-        .add("tonemap", s.stage_ms.tonemap);
+    stages.add("build", build_ms);
+    if (s.stage_ms)
+        stages.add("raygen", s.stage_ms->raygen)
+            .add("trace", s.stage_ms->trace)
+            .add("shade", s.stage_ms->shade)
+            .add("shadow", s.stage_ms->shadow)
+            .add("accumulate", s.stage_ms->accumulate)
+            .add("tonemap", s.stage_ms->tonemap);
     JsonObject root(0);
     root.add_string("backend", info.backend)
         .add_string("scene", info.scene)
-        .add("width", info.config.width)
+        .add_string("mode", fast ? "fast" : "pt");
+    if (fast) root.add("restir", info.config.restir).add("denoise", info.config.denoise);
+    root.add("width", info.config.width)
         .add("height", info.config.height)
         .add("spp", info.config.spp)
+        .add("mean_spp", static_cast<double>(s.samples) / (static_cast<double>(info.config.width) * info.config.height))
         .add("max_bounces", info.config.max_bounces)
         .add("seed", info.config.seed)
         .add("total_ms", info.total_ms)
         .add("setup_ms", info.setup_ms)
         .add("render_ms", s.render_ms)
+        .add("sync_ms", sync_ms)
+        .add("trace_ms", s.trace_ms)
+        .add("restir_ms", s.restir_ms)
+        .add("denoise_ms", s.denoise_ms)
+        .add("post_ms", s.post_ms)
+        .add("fixed_ms", sync_ms + s.render_ms - s.trace_ms - s.restir_ms)
+        .add("io_ms", info.io_ms)
         .add("stage_ms", stages.str())
         .add("peak_gpu_bytes", s.peak_gpu_bytes)
         .add("vertex_upload_bytes", info.initial_upload.vertex_upload_bytes + info.frame_upload.vertex_upload_bytes)

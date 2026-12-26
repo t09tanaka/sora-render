@@ -324,6 +324,8 @@ sys.path.insert(0, {scripts!r})
 import sora_image
 data = Path(__file__).parent
 options = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+with open(data / "calls.jsonl", "a") as calls:
+    calls.write(json.dumps(options) + "\\n")
 if "--export-scene-json" in options:
     shutil.copy(data / "scene.json", options["--export-scene-json"])
     sys.exit(0)
@@ -341,6 +343,8 @@ else:
 if "--diagnostics-json" in options:
     counters = [dict(nan_count=0, inf_count=0, time_mismatch_count=0) for _ in frames]
     counters[0].update(config["counters"])
+    for frame, parts in zip(counters, config.get("parts", [])):
+        frame.update(parts)
     Path(options["--diagnostics-json"]).write_text(json.dumps(dict(frame_ms=config["frame_ms"], frames=counters)))
 sys.exit(config["exit_code"])
 """
@@ -374,10 +378,14 @@ class Harness(unittest.TestCase):
         self.addCleanup(patches.__exit__, None, None, None)
 
     @staticmethod
-    def prepare(stub, frames, exit_code=0, frame_ms=STEADY_MS, **counters):
+    def prepare(stub, frames, exit_code=0, frame_ms=STEADY_MS, parts=(), **counters):
         np.save(stub / "frames.npy", np.stack(frames))
         (stub / "config.json").write_text(json.dumps(
-            {"exit_code": exit_code, "frame_ms": frame_ms, "counters": counters}))
+            {"exit_code": exit_code, "frame_ms": frame_ms, "parts": list(parts), "counters": counters}))
+
+    def calls(self):
+        """Options of every run of the stand-in CLI so far."""
+        return [json.loads(line) for line in (self.dir / "stub" / "calls.jsonl").read_text().splitlines()]
 
     def fake_blender(self, _, out_dir, scene_json, spp, denoise, frames=None):
         out_dir.mkdir(parents=True)
@@ -430,6 +438,41 @@ class Harness(unittest.TestCase):
         self.assertTrue((self.bench / "compare_good.jpg").is_file())
         self.assertTrue((self.bench / "runs" / "good" / "result.json").is_file())
         self.assertEqual(list(self.bench.rglob(".*")), [])  # no staging leftovers
+
+    def test_candidate_options_reach_only_the_run_under_test(self):
+        self.assertNotIn("--mode", {flag for call in self.calls() for flag in call})  # the golden of setUpClass
+        code, output = self.run_bench("--label", "fast", "--mode", "fast", "--cli-args=--restir off --denoise on")
+        self.assertEqual(code, 0, output)
+        export, render = self.calls()[-2:]
+        self.assertNotIn("--mode", export)
+        self.assertEqual([render[f] for f in ("--mode", "--spp", "--restir", "--denoise")], ["fast", "2", "off", "on"])
+        record, = self.history()
+        self.assertEqual((record["mode"], record["spp"], record["cli_args"]),
+                         ("fast", 2, ["--restir", "off", "--denoise", "on"]))
+        self.run_bench("--label", "pt")
+        self.assertEqual([self.calls()[-1][f] for f in ("--mode", "--spp")], ["pt", "64"])
+
+    def test_options_of_the_harness_cannot_be_overridden(self):
+        before = self.files(), len(self.calls())
+        for extra in ("--spp 4096", "--seed 100000", "--out-hdr x.bin", "--scene=furnace", "--lut a.cube", "--mode pt"):
+            with self.subTest(extra=extra):
+                code, output = self.run_bench("--label", "x", "--mode", "fast", "--cli-args=" + extra)
+                self.assertEqual(code, 2)
+                self.assertIn("must not contain", output)
+        self.assertEqual((self.files(), len(self.calls())), before)
+
+    def test_breakdown_leaves_the_first_frame_out(self):
+        parts = [{**{key: 500.0 for key in bench.BREAKDOWN}, "mean_spp": 64.0}]
+        steady = {key: float(i) for i, key in enumerate(bench.BREAKDOWN)}
+        parts += [{**steady, "mean_spp": 2.0 + k % 2} for k in range(1, 8)]
+        self.prepare(self.dir / "stub", self.golden, parts=parts)
+        code, output = self.run_bench("--label", "parts")
+        self.assertEqual(code, 0, output)
+        record, = self.history()
+        self.assertEqual(record["breakdown_ms"], steady)
+        self.assertAlmostEqual(record["mean_spp"], 2.0 + 4 / 7)
+        self.assertEqual((record["first_frame_spp"], record["fastest_frame_ms"]), (64.0, 100.0))
+        self.assertIn("trace_ms 1.00", output)
 
     def test_speedup_needs_a_quiet_machine(self):
         with mock.patch.object(bench, "contention", lambda: dict(BUSY)):
@@ -602,6 +645,62 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.run_bench("--lock", "--force")[0], 0)
         self.assertEqual(self.run_bench("--label", "x")[0], 0)
 
+    def make_old_baseline(self):
+        """The baseline as an earlier harness wrote it: no schema, other metrics."""
+        path = self.bench / "blender_baseline.json"
+        data = json.loads(path.read_text())
+        for key in ("schema", "TIMING_VALID", "timing_problems"):
+            del data[key]
+        for condition in data["conditions"].values():
+            for key in ("tile_mse", "band_bias_max", "worst_tile_psnr_db"):
+                del condition[key]
+        path.write_text(json.dumps(data))
+        return path.read_bytes()
+
+    def test_saved_frames_can_be_scored_again(self):
+        current = json.loads((self.bench / "blender_baseline.json").read_text())
+        old = self.make_old_baseline()
+        before = self.files()
+        with mock.patch.object(self, "fake_blender", side_effect=AssertionError("must not render")):
+            for _ in range(2):  # the second time must not replace the copy of the first baseline
+                code, output = self.run_bench("--lock", "--rescore")
+                self.assertEqual(code, 0, output)
+        after = self.files()
+        kept = "blender_baseline.before-rescore.json"
+        self.assertEqual((self.bench / kept).read_bytes(), old)
+        self.assertEqual({k: v for k, v in after.items() if k not in (kept, "blender_baseline.json")},
+                         {k: v for k, v in before.items() if k != "blender_baseline.json"})
+        new = json.loads((self.bench / "blender_baseline.json").read_text())
+        self.assertEqual(new["conditions"], current["conditions"])  # the same frames, scored by the same code
+        self.assertEqual((new["schema"], new["TIMING_VALID"]), (bench.BASELINE_SCHEMA, False))
+        self.assertEqual(self.run_bench("--label", "after")[0], 0)
+        record, = self.history()
+        self.assertEqual((record["QUALITY_PASS"], record["speedup_vs_blender"]), (True, None))
+
+    def test_scoring_again_needs_the_same_golden(self):
+        self.make_old_baseline()
+        path = self.bench / "blender_baseline.json"
+        data = json.loads(path.read_text())
+        data["golden_files"]["frame_0000.bin"] = "0" * 64
+        path.write_text(json.dumps(data))
+        before = self.files()
+        code, output = self.run_bench("--lock", "--rescore")
+        self.assertEqual(code, 2)
+        self.assertIn("another golden", output)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.run_bench("--rescore", "--label", "x")[0], 2)
+        self.assertEqual(self.run_bench("--lock", "--rescore", "--force")[0], 2)
+
+    def test_scoring_again_reports_the_extra_bounce_of_old_frames(self):
+        result = self.bench / "blender" / "spp64_oidn" / "result.json"
+        result.write_text('{"max_bounces": 8}')
+        code, output = self.run_bench("--lock", "--rescore")
+        self.assertEqual(code, 0, output)
+        self.assertIn("8 Cycles bounces, one more", output)
+        result.write_text('{"max_bounces": 8, "cycles_max_bounces": 7}')
+        self.run_bench("--lock", "--rescore")
+        self.assertEqual(json.loads((self.bench / "blender_baseline.json").read_text())["notes"], [])
+
 
 class BlenderScript(unittest.TestCase):
     """The parts of render_blender_cycles.py that do not need Blender, with its modules mocked."""
@@ -689,6 +788,79 @@ class Cli(unittest.TestCase):
                 self.assertEqual([frame[k] for k in ("tlas_builds", "blas_builds", "vertex_upload_bytes", "setup_ms")],
                                  [0, 0, 0, 0])
                 self.assertAlmostEqual(frame["total_ms"], elapsed, places=2)  # no file output of earlier frames
+
+    def test_every_frame_accounts_for_its_time(self):
+        for mode in ("pt", "fast"):
+            run = json.loads(self.cli("--mode", mode, "--frames", 3, "--out-hdr", self.dir / "b.bin"))
+            self.assertEqual([len(run["frame_ms"]), len(run["io_ms"])], [3, 3])
+            self.assertGreater(run["sequence_ms"], sum(run["frame_ms"]) * 0.99)
+            for frame, elapsed, io in zip(run["frames"], run["frame_ms"], run["io_ms"]):
+                self.assertEqual(frame["mode"], mode)
+                self.assertGreater(io, 0)
+                self.assertAlmostEqual(frame["io_ms"], io, places=2)
+                parts = [frame[k] for k in ("trace_ms", "restir_ms", "denoise_ms", "post_ms")]
+                self.assertTrue(all(ms >= 0 for ms in parts), frame)
+                self.assertGreater(frame["trace_ms"], 0)
+                self.assertEqual(frame["restir_ms"] > 0 and frame["denoise_ms"] > 0, mode == "fast")
+                self.assertLessEqual(sum(parts), frame["render_ms"] * 1.01)
+                self.assertAlmostEqual(frame["fixed_ms"] + frame["trace_ms"] + frame["restir_ms"],
+                                       frame["sync_ms"] + frame["render_ms"], places=2)
+                self.assertLessEqual(frame["sync_ms"] + frame["render_ms"], elapsed * 1.01 + 0.1)
+        self.assertGreater(run["frames"][0]["mean_spp"], 32)  # a first frame has no history to rely on
+
+    def test_profile_times_the_stages(self):
+        stages = ("raygen", "trace", "shade", "shadow", "accumulate", "tonemap")
+        plain = json.loads(self.cli("--out-hdr", self.dir / "plain.bin"))
+        profiled = json.loads(self.cli("--out-hdr", self.dir / "profiled.bin", "--profile", "on"))
+        self.assertEqual([k for k in stages if k in plain["stage_ms"]], [])
+        self.assertTrue(all(profiled["stage_ms"][k] > 0 for k in stages), profiled["stage_ms"])
+        self.assertEqual((self.dir / "plain.bin").read_bytes(), (self.dir / "profiled.bin").read_bytes())
+
+    def test_look_never_reaches_the_linear_output(self):
+        lut = self.dir / "invert.cube"
+        corners = [(r, g, b) for b in (0, 1) for g in (0, 1) for r in (0, 1)]
+        lut.write_text("LUT_3D_SIZE 2\n" + "".join(f"{1 - r} {1 - g} {1 - b}\n" for r, g, b in corners))
+        for backend in ("metal", "cpu"):
+            for name, extra in (("plain", ()), ("look", ("--lut", lut)), ("grain", ("--grain", 0.2))):
+                files = "--out-hdr", self.dir / f"{name}.bin", "--out", self.dir / f"{name}.png"
+                self.cli("--backend", backend, *files, *extra)
+            plain, look, grain = (self.read_png(f"{name}.png") for name in ("plain", "look", "grain"))
+            self.assertLessEqual(int(np.abs(255 - plain - look).max()), 1)
+            self.assertGreater(int(np.abs(plain - grain).max()), 3)
+            linear = {(self.dir / f"{name}.bin").read_bytes() for name in ("plain", "look", "grain")}
+            self.assertEqual(len(linear), 1)
+
+    def read_png(self, name):
+        from PIL import Image
+        return np.asarray(Image.open(self.dir / name).convert("RGB"), int)
+
+    def test_qoi_by_name_or_by_option(self):
+        self.cli("--frames", 2, "--out", self.dir / "a.png", "--out-qoi", self.dir / "a.qoi")
+        self.cli("--frames", 2, "--out", self.dir / "b.qoi")
+        for k in range(2):
+            data = (self.dir / f"a_{k:04d}.qoi").read_bytes()
+            self.assertEqual(data[:4], b"qoif")
+            self.assertEqual(data, (self.dir / f"b_{k:04d}.qoi").read_bytes())
+            try:
+                from PIL import Image
+                image = np.asarray(Image.open(self.dir / f"a_{k:04d}.qoi").convert("RGB"), int)
+            except OSError:
+                continue  # Pillow reads QOI since 9.5
+            self.assertTrue((image == self.read_png(f"a_{k:04d}.png")).all())
+
+    def test_usage_errors(self):
+        for extra in (("--restir", "on"), ("--denoise", "off"), ("--mode", "best"),
+                      ("--mode", "fast", "--restir", "maybe"), ("--grain", "-1"), ("--grain", "lots"),
+                      ("--out", "x.qoi", "--out-qoi", "y.qoi")):
+            with self.subTest(extra=extra), self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.cli(*extra)
+            self.assertEqual(caught.exception.returncode, 2, extra)
+        for extra in (("--mode", "fast", "--spp", "1"), ("--mode", "fast", "--backend", "cpu"),
+                      ("--lut", self.dir / "missing.cube"), ("--out", self.dir / "plain.bin" / "x.png")):
+            (self.dir / "plain.bin").touch()
+            with self.subTest(extra=extra), self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.cli(*extra)
+            self.assertEqual(caught.exception.returncode, 1, extra)
 
     def test_shot_file_wins_over_the_command_line(self):
         shot = self.dir / "shot.json"

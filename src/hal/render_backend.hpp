@@ -3,15 +3,23 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/scene.hpp"
+#include "hal/look.hpp"
 #include "sora/shared/wave_types.h"
 
 namespace sora::hal {
 
+enum class RenderMode {
+    kPathTrace,  // unbiased reference: every pixel is the plain mean of independent paths
+    kFast,       // reservoir reuse and a spatiotemporal denoiser on top of a few paths per pixel
+};
+
 struct RenderConfig {
+    RenderMode mode = RenderMode::kPathTrace;
     std::uint32_t width = 1280;
     std::uint32_t height = 720;
     std::uint32_t spp = 16;
@@ -19,7 +27,14 @@ struct RenderConfig {
     std::uint32_t seed = 1;
     std::uint32_t sampler = kSamplerSobol;
     float exposure_ev = 0.0f;                    // display only
+    Look look;                                   // display only
     std::uint32_t max_wave_rays = kMaxWaveRays;  // batch capacity, at most kMaxWaveRays
+    bool profile = false;                        // measure RenderStats::stage_ms, at some cost in speed
+
+    // Fast mode only.
+    bool restir = true;      // reuse light samples across frames and pixels
+    bool denoise = true;     // off: the plain mean of this frame's samples
+    bool continues = false;  // this frame follows the backend's previous one; false forgets all history
 };
 
 // What one upload_snapshot() call actually transferred and rebuilt.
@@ -32,13 +47,20 @@ struct UploadStats {
     double build_ms = 0.0;
 };
 
+// Stages of the wavefront path tracer.
 struct StageTimes {
     double raygen = 0, trace = 0, shade = 0, shadow = 0, accumulate = 0, tonemap = 0;
 };
 
 struct RenderStats {
-    StageTimes stage_ms;
     double render_ms = 0.0;  // wall clock of render()
+    // Its parts. On a GPU these are GPU time, which other programs may be sharing.
+    double trace_ms = 0.0;    // G-buffer and paths; the reference mode does nothing else
+    double restir_ms = 0.0;   // light reservoirs: candidates, reuse, shading and visibility of the result
+    double denoise_ms = 0.0;  // filter, and putting albedo and antialiased edges back
+    double post_ms = 0.0;     // display transform and look
+    std::optional<StageTimes> stage_ms;  // of the reference mode; see RenderConfig::profile
+    std::uint64_t samples = 0;  // paths started from the camera; adaptive sampling adds to config.spp
     std::uint64_t path_rays = 0;
     std::uint64_t shadow_rays = 0;
     std::uint32_t waves = 0;
@@ -63,6 +85,10 @@ public:
     virtual ~RenderBackend() = default;
     virtual const char* name() const = 0;
     virtual UploadStats upload_snapshot(const scene::Snapshot& snapshot) = 0;
+    // Optional: does now what the first render() of the uploaded scene would otherwise have to do, such
+    // as compiling shaders.
+    virtual void prepare(const RenderConfig&) {}
+    // Reuses the memory of `output`.
     virtual void render(const RenderConfig& config, RenderOutput& output) = 0;
 };
 

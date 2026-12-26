@@ -3,8 +3,14 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.1.** Triangles, an opaque PBR material (Lambert + GGX), area lights with NEE + MIS,
-instance motion blur, AgX, and a Metal 3 wavefront backend validated against two CPU renderers.
+**Status: v0.2.** Triangles, an opaque PBR material (Lambert + GGX), area lights, instance motion
+blur, AgX, and a Metal 3 backend with two integrators:
+
+- `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
+- `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 2 samples per
+  pixel, about 3 including the adaptive ones, it passes all quality gates of the
+  [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
+  with OIDN.
 
 ## Build and test
 
@@ -22,21 +28,33 @@ ctest --test-dir build --output-on-failure
 ```sh
 ./build/sora-cli --scene cornell --backend metal --width 1280 --height 720 --spp 64 \
   --out out/cornell.png --diagnostics-json out/cornell.json
+
+# a sequence in the fast mode
+./build/sora-cli --scene multilight --mode fast --spp 2 --frames 8 --out out/frame.qoi
 ```
 
 | Option | Meaning |
 |---|---|
 | `--scene` | `furnace`, `cornell`, `multilight` (64 area lights) or `moving_shadow` |
 | `--backend` | `metal` (default) or `cpu` |
+| `--mode` | `pt` (default) or `fast`; the latter needs Metal and at least 2 spp |
+| `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
 | `--width`, `--height`, `--spp` | default 1280 x 720, 16 samples per pixel |
 | `--max-bounces` | scattering events per path, default 8 |
-| `--out` | PNG, AgX tone-mapped |
+| `--out` | AgX tone-mapped image, PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
+| `--out-qoi` | the same image as QOI under any name |
 | `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
+| `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
+| `--grain <strength>` | film grain that keeps the mean light, 0 (default) to 1; try 0.1 |
 | `--seed` | sampler seed, default 1 |
 | `--frame <k>`, `--frames <n>` | frames of an 8-frame camera track (seed + k); `--frames` adds `_0000` to file names |
 | `--export-scene-json` | scene, materials and camera track for other renderers |
 | `--diagnostics-json` | statistics file; the same JSON always goes to stdout |
+| `--profile on` | `pt` mode: time every stage, which makes the frame a little slower |
 | `--shot-json` | overrides, see below. Values in this file win over the command line |
+
+LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 ms at 1280 x 720 on an M2
+Max. QOI files are about as large as PNG and take about 6 ms to write instead of 46.
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / Inf samples or
 inconsistent ray times were found.
@@ -55,9 +73,16 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 - `total_ms` is backend setup (including shader compilation) + scene upload + `render_ms`; file
   output is not included. With `--frames`, setup and the initial upload count towards the first
   frame only.
-- `stage_ms.build` is wall-clock time for uploads and acceleration structures. The other Metal
-  stages are GPU timestamps, so they include time taken by other processes sharing the GPU. On
-  the CPU backend all stages are wall-clock.
+- A frame is made of `sync_ms` (uploads and acceleration structures, wall-clock) and four GPU times:
+  `trace_ms`, `restir_ms`, `denoise_ms` and `post_ms` (tone mapping, look). `fixed_ms` is the frame
+  without `trace_ms` and `restir_ms`, the part that fewer samples cannot reduce.
+- `io_ms` is the time spent writing files. A second thread does that while the next frame renders, so
+  it is not part of any other number. With `--frames`, the report also has a list of `frame_ms`, one
+  of `io_ms`, and the wall-clock time of it all in `sequence_ms`.
+- GPU times come from hardware time stamps and include whatever other processes run in between.
+- `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path
+  tracer.
+- `mean_spp` counts the extra samples of the fast mode, `spp` does not.
 - `mrays_per_sec` = (`path_rays` + `shadow_rays`) / `render_ms`.
 - `mean_luminance` is linear radiance before tone mapping.
 - `vertex_reupload_bytes` counts vertex data sent again for a mesh the backend already had. The
@@ -69,11 +94,13 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 ```sh
 python3 scripts/bench_vs_blender.py --lock                       # once: golden + Cycles baseline
 python3 scripts/bench_vs_blender.py --label my_change --spp 64   # exit 0 only if quality holds
+python3 scripts/bench_vs_blender.py --label my_fast --mode fast  # the fast mode at 2 spp
 ```
 
 Needs numpy, Pillow and Blender (`--blender`, `$BLENDER` or `PATH`). Both renderers draw the same
 exported `multilight` scene, 8 frames at 1280 x 720, and both outputs go through the same AgX
-code. Every gate must pass against the golden reference; limits are relative to Cycles unless noted.
+code. Every gate must pass against the golden reference, the path tracer at 4096 spp; limits are
+relative to Cycles at 64 spp with OIDN unless noted.
 
 | Gate | Limit |
 |---|---|
@@ -91,7 +118,15 @@ code. Every gate must pass against the golden reference; limits are relative to 
 otherwise; the unchecked quotient is then in `raw_speedup_unverified`. Timing is invalid when other
 processes load the machine or frame times jitter (max / median above 1.25). `--lock` refuses such
 timings, and any Cycles image that does not line up with the golden, and then leaves the previous
-lock untouched. `--allow-contended` locks a baseline that never yields an official speedup.
+lock untouched. `--allow-contended` locks a baseline that never yields an official speedup. `--lock
+--rescore` keeps the golden and the saved Cycles frames and only computes their scores again; its
+timings count as unverified as well.
+
+`steady_ms_per_frame` is the mean of all frames but the first and `breakdown_ms` its parts;
+`fastest_frame_ms` suffers least from other programs that use the GPU. The first frame of a sequence is
+reported apart as `warmup_frame_ms`: in the fast mode it has no history and takes 64 samples per pixel.
+`--cli-args='--restir off'` passes more options to the run under test. The comparison sheet shows the
+worst frame of the run.
 
 Exit codes: `0` quality holds, `1` a gate failed, `2` the benchmark could not run. Results land in
 `bench/` (`history.jsonl`, `runs/<label>/`, `compare_<label>.jpg`).
@@ -101,17 +136,18 @@ Exit codes: `0` quality holds, `1` a gate failed, `2` the benchmark could not ru
 ```
 include/sora/shared/   by-value maths, one source for C++20, Metal and CUDA
 src/core/              Scene IR: handles, dirty bits, deltas, snapshots, built-in scenes
-src/hal/               backend interface
-src/hal/metal/         Metal 3 wavefront path tracer
-src/hal/cpu_ref/       Layer A: the same pipeline and headers on the CPU
-src/io/, src/cli/      PNG, shot and diagnostics JSON, command line
+src/hal/               backend interface, film look on the CPU
+src/hal/metal/         Metal 3: wavefront.metal (path tracer), fast_*.metal (fast mode), present.metal
+src/hal/cpu_ref/       Layer A: the path tracer with the same pipeline and headers on the CPU
+src/io/, src/cli/      PNG, QOI, .cube, shot and diagnostics JSON, frame writer, command line
 tests/oracle/          Layer B: independent reference path tracer
 ```
 
 - **Wavefront.** `RayGen -> Intersect -> Shade -> Shadow -> Accumulate` over SOA path state in
   fixed batches of at most 1,048,576 paths. Larger frames are tiled; small frames trace several
   samples per batch. Random numbers depend only on (seed, pixel, sample, dimension), so neither
-  batching nor queue order changes the image.
+  batching nor queue order changes the image. Eight batches share one compute encoder, separated by
+  buffer barriers, and queues are filled in two steps, per threadgroup and then globally.
 - **One time per path.** Every ray carries a `path_id`; intersection, shading and shadow rays all
   use `time[path_id]`. Shadow rays also store their `shutter_t`, and the shadow stage counts
   any disagreement.
@@ -123,15 +159,45 @@ tests/oracle/          Layer B: independent reference path tracer
   [docs/RENDERING_CONTRACT.md](docs/RENDERING_CONTRACT.md) and catches errors in the shared maths
   itself. A failing comparison writes a difference heatmap next to the test's working directory.
 
+### The fast mode
+
+1. **G-buffer.** One primary ray through each pixel centre: position, normals, material, motion vector.
+2. **ReSTIR DI.** 16 light candidates per reservoir from an alias table, reuse from the previous frame
+   (up to 20 candidates' worth) and from two neighbours with pairwise MIS. Shadow rays test both the
+   pixel's own choice and the reused one. This stage is unbiased, and tested to be, even while lights
+   change.
+3. **Paths.** Indirect light is path traced as in `pt`. Pixels that the previous frame left noisy get
+   extra samples, on average about one, so 2 spp cost about 3.
+4. **Denoiser.** Diffuse and specular light are separated from the albedo and accumulated along motion
+   vectors; reflections follow their mirror image instead of the surface. Samples form two independent
+   chains whose difference measures the noise. Where new samples contradict the history by more than
+   that noise, the history is dropped, which is what keeps moving shadows and switched lights free of
+   ghosts. Five a-trous passes follow.
+5. **Edges.** Pixels that show several surfaces are resolved by 8 to 128 more primary rays, which take
+   their light from the denoised pixels around.
+
+Because light is computed at pixel centres, `--denoise off` is not quite the image of `pt`: pixels that
+hold an edge or a small highlight differ, by 0.2% to 0.6% of the mean at 96 x 54 and by less than 0.05%
+at 960 x 540. `tests/test_fast.cpp` therefore tests the light transport against `pt` on a view without
+edges, reuse against no reuse on the built-in scenes, and the denoised brightness against `pt` on all of
+them. To render sequences through the API, set `RenderConfig::continues` for every frame that follows
+the one rendered before.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.1
+### Known limits in v0.2
 
 - Surfaces are opaque: "rough dielectric" means a diffuse base under a dielectric GGX coat.
 - GGX is single-scattering, so rough metals lose some energy.
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly.
-- Lights are picked by power only; `multilight` is the baseline for a future light tree.
+- Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
+  of `multilight`; scenes with thousands will need a light tree.
+- The fast mode has a filter and is therefore biased: brightness stays within 1% of `pt` in the tests,
+  noise and sub-pixel detail do not. It needs about 1.5 KB of GPU memory per pixel at 2 spp, which
+  makes 13 GB at 4K, and it does not split large frames into tiles.
+- On the benchmark scene, denoised frames score the same with `--restir off`: adaptive sampling and
+  the denoiser do the work there. Without the denoiser, reuse is worth 2 dB.
 
 ## License
 

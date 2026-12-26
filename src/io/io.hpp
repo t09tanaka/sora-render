@@ -11,7 +11,8 @@
 
 namespace sora::io {
 
-// 8-bit RGBA, already display-encoded; tagged as sRGB. Creates missing parent directories.
+// 8-bit RGBA, already display-encoded; tagged as sRGB. Creates missing parent directories. For QOI see
+// qoi.hpp.
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
                const std::vector<std::uint8_t>& rgba8);
 void write_text(const std::string& path, const std::string& text);
@@ -42,6 +43,7 @@ struct RunInfo {
     hal::UploadStats frame_upload;    // after evaluate(time)
     double setup_ms = 0.0;            // backend creation, including shader compilation
     double total_ms = 0.0;            // this frame's setup + upload + render, without file output
+    double io_ms = 0.0;               // writing this frame's files, on another thread
 };
 std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats);
 

@@ -1,4 +1,5 @@
-// The only shared header that is allowed to look at the target language.
+// The only shared header that is allowed to look at the target language. SORA_FAST_MATH is for values
+// that feed noise, where the last few bits do not matter; it takes angles in [-pi, pi].
 //
 // Everything under include/sora/shared is pure by-value arithmetic that compiles unchanged
 // as C++20, Metal Shading Language and CUDA. No pointers, no buffers, no textures, no ray
@@ -12,6 +13,7 @@
 #define SORA_HD inline
 #define SORA_CONSTANT constant
 #define SORA_MATH(name) metal::name
+#define SORA_FAST_MATH(name) metal::fast::name
 
 #elif defined(__CUDACC__) || defined(__CUDA__)
 
@@ -19,6 +21,7 @@
 #define SORA_HD __attribute__((host)) __attribute__((device)) inline
 #define SORA_CONSTANT static constexpr
 #define SORA_MATH(name) __builtin_##name##f
+#define SORA_FAST_MATH(name) SORA_MATH(name)
 
 #else
 
@@ -27,6 +30,7 @@
 #define SORA_HD inline
 #define SORA_CONSTANT inline constexpr
 #define SORA_MATH(name) std::name
+#define SORA_FAST_MATH(name) SORA_MATH(name)
 
 #endif
 
@@ -37,12 +41,21 @@ typedef unsigned int u32;
 #if defined(__METAL_VERSION__)
 SORA_HD u32 float_bits(float x) { return as_type<u32>(x); }
 SORA_HD float bits_float(u32 x) { return as_type<float>(x); }
+SORA_HD u32 reverse_bits32(u32 x) { return metal::reverse_bits(x); }
 #elif defined(__CUDACC__) || defined(__CUDA__)
 SORA_HD u32 float_bits(float x) { return __builtin_bit_cast(u32, x); }
 SORA_HD float bits_float(u32 x) { return __builtin_bit_cast(float, x); }
+SORA_HD u32 reverse_bits32(u32 x) {
+    x = (x << 16) | (x >> 16);
+    x = ((x & 0x00ff00ffu) << 8) | ((x & 0xff00ff00u) >> 8);
+    x = ((x & 0x0f0f0f0fu) << 4) | ((x & 0xf0f0f0f0u) >> 4);
+    x = ((x & 0x33333333u) << 2) | ((x & 0xccccccccu) >> 2);
+    return ((x & 0x55555555u) << 1) | ((x & 0xaaaaaaaau) >> 1);
+}
 #else
 SORA_HD u32 float_bits(float x) { return std::bit_cast<u32>(x); }
 SORA_HD float bits_float(u32 x) { return std::bit_cast<float>(x); }
+SORA_HD u32 reverse_bits32(u32 x) { return __builtin_bitreverse32(x); }
 #endif
 
 SORA_CONSTANT float kPi = 3.14159265358979323846f;
@@ -52,6 +65,9 @@ SORA_HD float f_sqrt(float x) { return SORA_MATH(sqrt)(x); }
 SORA_HD float f_sin(float x) { return SORA_MATH(sin)(x); }
 SORA_HD float f_cos(float x) { return SORA_MATH(cos)(x); }
 SORA_HD float f_log2(float x) { return SORA_MATH(log2)(x); }
+SORA_HD float f_exp(float x) { return SORA_MATH(exp)(x); }
+SORA_HD float f_pow(float x, float y) { return SORA_MATH(pow)(x, y); }
+SORA_HD float f_floor(float x) { return SORA_MATH(floor)(x); }
 SORA_HD float f_abs(float x) { return SORA_MATH(fabs)(x); }
 SORA_HD float f_min(float a, float b) { return a < b ? a : b; }
 SORA_HD float f_max(float a, float b) { return a > b ? a : b; }
