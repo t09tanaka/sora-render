@@ -50,14 +50,8 @@ public:
         @autoreleasepool {
             presenter_.prepare();
             const std::uint32_t features = scene_.state() ? scene::features(*scene_.state()) : 0;
-            if (config.mode == RenderMode::kFast) {
-                if (features != 0)
-                    throw std::invalid_argument("the fast mode does not support textures, holes, glass, environment "
-                                                "maps and fog yet; use the path tracing mode");
-                fast_.prepare(scene_.moving());
-            } else {
-                pipelines_ = compile(scene_.moving(), features);
-            }
+            if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features);
+            else pipelines_ = compile(scene_.moving(), features);
         }
     }
 

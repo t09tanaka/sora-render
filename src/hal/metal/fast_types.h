@@ -52,6 +52,7 @@ struct SurfacePoint {
 };
 static_assert(sizeof(SurfacePoint) == 16, "SurfacePoint layout");
 SORA_CONSTANT u32 kSeenFromFront = 0x80000000u;
+SORA_CONSTANT u32 kThroughGlass = 0x40000000u;  // only in scenes with glass
 
 // Where the surface of a pixel was one frame ago, and what the pixel needs now.
 struct Track {
@@ -100,7 +101,7 @@ struct PathRay {
     u32 direction;  // octahedral
     float brdf_pdf;
     Half3 throughput;  // since the first scattered ray
-    Half pad0;
+    u16 medium;        // the glass that the ray is in: one more than the number of its material, zero for none
 };
 static_assert(sizeof(PathRay) == 32, "PathRay layout");
 
@@ -206,6 +207,53 @@ struct HistoryLimit {
     float diffuse, specular;
 };
 
+// --- Textures, holes, glass, environment maps and fog ---------------------------------------------
+//
+// Buffers of these records exist only for scenes that use any of this, and kernels that touch them are only
+// compiled for such scenes, see kConstantFeatures.
+
+// What a pixel centre shows, where the material of the instance alone does not tell. A ray that meets glass goes on, by
+// whichever way takes more of the light, to the first surface that is something else: that is the one in SurfacePoint.
+struct PixelLook {
+    Half3 base_color;  // textures included, on average over the pixel
+    Half roughness;
+    Half3 weight;  // part of the light reflected by the surface that arrives at the camera
+    u16 glass;     // names the way through glass, zero if there is none on it
+    Half3 shown;   // what needs no sampling: emission, the sky behind everything and the uniform light in fog
+    u16 events;    // scattering events on the way
+};
+static_assert(sizeof(PixelLook) == 24, "PixelLook layout");
+// Where that surface really is. Only for scenes with glass, which bends the way there.
+struct SeenPoint {
+    Vec3 position;
+    u32 to_eye;  // octahedral, back along the last part of the way
+    u32 medium;  // around the surface, see PathRay
+};
+static_assert(sizeof(SeenPoint) == 20, "SeenPoint layout");
+
+// The veil: light that does not come from the surface of a pixel but from what lies in front of it, which is lamps shining
+// into fog and whatever glass shows besides that surface. It has its own history and filter.
+struct VeilHistory {
+    Half4 color;          // mean, and the number of samples that it stands for
+    float mean, squares;  // of the brightness of single samples
+    float near, pad0;     // one over the distance of what glass shows
+};
+static_assert(sizeof(VeilHistory) == 24, "VeilHistory layout");
+
+SORA_CONSTANT u32 kGlassEvents = 8u;         // at most so many on the way to the surface of a pixel
+SORA_CONSTANT float kPixelTexels = 8.0f;     // lookups along one side of a pixel, at most
+SORA_CONSTANT u32 kFogCandidates = 8u;       // light samples in fog, of which one is traced
+SORA_CONSTANT u32 kFogCandidatesLater = 4u;  // the same after the first scattering event,
+SORA_CONSTANT float kFogShare = 0.25f;       // where only this part of the paths takes any
+SORA_CONSTANT u32 kVeilSamples = 1u;         // per pixel and regular sample
+SORA_CONSTANT u32 kFirstVeilSamples = 8u;    // without any history
+SORA_CONSTANT float kVeilMemory = 32.0f;     // samples
+SORA_CONSTANT float kVeilMemoryOfChange = 6.0f;  // while the scene changes
+SORA_CONSTANT float kVeilReach = 0.05f;      // by which the distances of the same reflection in two frames may differ
+SORA_CONSTANT float kVeilEdge = 3.0f;        // brightness difference, in standard deviations of the noise
+SORA_CONSTANT float kVeilDepthPower = 12.0f;
+SORA_CONSTANT float kRoughnessEdge = 12.0f;  // of the wavelet filter, for reflections in textured surfaces
+
 // --- Settings -------------------------------------------------------------------------------------
 
 // Light samples. RIS picks one of many candidates by its unshadowed contribution. One BRDF sample
@@ -294,6 +342,7 @@ SORA_CONSTANT u32 kFastDenoise = 8u;  // accumulate, filter and take extra sampl
 SORA_CONSTANT u32 kFastSettled = 16u;       // nothing but the camera has changed for kSettlingFrames
 SORA_CONSTANT u32 kFastSameLights = 32u;    // the reservoirs of the previous frame name the lights as this one does
 SORA_CONSTANT u32 kFastKnownLight = 64u;    // paths may take light from what the previous frame shows
+SORA_CONSTANT u32 kFastSameAir = 128u;       // neither the fog nor any light has changed since the previous frame
 
 struct FastParams {
     CameraBasis camera, previous_camera;
@@ -312,6 +361,9 @@ struct FastParams {
     u32 flags;
     u32 fresh_samples;   // that a pixel without history gets
     u32 extra_capacity;  // path slots for the extra samples of a frame with history
+    u32 environment_tex;  // or kNoTexture
+    u32 veil_samples;
+    Fog fog;
 };
 
 struct FastPass {
@@ -420,6 +472,16 @@ struct FastBindings {
     SORA_GPU_BUFFER(u32) edges;
     SORA_GPU_BUFFER(u32) marks;  // of light outlines, see fast_mark_lights()
     SORA_GPU_BUFFER(Vec3) linear;
+
+    SORA_GPU_POINTER(GpuTexture) textures;
+    SORA_GPU_BUFFER(PixelLook) looks;
+    SORA_GPU_POINTER(PixelLook) previous_looks;
+    SORA_GPU_BUFFER(SeenPoint) points;
+    SORA_GPU_POINTER(SeenPoint) previous_points;
+    // Colour, and the standard deviation of its brightness. At first the light of this frame is in the first one.
+    SORA_GPU_BUFFER(Half4) veil[2];
+    SORA_GPU_BUFFER(VeilHistory) veil_history;
+    SORA_GPU_POINTER(VeilHistory) previous_veil_history;
 };
 
 SORA_CONSTANT u32 kFastBufParams = 0u;

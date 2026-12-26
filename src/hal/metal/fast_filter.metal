@@ -165,16 +165,17 @@ static TileChange add(TileChange a, TileChange b) {
 // Luminance of the light sample of the previous frame's pixel `q`, in the scene as it is now, minus what it was.
 // A surface that has not moved is lit at the very same point; one that has, where it is seen now, at `g`.
 static metal::float2 step_of_sample(constant FastParams& f, constant FastBindings& r, Tlas tlas, metal::uint2 g, u32 q,
-                                    SurfacePoint s, Material m) {
+                                    SurfacePoint s) {
     const metal::uint2 before(q % f.width, q / f.width);
     const Reservoir sample = unpack_reservoir(r.previous_reservoirs[q]);
     if (sample.light == kNoLight) return metal::float2(0.0f);
-    const u32 instance = s.instance & ~kSeenFromFront;
+    const u32 instance = instance_of(s);
     device const GpuInstance& in = r.instances[instance];
     const PreviousTransform was = r.previous_transforms[instance];
     const bool still = Affine(in.open) == was.open && Affine(in.close) == was.close;
-    const ShadingPoint x = still ? stored_point(f.previous_camera, f, before, r.previous_surfaces[q], m)
-                                 : stored_point(f.camera, f, g, s, m);
+    const Material m = still ? material_of(r, s, r.previous_looks, q) : material_of(r, s, g.y * f.width + g.x);
+    const ShadingPoint x = still ? stored_point(f.previous_camera, f, r.previous_points, before, r.previous_surfaces[q], m)
+                                 : stored_point(f.camera, f, r.points, g, s, m);
 #if SORA_MOTION
     float t = r.tracks[g.y * f.width + g.x].shutter_t;
     if (t == kAnyTime) {
@@ -186,10 +187,16 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
 #else
     const float t = 0.0f;
 #endif
-    const LightTriangle l = light_at(r, sample.light, t);
+    LightTriangle l = light_at(r, sample.light, t, sample.b1, sample.b2);
     const LightContribution c = light_contribution(x, l, sample.b1, sample.b2, kLightShare);
+    if (kAirMatters) {
+        const SeenPoint seen = kGlass ? (still ? r.previous_points[q] : r.points[g.y * f.width + g.x]) : SeenPoint{};
+        const bool behind = through_glass(still ? r.previous_surfaces[q] : s);
+        l.emission = l.emission * transmitted(f, r, behind ? seen.medium : 0u, x.origin, c.direction, c.distance);
+    }
     metal::float2 now(0.0f);
-    if (c.target > 0.0f && visible(tlas, x.origin, c.direction, c.distance, t))
+    const u32 number = pack_sample(regular_sample(f.previous_first_sample, parity_of(before)));
+    if (c.target > 0.0f && visible(f, r, tlas, x.origin, c.direction, c.distance, t, hole_key(q, number, light_segment(0u))))
         now = metal::float2(c.diffuse * luminance(l.emission), luminance(c.specular * l.emission)) *
               (sample.weight * f.signal_scale);
     const metal::float2 then = metal::float2(r.previous_direct[q]) * (f.signal_scale / f.previous_signal_scale);
@@ -214,9 +221,8 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
     const u32 taps = u32(track.taps) & kAllTaps;
     if (taps != 0u) {
         const SurfacePoint s = r.surfaces[pixel];
-        const Material m = material_of(r, s);
-        const float cos_o =
-            dot(unpack_normal(s.shading_normal), normalize(-view_position(f.camera, f, metal::int2(g), 1.0f)));
+        const Material m = material_of(r, s, pixel);
+        const float cos_o = dot(unpack_normal(s.shading_normal), direction_to_eye(f, r, metal::int2(g), s));
         const ChainPairs now = fresh_light(fresh_samples(f, r, pass, pixel), m, cos_o),
                          old = {fetch_history(f, r, track.x, track.y, taps, false, true),
                                 fetch_history(f, r, track.x, track.y, taps, true, m.roughness < kBlurredLobe)};
@@ -224,7 +230,7 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
         if (n > 0.0f && old.diffuse.count_a > 0.0f && old.diffuse.count_b > 0.0f) {
             metal::float2 step(0.0f);
             if ((f.flags & kFastSameLights) != 0u && f.light_count > 0u && scatters(m)) {
-                step = step_of_sample(f, r, tlas, g, nearest_tap(f, track.x, track.y, taps), s, m);
+                step = step_of_sample(f, r, tlas, g, nearest_tap(f, track.x, track.y, taps), s);
                 step /= metal::float2(diffuse_transmission(m, cos_o), luminance(specular_albedo(m, cos_o)));
             }
             part = {compare(now.diffuse, old.diffuse, step.x), compare(now.specular, old.specular, step.y), 1.0f,
@@ -352,11 +358,12 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
     Nearness kept_nearness = {0.0h, 0.0h};
 
     if (s.depth > 0.0f) {
-        const u32 instance = s.instance & ~kSeenFromFront;
+        const u32 instance = instance_of(s);
         guide.surface = pack_surface(s.shading_normal, instance, s.instance >> 31);
-        const Material material = material_of(r, s);
+        const Material material = material_of(r, s, pixel);
         roughness = material.roughness;
-        const Vec3 at = view_position(f.camera, f, metal::int2(g), s.depth), to_eye = normalize(-at);
+        const Vec3 at = view_position(f.camera, f, metal::int2(g), s.depth),
+                   to_eye = kGlass ? direction_to_eye(f, r, metal::int2(g), s) : normalize(-at);
         const float cos_o = dot(unpack_normal(s.shading_normal), to_eye);
         const FreshSamples fresh = fresh_samples(f, r, pass, pixel);
         if (pass.round == 0u) r.direct[pixel] = fresh.direct;
@@ -396,7 +403,10 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
             // Pixels by which a lobe of half-width 2 alpha blurs what it reflects.
             lobe_pixels = 2.0f * ggx_alpha(roughness) * cosine * cosine / (view * bend.along) * float(f.height) /
                           length(f.camera.up);
-            if (accumulate && (u32(track.taps) & kHasPrevious) != 0u) {
+            if (accumulate && through_glass(s)) {
+                // What is seen in a mirror behind glass is taken to stand still in it.
+                if (taps != 0u) old.specular = fetch_history(f, r, track.x, track.y, taps, true, roughness < kBlurredLobe);
+            } else if (accumulate && (u32(track.taps) & kHasPrevious) != 0u) {
                 // A reflection sticks to its mirror image, not to the surface it is seen in.
                 const Vec3 here = f.camera.position + at;
                 const Vec3 there = here + reflection_shift(unpack_normal(s.shading_normal), to_eye, view, bend,
@@ -571,6 +581,7 @@ static void wavelet(constant FastParams& f, constant FastBindings& r, constant F
     FilteredSignal signals[kTaps];
     metal::half2 noises[kTaps], samples[kTaps];
     bool inside[kTaps];
+    float alike[kTaps];  // reflections in surfaces of different roughness have little in common
     const metal::int2 last = metal::int2(int(f.width), int(f.height)) - 1;
 #pragma unroll
     for (u32 k = 0; k < kTaps; ++k) {
@@ -581,6 +592,7 @@ static void wavelet(constant FastParams& f, constant FastBindings& r, constant F
         signals[k] = source[index];
         noises[k] = noise[index];
         samples[k] = r.samples[index];
+        if (kTextures) alike[k] = f_exp(-kRoughnessEdge * f_abs(unpack_unorm16(r.lobes[index]) - roughness));
     }
     const metal::float2 own_count = 1.0f / metal::float2(r.samples[pixel]);
 #pragma unroll
@@ -602,10 +614,11 @@ static void wavelet(constant FastParams& f, constant FastBindings& r, constant F
         const metal::float2 tolerance2 = kColorEdge * kColorEdge * (vc + v) + 1e-12f;
         // Pixels with fewer samples count less. Not the other way round: more samples also mean an older
         // history, which must not take over where the light has just changed.
-        const metal::float2 w = metal::select(metal::float2(0.0f),
+        metal::float2 w = metal::select(metal::float2(0.0f),
                                               kernel_weight * metal::min(metal::float2(samples[k]) * own_count, 1.0f) *
                                                   metal::exp(geometry - metal::sqrt(distance2 / tolerance2)),
                                               counts);
+        if (kTextures) w.y *= alike[k];
         diffuse += s_diffuse * w.x;
         specular += s_specular * w.y;
         total += w;
@@ -633,6 +646,139 @@ kernel void fast_wavelet_wide(constant FastParams& f [[buffer(kFastBufParams)]],
                               constant FastPass& pass [[buffer(kFastBufPass)]],
                               metal::uint2 g [[thread_position_in_grid]]) {
     wavelet<4u>(f, r, pass, g);
+}
+
+// --- Filter of the veil ---------------------------------------------------------------------------
+
+// Fog and reflections in glass know nothing of the surface behind them, but the light from fog ends where that begins. So
+// pixels share it if they show things at about the same depth behind the same glass.
+static float veil_alike(constant FastBindings& r, u32 p, u32 q) {
+    if (kGlass && r.looks[p].glass != r.looks[q].glass) return 0.0f;
+    const float a = r.surfaces[p].depth, b = r.surfaces[q].depth;
+    if (a <= 0.0f || b <= 0.0f) return a <= 0.0f && b <= 0.0f ? 1.0f : 0.0f;
+    return f_exp(-kVeilDepthPower * f_abs(a - b) / f_max(a, b));
+}
+
+// Adds the veil of this frame to its history, and tells how noisy that still is.
+kernel void fast_veil_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
+                               constant FastBindings& r [[buffer(kFastBufBindings)]],
+                               metal::uint2 g [[thread_position_in_grid]]) {
+    const u32 pixel = g.y * f.width + g.x;
+    const SurfacePoint s = r.surfaces[pixel];
+    const VeilHistory now = r.veil_history[pixel];
+    const metal::float3 fresh = metal::float3(now.color.xyz);
+    const u32 glass = kGlass ? u32(r.looks[pixel].glass) : 0u;
+    metal::float3 color(0.0f);
+    float count = 0.0f, mean = 0.0f, squares = 0.0f;
+    bool moved = false;
+    if ((f.flags & kFastHistory) != 0u && (f.flags & kFastSameAir) != 0u) {
+        const Track track = r.tracks[pixel];
+        float x = track.x, y = track.y;
+        u32 taps = u32(track.taps) & kAllTaps;
+        if (s.depth <= 0.0f || glass != 0u) {
+            // The sky is as far away as it gets. A flat piece of glass shows an image of whatever it mirrors, which stands
+            // still behind it, as far away as light has to travel.
+            const Vec3 direction =
+                camera_direction(f.camera, float(g.x) + 0.5f, float(g.y) + 0.5f, float(f.width), float(f.height));
+            const Vec3 place = direction + (f.camera.position - f.previous_camera.position) * now.near;
+            const FilmPoint film =
+                camera_project(f.previous_camera, f.previous_camera.position + place, float(f.width), float(f.height));
+            x = film.x;
+            y = film.y;
+            taps = film.depth > 0.0f ? kAllTaps : 0u;
+        }
+        moved = f_abs(x - float(g.x) - 0.5f) + f_abs(y - float(g.y) - 0.5f) > 0.01f;
+        const Footprint p = footprint(x, y);
+        const float unit = f.signal_scale / f.previous_signal_scale;
+        float total = 0.0f;
+        for (u32 k = 0; k < 4u; ++k) {
+            const metal::int2 q = tap(p, k);
+            if ((taps & (1u << k)) == 0u || q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+            const u32 index = u32(q.y) * f.width + u32(q.x);
+            if (glass != 0u ? u32(r.previous_looks[index].glass) != glass
+                            : s.depth <= 0.0f && r.previous_surfaces[index].depth > 0.0f)
+                continue;
+            const float w = tap_weight(p, k);
+            const VeilHistory h = r.previous_veil_history[index];
+            if (f_abs(h.near - now.near) > kVeilReach * f_max(h.near, now.near)) continue;  // something else has come in view
+            color += metal::float3(h.color.xyz) * (w * unit);
+            count += float(h.color.w) * w;
+            mean += h.mean * (w * unit);
+            squares += h.squares * (w * unit * unit);
+            total += w;
+        }
+        if (total > 1e-3f) {
+            color /= total;
+            mean /= total;
+            squares /= total;
+            count = f_min(count / total, (f.flags & kFastSettled) != 0u ? kVeilMemory : kVeilMemoryOfChange);
+        } else {
+            count = 0.0f;
+        }
+    }
+    // What pixels around show in this frame.
+    float sum = 0.0f, sum2 = 0.0f, total = 0.0f, most = 0.0f;
+    if (glass != 0u || count + float(f.veil_samples) < 8.0f) {
+        for (int dy = -2; dy <= 2; ++dy)
+            for (int dx = -2; dx <= 2; ++dx) {
+                const metal::int2 q = metal::int2(g) + metal::int2(dx, dy);
+                if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+                const u32 index = u32(q.y) * f.width + u32(q.x);
+                const float w = veil_alike(r, pixel, index);
+                const metal::float3 c = metal::float3(r.veil[0][index].xyz);
+                const float v = luminance(vec3(c.x, c.y, c.z));
+                sum += w * v;
+                sum2 += w * v * v;
+                total += w;
+                if (w > 0.0f) most = f_max(most, v);
+            }
+    }
+    // A lamp that has moved out of a reflection stays behind in the history of what was next to it. Nothing that bright is
+    // left around then. If nothing has moved, it was a rare bright path, which has to stay.
+    if (glass != 0u && moved && mean > 2.0f * most) count = 0.0f;
+    const float share = float(f.veil_samples) / (count + float(f.veil_samples));
+    color = metal::mix(color, fresh, share);
+    mean = f_lerp(mean, now.mean, share);
+    squares = f_lerp(squares, now.squares, share);
+    count += float(f.veil_samples);
+
+    // Few samples say little about their noise. What pixels around differ by has to do then.
+    float variance = f_max(squares - mean * mean, 0.0f);
+    if (count < 8.0f) variance = f_max(variance, f_max(sum2 / total - sum * sum / (total * total), 0.0f));
+    VeilHistory out;
+    out.color = metal::half4(to_half(vec3(color.x, color.y, color.z), 1.0f), half(count));
+    out.mean = mean;
+    out.squares = squares;
+    out.near = now.near;
+    out.pad0 = 0.0f;
+    r.veil_history[pixel] = out;
+    r.veil[1][pixel] = metal::half4(out.color.xyz, to_half(f_sqrt(variance / count)));
+}
+
+kernel void fast_veil_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
+                              constant FastBindings& r [[buffer(kFastBufBindings)]],
+                              constant FastPass& pass [[buffer(kFastBufPass)]],
+                              metal::uint2 g [[thread_position_in_grid]]) {
+    const u32 pixel = g.y * f.width + g.x;
+    const metal::float4 c = metal::float4(r.veil[pass.source][pixel]);
+    const float level = luminance(vec3(c.x, c.y, c.z));
+    metal::float3 sum = c.xyz * 0.25f;
+    float total = 0.25f, variance = c.w * c.w * 0.0625f;
+    for (u32 k = 0; k < 8u; ++k) {
+        const metal::int2 q = metal::int2(g) + kRing[k] * int(pass.step);
+        if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+        const u32 index = u32(q.y) * f.width + u32(q.x);
+        const metal::float4 v = metal::float4(r.veil[pass.source][index]);
+        const float noise2 = c.w * c.w + v.w * v.w, gap = luminance(vec3(v.x, v.y, v.z)) - level;
+        const float w = (k < 4u ? 0.0625f : 0.125f) * veil_alike(r, pixel, index) *
+                        f_exp(-f_abs(gap) / (kVeilEdge * f_sqrt(noise2) + 1e-4f * level + 1e-9f));
+        sum += v.xyz * w;
+        total += w;
+        variance += w * w * v.w * v.w;
+    }
+    sum /= total;
+    r.veil[pass.source ^ 1u][pixel] =
+        metal::half4(to_half(vec3(sum.x, sum.y, sum.z), 1.0f), to_half(f_sqrt(variance) / total));
 }
 
 // --- Outlines of lights ---------------------------------------------------------------------------
@@ -685,7 +831,8 @@ static u32 look_around(constant FastParams& f, constant FastBindings& r, metal::
                 seen = true;
                 continue;
             }
-            const u32 other = s.instance & ~kSeenFromFront;
+            if (through_glass(s)) return kLightInDoubt;
+            const u32 other = instance_of(s);
             if (other != instance && s.instance != other && r.instances[other].first_light != kNoLight)
                 return kLightInDoubt;
             LightPlane p = plane;
@@ -720,6 +867,7 @@ static void cover_points(u32 i, thread metal::float4& x, thread metal::float4& y
 // kLightParts-th piece of kLightPiece pixels, from number `part` on.
 static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 light, u32 k, u32 steps, u32 band,
                          u32 bands, u32 part) {
+    if ((kTextures || kCutouts) && !is_plain_light(r, r.light_items[light].instance)) return;
     const float share = 1.0f / float(steps);
     const LightTriangle l = light_at(r, light, (float(k) + 0.5f) * share);
     const Vec3 v0 = light_corner(l) - f.camera.position;
@@ -757,7 +905,7 @@ static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 l
     }
     const u32 instance = r.light_items[light].instance;
     const LightPlane plane = light_plane(f, l);
-    const Vec3 color = l.emission / brightest_light(f);
+    const Vec3 full = l.emission / brightest_light(f);
     const u32 reflects = f.max_bounces > 0u && scatters(r.materials[r.instances[instance].material]) ? kReflects : 0u;
     const u32 own_points = steps > 1u ? 3u << (2u * k) : 0xffffffffu;
     const u32 first_row = u32(f_max(lowest, 0.0f));
@@ -807,6 +955,15 @@ static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 l
             const u32 view = look_around(f, r, g, light, instance, plane);
             // A light that moves is drawn wherever it is, behind a wall as well. There the pixel is like any other.
             if (steps > 1u && view == kLightUnseen) continue;
+            Vec3 color = full;
+            if (kFog) {
+                const Vec3 direction = camera_direction(f.camera, x + 0.5f, y + 0.5f, float(f.width), float(f.height));
+                const float distance = f_clamp(plane.height / dot(plane.normal, direction), 0.0f, 1e30f);
+                const float passed = fog_transmittance(f.fog, f.camera.position, direction, distance);
+                color = color * passed;
+                if (f.max_bounces > 0u)
+                    color = color + f.fog.scatter_albedo * f.fog.inscatter_radiance * ((1.0f - passed) / brightest_light(f));
+            }
             atomic_fetch_add_explicit(mark, units, memory_order_relaxed);
             atomic_fetch_add_explicit(sum, u32(area * color.x * kAreaUnit + 0.5f), memory_order_relaxed);
             atomic_fetch_add_explicit(sum + 1, u32(area * color.y * kAreaUnit + 0.5f), memory_order_relaxed);
@@ -866,6 +1023,7 @@ static bool neighbours_differ(constant FastParams& f, constant FastBindings& r, 
             if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
             const SurfacePoint other = r.surfaces[u32(q.y) * f.width + u32(q.x)];
             if (other.instance != s.instance) return true;
+            if (kGlass && r.looks[u32(q.y) * f.width + u32(q.x)].glass != r.looks[g.y * f.width + g.x].glass) return true;
             if (s.depth <= 0.0f) continue;
             if (other.shading_normal != s.shading_normal && dot(unpack_normal(other.shading_normal), normal) < 0.9f)
                 return true;
@@ -885,8 +1043,46 @@ static SurfaceLight surface_light(constant FastParams& f, device const FilteredS
 static Vec3 reflected(Remodulation scale, SurfaceLight light) {
     return scale.diffuse * light.diffuse + scale.specular * light.specular;
 }
-static Remodulation remodulation_at(constant FastParams& f, metal::int2 g, SurfacePoint s, Material m) {
-    return remodulation(m, dot(unpack_normal(s.shading_normal), normalize(-view_position(f.camera, f, g, 1.0f))));
+static Remodulation remodulation_at(constant FastParams& f, constant FastBindings& r, metal::int2 g, SurfacePoint s,
+                                    Material m) {
+    Remodulation scale = remodulation(m, dot(unpack_normal(s.shading_normal), direction_to_eye(f, r, g, s)));
+    if (kLooks) {
+        const Vec3 weight = from_half(r.looks[u32(g.y) * f.width + u32(g.x)].weight, 1.0f);
+        scale.diffuse = scale.diffuse * weight;
+        scale.specular = scale.specular * weight;
+    }
+    return scale;
+}
+// What a pixel shows without any light on its surface.
+static Vec3 shown_at(constant FastParams& f, constant FastBindings& r, u32 pixel, SurfacePoint s) {
+    if (kLooks) return from_half(r.looks[pixel].shown, 1.0f / f.signal_scale);
+    if (s.depth <= 0.0f) return f.environment;
+    return emitted(r.materials[r.instances[instance_of(s)].material], (s.instance & kSeenFromFront) != 0u);
+}
+
+// The filtered veil at a pixel, in units of radiance; and the one in front of something at `depth` in it, zero for the
+// sky, which is that of whichever pixel around shows something at the most similar depth.
+static Vec3 veil_at(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, u32 pixel) {
+    return from_half(r.veil[pass.source][pixel].xyz, 1.0f / f.signal_scale);
+}
+static Vec3 veil_before(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, metal::int2 g,
+                        float depth) {
+    const float near = depth > 0.0f ? 1.0f / depth : 0.0f;
+    float best = 1e30f;
+    u32 pixel = u32(g.y) * f.width + u32(g.x);
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            const metal::int2 q = g + metal::int2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+            const u32 index = u32(q.y) * f.width + u32(q.x);
+            const float other = r.surfaces[index].depth;
+            const float gap = f_abs((other > 0.0f ? 1.0f / other : 0.0f) - near) + 1e-6f * float(dx * dx + dy * dy);
+            if (gap < best) {
+                best = gap;
+                pixel = index;
+            }
+        }
+    return veil_at(f, r, pass, pixel);
 }
 
 // Writes pixels that show one surface and queues the others. Also tells the next frame how many samples
@@ -901,13 +1097,13 @@ kernel void fast_resolve(constant FastParams& f [[buffer(kFastBufParams)]],
                          metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
     const SurfacePoint s = r.surfaces[pixel];
-    Vec3 color = f.environment;
+    Vec3 color = shown_at(f, r, pixel, s);
+    if (kVeil) color = color + veil_at(f, r, pass, pixel);
     float needed = 0.0f;
     if (s.depth > 0.0f) {
-        const Material m = material_of(r, s);
-        const Remodulation scale = remodulation_at(f, metal::int2(g), s, m);
-        color = emitted(m, (s.instance & kSeenFromFront) != 0u) +
-                reflected(scale, surface_light(f, r.signals[pass.source][pixel]));
+        const Material m = material_of(r, s, pixel);
+        const Remodulation scale = remodulation_at(f, r, metal::int2(g), s, m);
+        color = color + reflected(scale, surface_light(f, r.signals[pass.source][pixel]));
         // One sample would leave the variance times the number of samples behind the filter.
         const metal::float2 deviation = metal::float2(r.deviations[pass.source][pixel]);
         const float unit = 1.0f / ((luminance(color) + 0.01f) * f.signal_scale);
@@ -955,7 +1151,7 @@ static bool gather(constant FastParams& f, constant FastBindings& r, constant Fa
             const SurfacePoint other = r.surfaces[index];
             if (other.instance != instance) continue;
             const float cosine = dot(unpack_normal(other.shading_normal), s.ns);
-            if (cosine < 0.8f || !on_same_plane(at, s.ng, view_position(f.camera, f, q, other.depth), depth, 0.02f))
+            if (cosine < 0.8f || !on_same_plane(at, s.ng, seen_position(f.camera, f, r.points, q, other), depth, 0.02f))
                 continue;
             const float ex = float(q.x) + 0.5f - x, ey = float(q.y) + 0.5f - y;
             const float w = f_exp(-(ex * ex + ey * ey) * 1.5f + 32.0f * (cosine - 1.0f));
@@ -1007,6 +1203,14 @@ static Vec3 shade(constant FastParams& f, constant FastBindings& r, Tlas tlas, S
     return sum;
 }
 
+// Does a pixel centre show a light whose outline fast_mark_lights() has drawn?
+static bool shows_drawn_light(constant FastBindings& r, u32 instance, bool front) {
+    return front && r.instances[instance].first_light != kNoLight && is_plain_light(r, instance);
+}
+static bool shows_drawn_light(constant FastBindings& r, SurfacePoint s) {
+    return !through_glass(s) && shows_drawn_light(r, instance_of(s), (s.instance & kSeenFromFront) != 0u);
+}
+
 // What is seen beside the lights in a pixel on their outline, if all pixel centres around that do not
 // show a light show one and the same surface.
 static bool light_behind(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, metal::int2 g,
@@ -1021,19 +1225,21 @@ static bool light_behind(constant FastParams& f, constant FastBindings& r, const
             if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
             const u32 index = u32(q.y) * f.width + u32(q.x);
             const SurfacePoint s = r.surfaces[index];
-            Vec3 c = f.environment;
+            Vec3 c = shown_at(f, r, index, s);
             if (s.depth > 0.0f) {
-                const Material m = material_of(r, s);
-                if (!is_black(emitted(m, (s.instance & kSeenFromFront) != 0u))) continue;
-                c = reflected(remodulation_at(f, q, s, m), surface_light(f, r.signals[pass.source][index]));
+                const Material m = material_of(r, s, index);
+                if (kLooks ? shows_drawn_light(r, s) : !is_black(emitted(m, (s.instance & kSeenFromFront) != 0u))) continue;
+                const Vec3 light = reflected(remodulation_at(f, r, q, s, m), surface_light(f, r.signals[pass.source][index]));
+                c = kLooks ? c + light : light;
             }
+            if (kVeil) c = c + veil_at(f, r, pass, index);
             if (total == 0.0f) {
                 first = s;
                 first_at = q;
             } else if (s.instance != first.instance ||
                        (s.depth > 0.0f &&
-                        !same_surface(view_position(f.camera, f, first_at, first.depth), first, first.depth,
-                                      view_position(f.camera, f, q, s.depth), s, first.instance))) {
+                        !same_surface(seen_position(f.camera, f, r.points, first_at, first), first, first.depth,
+                                      seen_position(f.camera, f, r.points, q, s), s, first.instance))) {
                 return false;
             }
             const float w = f_exp(-1.5f * float(dx * dx + dy * dy));
@@ -1065,7 +1271,7 @@ static bool light_nearby(constant FastParams& f, constant FastBindings& r, u32 p
             const metal::int2 q = g + metal::int2(dx, dy);
             if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
             const SurfacePoint s = r.surfaces[u32(q.y) * f.width + u32(q.x)];
-            if (s.depth > 0.0f && r.instances[s.instance & ~kSeenFromFront].first_light != kNoLight) return true;
+            if (s.depth > 0.0f && r.instances[instance_of(s)].first_light != kNoLight) return true;
         }
     return false;
 }
@@ -1093,6 +1299,43 @@ static EdgePixel edge_pixel(constant FastParams& f, constant FastBindings& r, co
 #endif
     if (mark != 0u && !e.exact) e.count = kOutlineRays;
     return e;
+}
+
+// What one ray through a pixel on an edge shows, in scenes with a PixelLook. `counted` tells that it is a light whose part
+// of the pixel is known; with `exact` those do not count.
+static Vec3 edge_light(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, Tlas tlas, metal::uint2 g,
+                       float x, float y, float t, Vec3 direction, bool exact, u32 number, thread bool& counted,
+                       thread u32& path_rays, thread u32& shadow_rays) {
+    const u32 pixel = g.y * f.width + g.x;
+    // Of the rays through a pixel as many find a surface that is there in part as should.
+    HoleKey hole = hole_key(pixel, kEdgeRay + (f.frame & 0xffffffu), 0u);
+    hole.shift = unit_float(number * 0x9e3779b9u);
+    NoBranches none;
+    const Sight sight = look_along(f, r, tlas, direction, t, false, hole, none);
+    path_rays += sight.events + 1u;
+    const bool lit = sight.hit.instance != kNoHit;
+    const bool front = lit && sight.surface.cos_front > 0.0f, bent = kGlass && sight.events > 0u;
+    counted = exact && lit && !bent && shows_drawn_light(r, sight.hit.instance, front);
+    if (counted) return vec3(0.0f);
+    const float depth = lit ? sight.distance * dot(direction, f.camera.forward) : 0.0f;
+    Vec3 color = sight.shown;
+    if (kVeil) color = color + veil_before(f, r, pass, metal::int2(g), depth);
+    if (!lit || is_black(sight.weight) || !scatters(sight.material)) return color;
+    const Surface s = sight.surface;
+    const u32 instance = sight.hit.instance | (front ? kSeenFromFront : 0u) | (bent ? kThroughGlass : 0u);
+    const Vec3 at = s.position - f.camera.position;
+    SurfaceLight light;
+    if (gather(f, r, pass, metal::int2(g), x, y, instance, s, at, depth, 1, light) ||
+        gather(f, r, pass, metal::int2(g), x, y, instance, s, at, depth, 3, light))
+        return color + sight.weight * reflected(remodulation(sight.material, dot(s.ns, -sight.direction)), light);
+    RayCounts rays = {0u, 0u};
+    const u32 key = pcg3d(pixel, f.frame * kOutlineRays + number, f.seed).z;
+    float reach;
+    const Vec3 found = follow_path(f, r, tlas, true, sight.hit, 1u, metal::min(f.max_bounces, 2u) + 1u, sight.origin, sight.direction,
+                                   sight.medium, key, hole, t, rays, reach);
+    path_rays += rays.path;
+    shadow_rays += rays.shadow;
+    return color + sight.weight * found;
 }
 
 // Pixels on an edge. What lights cover of them is known exactly. The rest is sampled with primary rays
@@ -1125,6 +1368,15 @@ kernel void fast_edges(constant FastParams& f [[buffer(kFastBufParams)]],
             const Sample3 u = sample_in_pixel(start, k);
             const float x = float(g.x) + u.x, y = float(g.y) + u.y, t = u.z;
             const Vec3 direction = camera_direction(f.camera, x, y, float(f.width), float(f.height));
+            if (kLooks) {
+                bool counted = false;
+                const Vec3 color = edge_light(f, r, pass, tlas, g, x, y, t, direction, e.exact, k, counted, path_rays,
+                                              shadow_rays);
+                if (counted) continue;
+                sum.color = sum.color + color;
+                sum.count += 1.0f;
+                continue;
+            }
             const RayHit hit = trace_closest(tlas, f.camera.position, direction, t);
             ++path_rays;
             if (hit.instance == kNoHit) {
@@ -1162,6 +1414,7 @@ kernel void fast_edges(constant FastParams& f [[buffer(kFastBufParams)]],
         Vec3 behind = e.behind;
         if (e.count > 0u) behind = sum.count > 0.0f ? sum.color / sum.count : e.lights / f_max(e.covered, 1e-3f);
         r.linear[pixel] = e.lights + behind * (1.0f - e.covered);
+        if (kVeil) r.linear[pixel] = Vec3(r.linear[pixel]) + veil_at(f, r, pass, pixel) * e.covered;
     }
     path_rays = metal::simd_sum(path_rays);
     shadow_rays = metal::simd_sum(shadow_rays);

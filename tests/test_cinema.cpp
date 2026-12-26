@@ -1,5 +1,5 @@
-// Textures, holes, glass, environment maps and fog: closed-form answers for both backends, and the backends against
-// each other. Everything here is about --mode pt.
+// Textures, holes, glass, environment maps and fog: closed-form answers for both backends, the backends against each
+// other, and the fast mode against the path tracer.
 #include "test_util.hpp"
 
 #include <cstring>
@@ -598,14 +598,199 @@ void test_everything() {
     }
 }
 
+// --- The fast mode ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kFastWidth = 192, kFastHeight = 108;
+
+// The mean of several images in the fast mode: with the filter each is the last frame of a sequence of its own.
+hal::RenderOutput render_fast(const Snapshot& snapshot, bool denoise, int images) {
+    auto config = settings(kFastWidth, kFastHeight, denoise ? 1 : 8, 8);
+    config.mode = hal::RenderMode::kFast;
+    config.denoise = denoise;
+    metal->upload_snapshot(snapshot);
+    hal::RenderOutput sum, out;
+    sum.linear.assign(std::size_t{kFastWidth} * kFastHeight, vec3(0.0f));
+    for (int image = 0; image < images; ++image) {
+        for (int frame = 0; frame < (denoise ? 8 : 1); ++frame) {
+            config.seed = static_cast<std::uint32_t>(1000 * (image + 1) + frame);
+            config.continues = frame > 0;
+            metal->render(config, out);
+            CHECK(out.stats.nan_count + out.stats.inf_count + out.stats.time_mismatch_count == 0);
+            for (Vec3 c : out.linear) CHECK(c.x >= 0 && c.y >= 0 && c.z >= 0 && std::isfinite(c.x + c.y + c.z));
+        }
+        for (std::size_t i = 0; i < sum.linear.size(); ++i)
+            sum.linear[i] = sum.linear[i] + out.linear[i] * (1.0f / static_cast<float>(images));
+    }
+    sum.stats.mean_luminance = hal::mean_luminance(sum.linear);
+    return sum;
+}
+
+float brightest(const hal::RenderOutput& out) {
+    float most = 0;
+    for (Vec3 c : out.linear) most = std::max(most, max_component(c));
+    return most;
+}
+
+// A floor, a ball and a lamp, to which each scene adds one thing.
+void add_room(Stage& s, MaterialDesc floor) {
+    Mesh tiled = textured_quad();
+    for (Vec2& uv : tiled.uvs) uv = uv * 4;
+    s.add(tiled, floor, scaling({8, 1, 8}));
+    s.add(make_sphere(4), make_material({0.7f, 0.3f, 0.2f}, 0.3f), translation({1.0f, 0.6f, -0.5f}) * scaling(vec3(0.6f)));
+    s.add(make_quad(), make_emitter({20, 16, 10}), translation({0, 3, 0.5f}) * rotation_x(kPi) * scaling(vec3(0.6f)));
+    s.delta.set_camera({{0, 1.6f, 5}, {0, 0.7f, 0}, {0, 1, 0}, 40.0f});
+}
+const MaterialDesc kPlainFloor = make_material(vec3(0.5f), 0.6f);
+
+Snapshot fast_scene(const std::string& what) {
+    Stage s;
+    auto floor = kPlainFloor;
+    if (what == "textures") {
+        floor = make_material(vec3(1.0f), 1.0f);
+        floor.base_color_tex = s.texture({2, 2, {}, {200, 180, 90, 255, 40, 60, 90, 255, 40, 60, 90, 255, 200, 180, 90, 255}});
+        floor.roughness_tex = s.texture({2, 1, {0, 0.1f, 0, 1, 0, 0.9f, 0, 1}, {}});
+    }
+    add_room(s, floor);
+    // Light that is focused by glass comes in rare bright paths. Other light keeps them from deciding the comparison.
+    if (what.find("glass") != std::string::npos) s.delta.set_environment(vec3(0.3f));
+    auto card = make_material({0.3f, 0.8f, 0.2f}, 0.6f);
+    const Affine upright = translation({-0.8f, 0.8f, 0.2f}) * kFacingZ * scaling(vec3(1.2f));
+    if (what == "glowing texture") {
+        card = make_emitter(vec3(4.0f));
+        card.emission_tex = s.texture({2, 2, {1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1}, {}});
+        s.add(textured_quad(), card, upright);
+    } else if (what == "leaf") {
+        card.alpha_cutoff = 0.5f;
+        card.base_color_tex = s.texture({2, 2, {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1}, {}});
+        s.add(textured_quad(), card, upright);
+    } else if (what == "veiled card") {
+        card.opacity = 0.4f;
+        s.add(textured_quad(), card, upright);
+    } else if (what == "sky") {
+        s.delta.set_environment_map(make_sky({}, 64, 32)).set_environment({0.1f, 0, 0});
+    } else if (what == "fog") {
+        FogDesc fog{};
+        fog.density = 0.15f;
+        fog.height_falloff = 0.3f;
+        fog.scatter_albedo = vec3(0.9f);
+        fog.inscatter_radiance = {0.02f, 0.03f, 0.05f};
+        fog.anisotropy_g = 0.5f;
+        s.delta.set_fog(fog);
+    } else if (what == "glass pane") {
+        s.add(make_box(), make_glass(1.5f, {0.5f, 0.1f, 2.0f}), translation({0, 1, 1.5f}) * scaling({2.5f, 1.6f, 0.1f}));
+    } else if (what == "glass ball") {
+        s.add(make_sphere(4), make_glass(1.5f, {0.1f, 0.5f, 1.0f}), translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
+    } else if (what == "half glass") {
+        auto m = make_material({0.2f, 0.5f, 0.8f}, 0.4f);
+        m.transmission = 0.4f;
+        s.add(make_sphere(4), m, translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
+    } else if (what == "mostly glass") {
+        auto m = make_material({0.2f, 0.5f, 0.8f}, 0.4f);
+        m.transmission = 0.7f;
+        s.add(make_sphere(4), m, translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
+    }
+    return s.commit();
+}
+
+// Without the filter the fast mode has the light of the path tracer, except for detail below the size of a pixel. The filter
+// may take a little from the rare bright paths through glass. L1 tells whether the pattern of a texture, the outline of a
+// leaf and the place of what is seen in glass are still there. No pixel may be brighter than what is in the scene allows.
+void test_fast_against_reference() {
+    std::printf("fast mode against the path tracer\n");
+    const auto compare = [](const std::string& label, const Snapshot& snapshot, double tolerance, double l1) {
+        auto config = settings(kFastWidth, kFastHeight, 1024, 8);
+        config.seed = 77;
+        const auto expected = render(*metal, snapshot, config);
+        const double level = expected.stats.mean_luminance;
+        for (bool denoise : {false, true}) {
+            const auto out = render_fast(snapshot, denoise, denoise ? 6 : 32);
+            double worst = 0;  // error of any ninth of the image
+            for (std::uint32_t part = 0; part < 9; ++part) {
+                double difference = 0;
+                for (std::uint32_t y = part / 3 * kFastHeight / 3; y < (part / 3 + 1) * kFastHeight / 3; ++y)
+                    for (std::uint32_t x = part % 3 * kFastWidth / 3; x < (part % 3 + 1) * kFastWidth / 3; ++x)
+                        difference += luminance(out.linear[y * kFastWidth + x] - expected.linear[y * kFastWidth + x]);
+                worst = std::max(worst, std::abs(difference) * 9 / (kFastWidth * kFastHeight) / level);
+            }
+            const double ratio = out.stats.mean_luminance / level, error = relative_l1(out, expected);
+            std::printf("  %-16s %s: brightness %.4f, worst part off by %.4f, L1 %.4f, brightest %.2f, expected %.2f\n",
+                        label.c_str(), denoise ? "filtered" : "raw     ", ratio, worst, error,
+                        static_cast<double>(brightest(out)), static_cast<double>(brightest(expected)));
+            CHECK(std::abs(ratio - 1) < tolerance);
+            CHECK(worst < 4 * tolerance);
+            CHECK(error < l1);
+            CHECK(brightest(out) < 3 * brightest(expected));
+        }
+    };
+    for (const char* what : {"nothing", "textures", "glowing texture", "leaf", "veiled card", "sky", "fog"})
+        compare(what, fast_scene(what), 0.005, 0.03);
+    for (const char* what : {"glass pane", "glass ball", "half glass", "mostly glass"}) compare(what, fast_scene(what), 0.01, 0.06);
+    compare("everything", everything(false), 0.01, 0.04);
+    compare("everything moves", everything(true), 0.01, 0.04);
+}
+
+// One backend for scenes that come and go, as an editor has it. Whatever a scene no longer has must not stay in the image,
+// and what it did not have before must not be read from memory that nobody has written.
+void test_fast_sequences() {
+    std::printf("fast mode, changing scenes\n");
+    auto config = settings(kFastWidth, kFastHeight, 1, 8);
+    config.mode = hal::RenderMode::kFast;
+    const auto run = [&](hal::RenderBackend& backend, const std::vector<Snapshot>& snapshots) {
+        hal::RenderOutput out;
+        for (std::size_t k = 0; k < snapshots.size(); ++k) {
+            config.seed = 5 + static_cast<std::uint32_t>(k);
+            config.continues = k > 0;
+            backend.upload_snapshot(snapshots[k]);
+            backend.render(config, out);
+            CHECK(out.stats.nan_count + out.stats.inf_count + out.stats.time_mismatch_count == 0);
+            CHECK(std::isfinite(out.stats.mean_luminance));
+        }
+        return out;
+    };
+    std::vector<Snapshot> scenes;
+    for (const char* what : {"fog", "nothing", "glass ball", "sky", "textures", "leaf", "fog"}) scenes.push_back(fast_scene(what));
+    for (std::size_t last = 1; last <= scenes.size(); ++last) {
+        const auto warm = run(*metal, {scenes.begin(), scenes.begin() + static_cast<std::ptrdiff_t>(last)});
+        const auto expected = render(*metal, scenes[last - 1], settings(kFastWidth, kFastHeight, 256, 8));
+        near("after a change", warm.stats.mean_luminance / expected.stats.mean_luminance, 1, 0.03);
+    }
+
+    // Fog, sky and textures that change while all else stays, with a history of the same kind.
+    Stage s;
+    auto floor = make_material(vec3(1.0f), 0.8f);
+    floor.base_color_tex = s.texture(constant_texture(vec3(0.8f)));
+    add_room(s, floor);
+    FogDesc fog{};
+    fog.density = 0.02f;
+    fog.scatter_albedo = vec3(0.9f);
+    s.delta.set_fog(fog).set_environment_map(constant_texture(vec3(1.0f)));
+    std::vector<Snapshot> frames(4, s.commit());
+    fog.density = 0.3f;
+    const auto dark = s.session.commit(SceneDelta().set_fog(fog).set_environment_map(constant_texture(vec3(0.05f))));
+    frames.insert(frames.end(), 6, dark);
+    const auto after = run(*metal, frames);
+    const auto expected = render(*metal, dark, settings(kFastWidth, kFastHeight, 256, 8));
+    near("six frames after the sky went dark", after.stats.mean_luminance / expected.stats.mean_luminance, 1, 0.02);
+
+    // Paths that end early, on both sides of glass and in fog.
+    for (std::uint32_t bounces : {0u, 1u, 2u}) {
+        config.max_bounces = bounces;
+        const std::vector<Snapshot> still(6, everything(false));
+        const auto fast = run(*metal, still), pt = render(*metal, still[0], settings(kFastWidth, kFastHeight, 1024, bounces));
+        near("max_bounces " + std::to_string(bounces), fast.stats.mean_luminance / pt.stats.mean_luminance, 1, 0.02);
+    }
+    config.max_bounces = 8;
+
+    // Profiling only takes the time.
+    const std::vector<Snapshot> all(3, everything(true));
+    const auto plain = run(*metal, all);
+    config.profile = true;
+    CHECK(relative_l1(run(*metal, all), plain) == 0.0);
+}
+
 void test_rejections() {
     std::printf("rejections\n");
-    auto fast = settings(32, 32, 1, 2);
-    fast.mode = hal::RenderMode::kFast;
-    metal->upload_snapshot(everything(false));
-    hal::RenderOutput out;
-    CHECK(test::throws([&] { metal->render(fast, out); }));
-    CHECK(test::throws([&] { io::scene_json("x", *everything(false).state, fast, {}); }));
+    CHECK(test::throws([&] { io::scene_json("x", *everything(false).state, settings(32, 32, 1, 2), {}); }));
 
     const auto rejects = [](auto edit) {
         Stage s;
@@ -701,6 +886,8 @@ int main() {
     test_environment();
     test_fog();
     test_everything();
+    test_fast_against_reference();
+    test_fast_sequences();
     test_rejections();
     test_cameras();
     test_zero_normals();
