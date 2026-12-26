@@ -533,7 +533,7 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     const metal::float4 own = metal::float4(noise[pixel]);
     const metal::float2 vc = own.xy * own.xy;
     const float centre = 0.25f;
-    metal::float4 diffuse = metal::float4(c.diffuse) * centre, specular = metal::float4(c.specular) * centre;
+    metal::half4 diffuse = c.diffuse * half(centre), specular = c.specular * half(centre);
     metal::float2 total(centre), squares(centre * centre), sum_wv = vc * centre, sum_w2v = vc * (centre * centre);
     // A glossy lobe turns with the normal: the sharper it is, the closer the normals have to agree.
     const u32 packed_lobe = r.lobes[pixel];
@@ -574,27 +574,26 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
         // two pixels closer together stops at the first and averages the second away. One chain has
         // twice the variance of the mean; the noise of the pixels counts half each.
-        const metal::float4 dd = metal::float4(s.diffuse) - metal::float4(c.diffuse),
-                            ds = metal::float4(s.specular) - metal::float4(c.specular);
+        const metal::float4 dd = metal::float4(s.diffuse - c.diffuse), ds = metal::float4(s.specular - c.specular);
         const metal::float2 distance2(chain_distance2(vec3(dd.x, dd.y, dd.z), dd.w),
                                       chain_distance2(vec3(ds.x, ds.y, ds.z), ds.w));
-        const metal::float2 tolerance = kColorEdge * metal::sqrt(vc + v) + 1e-6f;
+        const metal::float2 tolerance2 = kColorEdge * kColorEdge * (vc + v) + 1e-12f;
         // Pixels with fewer samples count less. Not the other way round: more samples also mean an older
         // history, which must not take over where the light has just changed.
         const metal::float2 w = metal::select(metal::float2(0.0f),
                                               kernel_weight * metal::min(there.zw * own_count, 1.0f) *
-                                                  metal::exp(geometry - metal::sqrt(distance2) / tolerance),
+                                                  metal::exp(geometry - metal::sqrt(distance2 / tolerance2)),
                                               counts);
-        diffuse += metal::float4(s.diffuse) * w.x;
-        specular += metal::float4(s.specular) * w.y;
+        diffuse += s.diffuse * half(w.x);
+        specular += s.specular * half(w.y);
         total += w;
         squares += w * w;
         sum_wv += w * v;
         sum_w2v += w * w * v;
     }
     FilteredSignal out;
-    out.diffuse = metal::half4(diffuse / total.x);
-    out.specular = metal::half4(specular / total.y);
+    out.diffuse = diffuse * half(1.0f / total.x);
+    out.specular = specular * half(1.0f / total.y);
     r.signals[pass.source ^ 1u][pixel] = out;
     const metal::float2 variance(
         variance_of_mean(total.x, squares.x, sum_wv.x, sum_w2v.x, pass.correlation),
