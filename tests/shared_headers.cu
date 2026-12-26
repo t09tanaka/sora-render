@@ -15,6 +15,16 @@ __attribute__((device)) float use_shared_headers(sora::Material m, sora::Vec3 wo
     return sora::luminance(c) * sora::mis_power(s.pdf, u.y);
 }
 
+__attribute__((device)) float use_cinema_headers(sora::Material m, sora::Fog fog, sora::Vec3 wo, sora::u32 i) {
+    const sora::Vec3 n = sora::vec3(0.0f, 0.0f, 1.0f);
+    const sora::GlassSample g = sora::sample_glass(n, n, wo, 1.0f / m.ior, 0.5f);
+    const sora::BilinearTap t = sora::bilinear_tap(sora::equirect_uv(g.wi), 4u, 2u, true);
+    const sora::DistanceSample s = sora::sample_equiangular(wo, g.wi, 1.0f, n, t.fx);
+    const float hole = sora::hole_random(1u, i, i, sora::fog_segment(i), i, i) - sora::coverage(m, t.fy);
+    return sora::fog_transmittance(fog, wo, g.wi, s.distance) * sora::phase_hg(fog.anisotropy_g, g.wi.z) * hole *
+           sora::absorb(m.absorption, s.distance).x;
+}
+
 __attribute__((device)) float use_fast_headers(sora::ShadingPoint x, sora::LightTriangle light, sora::u32 i) {
     const sora::Sample2 u = sora::sample_2d_chain(1u, i, i, sora::regular_sample(i, 0u), 1u, 0u);
     const sora::LightContribution c = sora::light_contribution(x, light, u.x, u.y, 32.0f);

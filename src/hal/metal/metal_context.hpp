@@ -39,7 +39,9 @@ public:
     };
     // `motion` is the value of the macro SORA_MOTION.
     id<MTLLibrary> compile(const Shader& shader, Math math, bool motion = false);
-    id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString* function);
+    // `constants` stays nil for functions without function constants.
+    id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString* function,
+                                         MTLFunctionConstantValues* constants = nil);
 
     id<MTLBuffer> buffer(std::size_t bytes, MTLResourceOptions options);
     template <class T>

@@ -32,6 +32,7 @@ enum class DirtyBits : std::uint32_t {
     Transform = 1u << 2,
     Material = 1u << 3,
     Visibility = 1u << 4,
+    Texture = 1u << 5,  // or the environment map
 };
 constexpr DirtyBits operator|(DirtyBits a, DirtyBits b) {
     return static_cast<DirtyBits>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
@@ -45,12 +46,38 @@ struct Mesh {
     std::vector<Vec3> positions;
     std::vector<Vec3> normals;           // empty, or one per position
     std::vector<std::uint32_t> indices;  // three per triangle, counter-clockwise front faces
+    std::vector<Vec2> uvs = {};          // empty, which means (0, 0) everywhere, or one per position
 };
+
+// An image with row 0 at the top, in exactly one of two forms: linear values, or sRGB-encoded colours with a linear
+// alpha, which are decoded before they are interpolated. RGBA, not premultiplied.
+struct TextureDesc {
+    std::uint32_t width = 0, height = 0;
+    std::vector<float> linear;
+    std::vector<std::uint8_t> srgb8;
+};
+std::vector<Texel> texels(const TextureDesc& texture);
+
+// Sky from closed formulas, as an environment map: a gradient with a glow around the sun, or, as `overcast` goes to
+// one, the CIE standard overcast sky, which is three times brighter at the zenith than at the horizon.
+struct SkyDesc {
+    Vec3 zenith{0.10f, 0.22f, 0.55f};
+    Vec3 horizon{0.55f, 0.65f, 0.80f};
+    Vec3 ground{0.08f, 0.07f, 0.06f};
+    Vec3 sun_direction{0.4f, 0.5f, -0.6f};  // towards the sun
+    Vec3 sun_glow{1.0f, 0.85f, 0.6f};       // peak of the glow; the disc itself belongs to a light
+    float overcast = 0.0f;
+};
+TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width = 512, std::uint32_t height = 256);
 
 using MaterialDesc = sora::Material;
 MaterialDesc make_material(Vec3 base_color, float roughness = 0.5f, float metallic = 0.0f,
                            float specular = 1.0f, float ior = 1.5f);
 MaterialDesc make_emitter(Vec3 radiance);
+// Smooth glass or water; `absorption` colours the inside. Its mesh has to be closed.
+MaterialDesc make_glass(float ior = 1.5f, Vec3 absorption = {0, 0, 0});
+
+using FogDesc = sora::Fog;
 
 // Object-to-world transform at shutter open and close, interpolated linearly in between.
 struct MotionTransform {
@@ -88,6 +115,8 @@ public:
     // Creates the object, or replaces it (marking Topology for meshes).
     SceneDelta& set_mesh(Handle<Mesh> h, Mesh mesh);
     SceneDelta& set_material(Handle<MaterialDesc> h, MaterialDesc material);
+    // Materials refer to a texture by the index of its handle.
+    SceneDelta& set_texture(Handle<TextureDesc> h, TextureDesc texture);
     SceneDelta& set_instance(Handle<Instance> h, Instance instance);
     // Attribute edits; the target must already exist.
     SceneDelta& set_points(Handle<Mesh> h, std::vector<Vec3> positions, std::vector<Vec3> normals = {});
@@ -97,6 +126,10 @@ public:
     SceneDelta& remove_mesh(Handle<Mesh> h);
     SceneDelta& set_camera(Camera camera);
     SceneDelta& set_environment(Vec3 radiance);
+    // Equirectangular; added to the uniform environment.
+    SceneDelta& set_environment_map(TextureDesc map);
+    SceneDelta& remove_environment_map();
+    SceneDelta& set_fog(FogDesc fog);
 
 private:
     friend class SceneSession;
@@ -110,8 +143,12 @@ private:
     struct RemoveMesh { Handle<Mesh> h; };
     struct SetCamera { Camera value; };
     struct SetEnvironment { Vec3 value; };
+    struct SetTexture { Handle<TextureDesc> h; std::shared_ptr<const TextureDesc> value; };
+    struct SetEnvironmentMap { std::shared_ptr<const TextureDesc> value; };
+    struct SetFog { FogDesc value; };
     using Op = std::variant<SetMesh, SetMaterial, SetInstance, SetPoints, SetTransform, SetVisible,
-                            RemoveInstance, RemoveMesh, SetCamera, SetEnvironment>;
+                            RemoveInstance, RemoveMesh, SetCamera, SetEnvironment, SetTexture, SetEnvironmentMap,
+                            SetFog>;
     std::vector<Op> ops_;
 };
 
@@ -132,13 +169,27 @@ struct MeshState {
     friend bool operator==(const MeshState&, const MeshState&) = default;
 };
 
+struct TextureState {
+    std::shared_ptr<const TextureDesc> data;  // images never change, so equal pointers mean equal images
+    bool translucent = false;                 // is any alpha below one?
+    friend bool operator==(const TextureState&, const TextureState&) = default;
+};
+
 struct SceneState {
     std::vector<Slot<MeshState>> meshes;
     std::vector<Slot<MaterialDesc>> materials;
     std::vector<Slot<Instance>> instances;
     Camera camera;
     Vec3 environment{0, 0, 0};
+    std::vector<Slot<TextureState>> textures;
+    std::shared_ptr<const TextureDesc> environment_map;  // or null
+    FogDesc fog{};
 };
+
+// kFeature* bits of everything that is drawn.
+std::uint32_t features(const SceneState& state);
+// The textures by their index, null where there is none, then the environment map if there is one.
+std::vector<std::shared_ptr<const TextureDesc>> all_textures(const SceneState& state);
 
 // Do two states of a session look the same from every camera, however they came about?
 bool same_world(const SceneState& a, const SceneState& b);
@@ -171,6 +222,7 @@ public:
     Handle<Mesh> reserve_mesh();
     Handle<MaterialDesc> reserve_material();
     Handle<Instance> reserve_instance();
+    Handle<TextureDesc> reserve_texture();
 
     // Throws std::invalid_argument and leaves the session unchanged if any edit is invalid
     // (stale handle, malformed mesh, dangling reference).
@@ -181,7 +233,7 @@ private:
     static std::atomic<std::uint64_t> next_version_;  // of all sessions; zero means none
 
     Snapshot current_;
-    std::uint32_t reserved_meshes_ = 0, reserved_materials_ = 0, reserved_instances_ = 0;
+    std::uint32_t reserved_meshes_ = 0, reserved_materials_ = 0, reserved_instances_ = 0, reserved_textures_ = 0;
 };
 
 // A scene plus its animation: evaluate(t) is a pure function of time.

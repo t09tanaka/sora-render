@@ -24,6 +24,8 @@ set(shared_headers  # dependency order
   include/sora/shared/rng.h
   include/sora/shared/sampling.h
   include/sora/shared/brdf.h
+  include/sora/shared/surface.h
+  include/sora/shared/volume.h
   include/sora/shared/wave_types.h
   include/sora/shared/tonemap.h
   include/sora/shared/film.h
@@ -72,6 +74,7 @@ embed_shader(fast kFastShader relaxed ${shared_headers}
 # --- Engine ----------------------------------------------------------------------------------
 add_library(sora STATIC
   src/core/scene.cpp
+  src/core/texture.cpp
   src/core/builtin_scenes.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp

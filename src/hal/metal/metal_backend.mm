@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 
 #include "hal/metal/metal_context.hpp"
@@ -17,10 +18,10 @@ namespace sora::hal {
 
 namespace {
 
-enum Stage { kRaygen, kTrace, kShade, kShadow, kAccumulate, kPresent, kStageCount };
+enum Stage { kRaygen, kTrace, kMedium, kShade, kShadow, kAccumulate, kPresent, kStageCount };
 
 struct Pipelines {
-    id<MTLComputePipelineState> raygen, prepare, intersect, shade, shadow, accumulate;
+    id<MTLComputePipelineState> raygen, prepare, intersect, medium, shade, shadow, accumulate;
 };
 
 // Waves in one command buffer: enough to keep the GPU busy, few enough to let other programs draw in
@@ -48,8 +49,15 @@ public:
     void prepare(const RenderConfig& config) override {
         @autoreleasepool {
             presenter_.prepare();
-            if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving());
-            else compile(scene_.moving());
+            const std::uint32_t features = scene_.state() ? scene::features(*scene_.state()) : 0;
+            if (config.mode == RenderMode::kFast) {
+                if (features != 0)
+                    throw std::invalid_argument("the fast mode does not support textures, holes, glass, environment "
+                                                "maps and fog yet; use the path tracing mode");
+                fast_.prepare(scene_.moving());
+            } else {
+                pipelines_ = compile(scene_.moving(), features);
+            }
         }
     }
 
@@ -83,13 +91,20 @@ private:
         }
     }
 
-    void compile(bool moving) {
-        Pipelines& p = pipelines_[moving];
-        if (p.raygen) return;
-        id<MTLLibrary> library = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
-        const auto make = [&](NSString* name) { return context_.pipeline(library, name); };
-        p = {make(@"raygen"), make(@"prepare"), make(@"intersect"),
+    // Kernels contain only what the scene needs, so that nobody pays for what others use.
+    const Pipelines& compile(bool moving, std::uint32_t features) {
+        features_ = features;
+        Pipelines& p = compiled_[{moving, features}];
+        if (p.accumulate) return p;
+        if (!libraries_[moving])
+            libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
+        id<MTLLibrary> library = libraries_[moving];
+        MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
+        const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
+        p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), (features & kFeatureFog) ? make(@"medium") : nil,
              make(@"shade"),  make(@"shadow"),  make(@"accumulate")};
+        return p;
     }
 
     void allocate(std::uint32_t capacity, std::uint32_t pixels) {
@@ -99,12 +114,17 @@ private:
             throughput_ = context_.buffer(capacity * sizeof(Vec3), gpu_only);
             radiance_ = context_.buffer(capacity * sizeof(Vec3), gpu_only);
             bsdf_pdf_ = context_.buffer(capacity * sizeof(float), gpu_only);
+            medium_ = nil;
             for (auto& rays : rays_) rays = context_.buffer(capacity * sizeof(RayItem), gpu_only);
             hits_ = context_.buffer(capacity * sizeof(HitItem), gpu_only);
             shadows_ = context_.buffer(capacity * sizeof(ShadowRayItem), gpu_only);
             queues_ = context_.buffer(sizeof(QueueState), gpu_only);
             capacity_ = capacity;
         }
+        // Kernels without glass do not touch it, but its slot must not be empty.
+        const std::size_t media = (features_ & kFeatureGlass) || (features_ & kFeatureFog) ? capacity_ : 1;
+        if (!medium_ || medium_.length < media * sizeof(std::uint32_t))
+            medium_ = context_.buffer(media * sizeof(std::uint32_t), gpu_only);
         if (pixels > film_pixels_) {
             film_ = context_.buffer(pixels * sizeof(Vec3), gpu_only);
             film_pixels_ = pixels;
@@ -123,7 +143,7 @@ private:
         for (Batch& batch : batches_) batch.commands = nil;  // drops leftovers of a render() that threw
 
         const std::size_t per_batch = profile_ ? 1 : kWavesPerBatch;
-        const std::size_t encoders = profile_ ? 3 + 3 * (std::size_t{config.max_bounces} + 1) : 2;
+        const std::size_t encoders = profile_ ? 3 + 4 * (std::size_t{config.max_bounces} + 1) : 2;
         for (std::size_t first = 0; first < waves.size(); first += per_batch) {
             Batch& batch = batches_[first / per_batch % std::size(batches_)];
             finish(batch, stats);
@@ -179,6 +199,9 @@ private:
         [e setBuffer:scene_.materials offset:0 atIndex:kBufMaterials];
         [e setBuffer:scene_.lights offset:0 atIndex:kBufLights];
         [e setBuffer:film_ offset:0 atIndex:kBufFilm];
+        [e setBuffer:scene_.textures offset:0 atIndex:kBufTextures];
+        [e setBytes:&scene_.state()->fog length:sizeof(Fog) atIndex:kBufFog];
+        [e setBuffer:medium_ offset:0 atIndex:kBufMedium];
         [e setThreadgroupMemoryLength:16 atIndex:0];  // two counters each, for the two queues shade() fills
         [e setThreadgroupMemoryLength:16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
@@ -199,7 +222,7 @@ private:
     }
 
     void encode_wave(Batch& batch, const WaveParams& wave) {
-        const Pipelines& p = pipelines_[scene_.moving()];
+        const Pipelines& p = pipelines_;
         id<MTLComputeCommandEncoder> e = next_stage(batch, kRaygen);
         set_wave(e, wave);
         set_depth(e, 1);  // whose outgoing queue is the incoming one of depth 0
@@ -213,6 +236,7 @@ private:
             dispatch_queue(e, p.intersect, offsetof(QueueState, ray_groups));
             if (depth > 0)
                 dispatch_queue(next_stage(batch, kShadow, true), p.shadow, offsetof(QueueState, shadow_groups));
+            if (p.medium) dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, ray_groups));
             dispatch_queue(next_stage(batch, kShade), p.shade, offsetof(QueueState, ray_groups));
         }
         dispatch(next_stage(batch, kAccumulate), p.accumulate, wave.pixel_count);
@@ -233,11 +257,12 @@ private:
 
         double ms[kStageCount] = {};
         batch.timer.collect(commands, ms);
-        stats.trace_ms += ms[kRaygen] + ms[kTrace] + ms[kShade] + ms[kShadow] + ms[kAccumulate];
+        stats.trace_ms += ms[kRaygen] + ms[kTrace] + ms[kMedium] + ms[kShade] + ms[kShadow] + ms[kAccumulate];
         stats.post_ms += ms[kPresent];
         if (!stats.stage_ms) return;
         stats.stage_ms->raygen += ms[kRaygen];
         stats.stage_ms->trace += ms[kTrace];
+        stats.stage_ms->medium += ms[kMedium];
         stats.stage_ms->shade += ms[kShade];
         stats.stage_ms->shadow += ms[kShadow];
         stats.stage_ms->accumulate += ms[kAccumulate];
@@ -248,13 +273,16 @@ private:
     MetalScene scene_{context_};
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
-    Pipelines pipelines_[2];  // [scene moves within the shutter]
+    id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
+    std::map<std::pair<bool, std::uint32_t>, Pipelines> compiled_;  // by that and the features of the scene
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
-    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, rays_[2], hits_, shadows_, queues_, film_;
+    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, rays_[2], hits_, shadows_, queues_, film_;
     Batch batches_[2];
 
     // Of the frame being encoded.
+    Pipelines pipelines_;
+    std::uint32_t features_ = 0;
     FrameParams frame_{};
     WaveParams wave_{};
     StageParams stage_{};

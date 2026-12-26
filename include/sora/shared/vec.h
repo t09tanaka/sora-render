@@ -11,6 +11,21 @@ struct Vec3 {
 };
 static_assert(sizeof(Vec3) == 12, "Vec3 must be tightly packed on every target");
 
+// Texture coordinates.
+struct Vec2 {
+    float x, y;
+};
+static_assert(sizeof(Vec2) == 8, "Vec2 must be tightly packed on every target");
+
+SORA_HD Vec2 vec2(float x, float y) {
+    Vec2 v;
+    v.x = x;
+    v.y = y;
+    return v;
+}
+SORA_HD Vec2 operator+(Vec2 a, Vec2 b) { return vec2(a.x + b.x, a.y + b.y); }
+SORA_HD Vec2 operator*(Vec2 a, float s) { return vec2(a.x * s, a.y * s); }
+
 SORA_HD Vec3 vec3(float x, float y, float z) {
     Vec3 v;
     v.x = x;

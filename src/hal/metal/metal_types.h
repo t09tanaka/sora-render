@@ -17,10 +17,17 @@ struct GpuInstance {
     SORA_GPU_POINTER(Vec3) positions;
     SORA_GPU_POINTER(Vec3) normals;  // null for flat shading
     SORA_GPU_POINTER(u32) indices;
+    SORA_GPU_POINTER(Vec2) uvs;  // null for (0, 0) everywhere
     u32 material;
     u32 first_light;
 };
-static_assert(sizeof(GpuInstance) == 128, "GpuInstance layout");
+static_assert(sizeof(GpuInstance) == 136, "GpuInstance layout");
+
+struct GpuTexture {
+    SORA_GPU_POINTER(Texel) texels;
+    u32 width, height;
+};
+static_assert(sizeof(GpuTexture) == 16, "GpuTexture layout");
 
 // Queue lengths and indirect dispatch arguments, rewritten by the GPU for every bounce.
 struct QueueState {
@@ -66,6 +73,12 @@ SORA_CONSTANT u32 kBufMaterials = 14u;
 SORA_CONSTANT u32 kBufLights = 15u;
 SORA_CONSTANT u32 kBufTlas = 16u;
 SORA_CONSTANT u32 kBufFilm = 17u;
+SORA_CONSTANT u32 kBufTextures = 18u;
+SORA_CONSTANT u32 kBufFog = 19u;
+SORA_CONSTANT u32 kBufMedium = 20u;  // of every path: the glass it is in, by its material, or kNoMedium
+
+// Function constant of wavefront.metal: the kFeature* bits of the scene.
+SORA_CONSTANT u32 kConstantFeatures = 0u;
 
 // Display transform (present.metal).
 struct PresentParams {

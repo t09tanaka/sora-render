@@ -1,0 +1,598 @@
+// Textures, holes, glass, environment maps and fog: closed-form answers for both backends, and the backends against
+// each other. Everything here is about --mode pt.
+#include "test_util.hpp"
+
+#include <cstring>
+#include <memory>
+#include <numbers>
+
+using namespace sora;
+using namespace sora::scene;
+
+namespace {
+
+constexpr double kPiD = std::numbers::pi;
+
+std::unique_ptr<hal::RenderBackend> metal, cpu;
+
+struct Stage {
+    SceneSession session;
+    SceneDelta delta;
+
+    Handle<Mesh> mesh(Mesh m) {
+        const auto h = session.reserve_mesh();
+        delta.set_mesh(h, std::move(m));
+        return h;
+    }
+    Handle<MaterialDesc> material(MaterialDesc m) {
+        const auto h = session.reserve_material();
+        delta.set_material(h, m);
+        return h;
+    }
+    std::uint32_t texture(TextureDesc t) {
+        const auto h = session.reserve_texture();
+        delta.set_texture(h, std::move(t));
+        return h.index;
+    }
+    void add(Mesh m, MaterialDesc material_, const Affine& at) {
+        delta.set_instance(session.reserve_instance(), {mesh(std::move(m)), material(material_), still(at), true});
+    }
+    Snapshot commit() { return session.commit(std::exchange(delta, {})); }
+};
+
+TextureDesc constant_texture(Vec3 c, float alpha = 1.0f) { return {1, 1, {c.x, c.y, c.z, alpha}, {}}; }
+
+hal::RenderConfig settings(std::uint32_t width, std::uint32_t height, std::uint32_t spp, std::uint32_t max_bounces) {
+    hal::RenderConfig c;
+    c.width = width;
+    c.height = height;
+    c.spp = spp;
+    c.max_bounces = max_bounces;
+    return c;
+}
+
+hal::RenderOutput render(hal::RenderBackend& backend, const Snapshot& snapshot, const hal::RenderConfig& config) {
+    hal::RenderOutput out;
+    backend.upload_snapshot(snapshot);
+    backend.render(config, out);
+    CHECK(out.stats.nan_count + out.stats.inf_count + out.stats.time_mismatch_count == 0);
+    for (Vec3 c : out.linear) CHECK(c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f);
+    return out;
+}
+
+Vec3 mean(const hal::RenderOutput& out) {
+    double s[3] = {};
+    for (Vec3 c : out.linear) {
+        s[0] += c.x;
+        s[1] += c.y;
+        s[2] += c.z;
+    }
+    const auto n = static_cast<double>(out.linear.size());
+    return vec3(static_cast<float>(s[0] / n), static_cast<float>(s[1] / n), static_cast<float>(s[2] / n));
+}
+
+double relative_l1(const hal::RenderOutput& a, const hal::RenderOutput& b) {
+    double difference = 0, total = 0;
+    for (std::size_t i = 0; i < a.linear.size(); ++i) {
+        const Vec3 d = a.linear[i] - b.linear[i];
+        difference += std::abs(d.x) + std::abs(d.y) + std::abs(d.z);
+        total += b.linear[i].x + b.linear[i].y + b.linear[i].z;
+    }
+    return difference / total;
+}
+
+void near(const std::string& label, double value, double expected, double tolerance) {
+    std::printf("  %-44s %.6f, expected %.6f\n", label.c_str(), value, expected);
+    CHECK(std::abs(value - expected) <= tolerance);
+}
+
+// The mean of every channel against a known value, on both backends.
+void check_mean(const std::string& label, const Snapshot& snapshot, const hal::RenderConfig& config, Vec3 expected,
+                double tolerance) {
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const Vec3 m = mean(render(*backend, snapshot, config));
+        near(label + " " + backend->name() + " R", m.x, expected.x, tolerance);
+        near(label + " " + backend->name() + " G", m.y, expected.y, tolerance);
+        near(label + " " + backend->name() + " B", m.z, expected.z, tolerance);
+    }
+}
+
+void check_parity(const std::string& label, const Snapshot& snapshot, const hal::RenderConfig& config,
+                  double tolerance) {
+    const double error = relative_l1(render(*metal, snapshot, config), render(*cpu, snapshot, config));
+    std::printf("  parity %-37s relative L1 %.2e\n", label.c_str(), error);
+    CHECK(error < tolerance);
+}
+
+// --- Shared arithmetic -----------------------------------------------------------------------
+
+void test_texture_lookup() {
+    std::printf("texture lookup\n");
+    // A 3 x 2 image whose texels are numbered; row 0 is the upper one.
+    const auto value = [](Vec2 uv, bool clamp) {
+        const BilinearTap t = bilinear_tap(uv, 3, 2, clamp);
+        const auto texel = [](std::uint32_t i) { return Texel{vec3(static_cast<float>(i)), 1.0f}; };
+        CHECK(t.i00 < 6 && t.i10 < 6 && t.i01 < 6 && t.i11 < 6);
+        return mix_texels(t, texel(t.i00), texel(t.i10), texel(t.i01), texel(t.i11)).color.x;
+    };
+    const auto centre = [](int x, int y) { return vec2((static_cast<float>(x) + 0.5f) / 3, 1 - (static_cast<float>(y) + 0.5f) / 2); };
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 3; ++x) {
+            near("texel centre", value(centre(x, y), false), y * 3 + x, 1e-5);
+            near("repeated", value(centre(x, y) + vec2(-4, 7), false), y * 3 + x, 2e-5);
+        }
+    near("between two columns", value(vec2(1.0f / 3, 0.75f), false), 0.5, 1e-5);
+    near("between two rows", value(vec2(0.5f / 3, 0.5f), false), 1.5, 1e-5);
+    near("across the right edge", value(vec2(0.0f, 0.75f), false), 1.0, 1e-5);
+    near("upper edge, repeating", value(vec2(0.5f / 3, 1.0f), false), 1.5, 1e-5);
+    near("upper edge, clamped", value(vec2(0.5f / 3, 1.0f), true), 0.0, 1e-5);
+    near("lower edge, clamped", value(vec2(0.5f / 3, 0.0f), true), 3.0, 1e-5);
+    for (float bad : {INFINITY, -INFINITY, NAN, 1e30f, -1e-30f}) (void)value(vec2(bad, bad), false);
+
+    for (Vec3 d : {Vec3{1, 0, 0}, {0, 0, -1}, {-1, 2, 3}, {0.1f, -5, 0.2f}, {0, 0.3f, 1e-3f}}) {
+        d = normalize(d);
+        CHECK(length(equirect_direction(equirect_uv(d)) - d) < 1e-3f);
+    }
+    CHECK(equirect_uv({0, 0, -1}).x == 0.5f && std::abs(equirect_uv({1, 0, 0}).x - 0.75f) < 1e-6f);
+
+    const auto decoded = texels({1, 1, {}, {0, 128, 255, 51}})[0];
+    near("sRGB 128", decoded.color.y, 0.21586050, 1e-6);
+    CHECK(decoded.color.x == 0.0f && decoded.color.z == 1.0f && decoded.alpha == 0.2f);
+}
+
+void test_refraction() {
+    std::printf("refraction\n");
+    near("reflectance at normal incidence", fresnel_refraction(1.0f, 1 / 1.5f).reflectance, 0.04, 1e-6);
+    const float beyond_critical = std::cos(std::asin(1 / 1.5f) + 0.01f);
+    CHECK(fresnel_refraction(beyond_critical, 1.5f).reflectance == 1.0f);
+    // Both directions through a surface reflect the same share.
+    for (float c : {0.9f, 0.5f, 0.1f}) {
+        const Refraction in = fresnel_refraction(c, 1 / 1.33f);
+        near("reversibility", fresnel_refraction(in.cos_t, 1.33f).reflectance, in.reflectance, 1e-5);
+    }
+    const Vec3 n{0, 1, 0};
+    for (float eta : {1 / 1.5f, 1.2f}) {
+        const Vec3 wo = normalize(vec3(0.6f, 0.8f, 0));
+        const GlassSample t = sample_glass(n, wo, eta, 0.999f), r = sample_glass(n, wo, eta, 0.0f);
+        CHECK(t.refracted && !r.refracted);
+        near("Snell", -t.wi.x, 0.6 * eta, 1e-6);
+        near("refracted rays have unit length", length(t.wi), 1, 1e-6);
+        CHECK(length(r.wi - vec3(-0.6f, 0.8f, 0)) < 1e-6f);
+    }
+}
+
+void test_fog_arithmetic() {
+    std::printf("fog arithmetic\n");
+    Fog fog{};
+    fog.density = 0.3f;
+    fog.base_height = 0.5f;
+    for (float falloff : {0.0f, 0.001f, 0.7f, 5.0f}) {
+        fog.height_falloff = falloff;
+        for (float dy : {-0.8f, -1e-4f, 0.0f, 0.3f, 1.0f}) {
+            const Vec3 o{0, 1.2f, 0}, d{std::sqrt(1 - dy * dy), dy, 0};
+            double depth = 0;
+            constexpr int kSteps = 20000;
+            for (int i = 0; i < kSteps; ++i)
+                depth += 0.3 * std::exp(-double{falloff} * (1.2 + double{dy} * 2.5 * (i + 0.5) / kSteps - 0.5)) * 2.5 / kSteps;
+            CHECK(std::abs(fog_transmittance(fog, o, d, 2.5f) - std::exp(-depth)) < 1e-5);
+            // Rays without an end, starting anywhere.
+            for (float y : {-1e4f, 0.0f, 1e4f}) {
+                const float t = fog_transmittance(fog, {0, y, 0}, d, 1e30f);
+                CHECK(t >= 0.0f && t <= 1.0f);
+            }
+        }
+    }
+    fog.height_falloff = 0.5f;
+    near("straight up to infinity", fog_transmittance(fog, {0, 0.5f, 0}, {0, 1, 0}, 1e30f), std::exp(-0.6), 1e-6);
+    for (float g : {-0.5f, 0.0f, 0.85f}) {
+        double sum = 0;
+        constexpr int kSteps = 100000;
+        for (int i = 0; i < kSteps; ++i) sum += phase_hg(g, static_cast<float>(-1 + 2 * (i + 0.5) / kSteps));
+        near("phase function integrates to one", sum * 2 / kSteps * 2 * kPiD, 1, 1e-3);
+    }
+    double length_ = 0;
+    constexpr int kSteps = 100000;
+    for (int i = 0; i < kSteps; ++i) {
+        const DistanceSample s = sample_equiangular({0, 0, 0}, {1, 0, 0}, 4, {1, 0.5f, 0}, static_cast<float>((i + 0.5) / kSteps));
+        CHECK(s.distance >= 0.0f && s.distance <= 4.0f && s.pdf > 0.0f);
+        length_ += 1.0 / s.pdf / kSteps;
+    }
+    near("equiangular density", length_, 4, 1e-3);
+}
+
+// --- Textures and holes ----------------------------------------------------------------------
+
+Mesh textured_quad() {  // of make_quad(), with u along +x and v along -z
+    Mesh m = make_quad();
+    m.uvs = {{0, 1}, {0, 0}, {1, 0}, {1, 1}};
+    return m;
+}
+const Affine kFacingZ = rotation_x(kPi / 2);  // turns make_quad() towards +z, with -z becoming +y
+
+void test_texture_render() {
+    std::printf("textures\n");
+    // Four texels, seen face to face. The pixels at their centres show their exact colours.
+    Stage s;
+    auto m = make_emitter(vec3(2.0f));
+    m.emission_tex = s.texture({2, 2, {1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0.5f, 0.5f, 0.5f, 1}, {}});
+    s.add(textured_quad(), m, kFacingZ);
+    s.delta.set_camera({{0, 0, 1}, {0, 0, 0}, {0, 1, 0}, 2 * 180 / kPi * std::atan(0.5f)});
+    const Snapshot snapshot = s.commit();
+    const auto config = settings(64, 64, 16, 0);
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const auto out = render(*backend, snapshot, config);
+        const auto at = [&](int x, int y) {  // mean of the four pixels around a texel centre
+            const auto p = [&](int i, int j) { return out.linear[static_cast<std::size_t>((y + j) * 64 + x + i)]; };
+            return (p(-1, -1) + p(0, -1) + p(-1, 0) + p(0, 0)) * 0.25f;
+        };
+        // Interpolation takes 1/32 of the difference to the neighbour per pixel of distance.
+        CHECK(length(at(16, 16) - vec3(2, 0, 0)) < 0.1f);
+        CHECK(length(at(48, 16) - vec3(0, 2, 0)) < 0.1f);
+        CHECK(length(at(16, 48) - vec3(0, 0, 2)) < 0.1f);
+        CHECK(length(at(48, 48) - vec3(1, 1, 1)) < 0.1f);
+    }
+    check_parity("emission texture", snapshot, config, 1e-5);
+
+    // Albedo and roughness from textures that are uniform give the image of the plain numbers.
+    const auto sphere = [](bool textured) {
+        Stage t;
+        auto ball = make_material(textured ? vec3(1.0f) : vec3(0.8f, 0.4f, 0.2f), textured ? 1.0f : 0.25f, 0.3f);
+        if (textured) {
+            ball.base_color_tex = t.texture(constant_texture({0.8f, 0.4f, 0.2f}));
+            ball.roughness_tex = t.texture(constant_texture({0, 0.25f, 0}));
+        }
+        t.add(make_sphere(3), ball, identity());
+        t.add(make_quad(), make_emitter(vec3(5.0f)), translation({0, 3, 0}) * rotation_x(kPi));
+        t.delta.set_environment(vec3(0.2f));
+        return t.commit();
+    };
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const double error = relative_l1(render(*backend, sphere(true), settings(48, 48, 8, 4)),
+                                         render(*backend, sphere(false), settings(48, 48, 8, 4)));
+        CHECK(error < 1e-5);
+    }
+}
+
+// The inside of a box that emits 0.5 and reflects 0.5, in an environment of one. With holes in it or without, every ray
+// sees one, provided that light samples, their weights and the rays that hit a wall agree on what is there.
+void test_enclosure() {
+    std::printf("enclosure\n");
+    Mesh box = make_box();
+    for (std::size_t i = 0; i < box.indices.size(); i += 3) std::swap(box.indices[i + 1], box.indices[i + 2]);
+    for (Vec3 p : box.positions) box.uvs.push_back({p.x, p.y + p.z});
+    for (float alpha : {1.0f, 0.6f}) {
+        Stage s;
+        auto m = make_material(vec3(1.0f), 1.0f, 0.0f, 0.0f);
+        m.emission = vec3(1.0f);
+        m.opacity = alpha;
+        m.base_color_tex = m.emission_tex = s.texture(constant_texture(vec3(0.5f)));
+        s.add(box, m, scaling({2, 1, 3}));
+        s.delta.set_environment(vec3(1.0f));
+        s.delta.set_camera({{0.3f, 0.2f, 0.7f}, {-0.4f, -0.3f, -1.0f}, {0, 1, 0}, 70.0f});
+        check_mean(alpha < 1 ? "walls with holes" : "textured walls", s.commit(), settings(64, 64, 64, 24), vec3(1.0f),
+                   0.005);
+    }
+}
+
+void test_cutouts() {
+    std::printf("cutouts\n");
+    const auto screen = [](MaterialDesc m, std::optional<TextureDesc> texture) {
+        Stage s;
+        if (texture) m.base_color_tex = s.texture(*texture);
+        s.add(textured_quad(), m, kFacingZ);
+        s.delta.set_environment(vec3(1.0f));
+        s.delta.set_camera({{0, 0, 1}, {0, 0, 0}, {0, 1, 0}, 2 * 180 / kPi * std::atan(0.5f)});
+        return s.commit();
+    };
+    auto black = make_material(vec3(0.0f), 1, 0, 0);
+    black.opacity = 0.3f;
+    check_mean("opacity", screen(black, {}), settings(64, 64, 64, 2), vec3(0.7f), 0.005);
+
+    // Alpha 0 on the left and 1 on the right: with a cutoff at one half the edges are in the middle and, because the
+    // image repeats, at the sides.
+    const TextureDesc half{2, 1, {1, 1, 1, 0, 1, 1, 1, 1}, {}};
+    black.opacity = 1.0f;
+    black.alpha_cutoff = 0.5f;
+    const Snapshot leaf = screen(black, half);
+    CHECK(features(*leaf.state) == (kFeatureTextures | kFeatureCutouts));
+    check_mean("cutoff", leaf, settings(64, 64, 16, 2), vec3(0.5f), 0.01);
+    check_parity("cutoff", leaf, settings(64, 64, 16, 2), 1e-3);
+    black.alpha_cutoff = 0.0f;
+    CHECK(features(*screen(black, half).state) == (kFeatureTextures | kFeatureCutouts));  // the alpha alone does it
+    check_mean("alpha", screen(black, half), settings(64, 64, 64, 2), vec3(0.5f), 0.005);
+
+    // Half of the light passes a screen that is half there, by light samples as well as by scattered rays.
+    const auto lit_floor = [](float opacity) {
+        Stage s;
+        s.add(make_quad(), make_material(vec3(0.8f), 1, 0, 0), scaling({4, 1, 4}));
+        s.add(make_quad(), make_emitter(vec3(10.0f)), translation({0, 2, 0}) * rotation_x(kPi));
+        auto m = make_material(vec3(0.0f), 1, 0, 0);
+        m.opacity = opacity;
+        s.add(make_quad(), m, translation({0, 1, 0}) * scaling({4, 1, 4}));
+        s.delta.set_camera({{0, 0.8f, 1.5f}, {0, 0, 0}, {0, 1, 0}, 40.0f});
+        return s.commit();
+    };
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const auto config = settings(64, 64, 256, 1);
+        const double open = mean(render(*backend, lit_floor(0.0f), config)).x;
+        near("light through a screen", mean(render(*backend, lit_floor(0.5f), config)).x / open, 0.5, 0.01);
+    }
+}
+
+// --- Glass -----------------------------------------------------------------------------------
+
+void test_glass() {
+    std::printf("glass\n");
+    const auto furnace = [](MaterialDesc m) {
+        Stage s;
+        s.add(make_sphere(4), m, identity());
+        s.delta.set_environment(vec3(1.0f));
+        s.delta.set_camera({{0, 0, 4}, {0, 0, 0}, {0, 1, 0}, 40.0f});
+        return s.commit();
+    };
+    check_mean("glass furnace", furnace(make_glass()), settings(64, 64, 64, 48), vec3(1.0f), 0.002);
+    check_parity("glass furnace", furnace(make_glass()), settings(64, 64, 16, 48), 0.01);
+    auto mixed = make_material(vec3(1.0f), 1.0f, 0.0f, 0.0f);
+    mixed.transmission = 0.5f;
+    check_mean("half glass, half white furnace", furnace(mixed), settings(64, 64, 64, 64), vec3(1.0f), 0.005);
+
+    // A white floor under water.
+    Stage pool;
+    pool.add(make_quad(), make_material(vec3(1.0f), 1, 0, 0), scaling({20, 1, 20}));
+    pool.add(make_box(), make_glass(1.33f), translation({0, 0.501f, 0}) * scaling({20, 1, 20}));
+    pool.delta.set_environment(vec3(1.0f));
+    pool.delta.set_camera({{0, 3, 3}, {0, 0, 0}, {0, 1, 0}, 40.0f});
+    check_mean("water furnace", pool.commit(), settings(32, 32, 256, 64), vec3(1.0f), 0.01);
+
+    // A pane between the camera and a bright wall: all orders of internal reflection, with absorption.
+    Stage pane;
+    const Vec3 absorption{0.0f, 1.0f, 4.0f};
+    pane.add(make_box(), make_glass(1.5f, absorption), scaling({4, 4, 0.5f}));
+    pane.add(make_quad(), make_emitter(vec3(1.0f)), translation({0, 0, -2}) * kFacingZ * scaling({9, 1, 9}));
+    pane.delta.set_camera({{0, 0, 3}, {0, 0, 0}, {0, 1, 0}, 1.0f});
+    const auto through = [](double a) {
+        const double r = 0.04, t = std::exp(-a * 0.5);
+        return static_cast<float>((1 - r) * (1 - r) * t / (1 - r * r * t * t));
+    };
+    check_mean("pane", pane.commit(), settings(64, 64, 256, 16), {through(0), through(1), through(4)}, 0.003);
+
+    // A ball lens swaps left and right.
+    Stage lens;
+    auto card = make_emitter(vec3(1.0f));
+    card.emission_tex = lens.texture({2, 1, {1, 0, 0, 1, 0, 1, 0, 1}, {}});
+    lens.add(textured_quad(), card, translation({0, 0, -3}) * kFacingZ * scaling({0.7f, 1, 0.7f}));
+    lens.add(make_sphere(5), make_glass(), identity());
+    lens.delta.set_camera({{0, 0, 6}, {0, 0, 0}, {0, 1, 0}, 12.0f});
+    const Snapshot ball = lens.commit();
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const auto out = render(*backend, ball, settings(32, 32, 32, 8));
+        const Vec3 left = out.linear[16 * 32 + 8], right = out.linear[16 * 32 + 24];
+        CHECK(left.y > 2 * left.x && right.x > 2 * right.y);
+    }
+    check_parity("ball lens", ball, settings(64, 64, 16, 8), 0.01);
+}
+
+// --- Environment maps ------------------------------------------------------------------------
+
+void test_environment() {
+    std::printf("environment maps\n");
+    // Without anything in view, a pixel is the map in its direction. The colours of this one are the directions.
+    TextureDesc map{128, 64, {}, {}};
+    for (int row = 0; row < 64; ++row)
+        for (int column = 0; column < 128; ++column) {
+            const double theta = kPiD * (row + 0.5) / 64, phi = 2 * kPiD * ((column + 0.5) / 128 - 0.5);
+            for (double v : {std::sin(theta) * std::sin(phi), std::cos(theta), -std::sin(theta) * std::cos(phi), 1.0})
+                map.linear.push_back(static_cast<float>(0.5 + 0.5 * v));
+        }
+    Stage s;
+    s.add(make_quad(), make_material(vec3(0.5f)), translation({0, 0, 50}));  // behind the camera
+    const Camera camera{{0, 0, 5}, {1, 0.5f, 2}, {0, 1, 0}, 60.0f};
+    s.delta.set_camera(camera).set_environment_map(map).set_environment({0.25f, 0, 0});
+    const Snapshot sky = s.commit();
+    CHECK(features(*sky.state) == kFeatureEnvironmentMap);
+    const auto config = settings(64, 64, 16, 0);
+    const CameraBasis basis = camera_basis(camera, 64, 64);
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const auto out = render(*backend, sky, config);
+        double worst = 0;
+        for (std::uint32_t y = 0; y < 64; ++y)
+            for (std::uint32_t x = 0; x < 64; ++x) {
+                const Vec3 d = camera_direction(basis, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 64, 64);
+                const Vec3 c = out.linear[y * 64 + x] - vec3(0.25f, 0, 0);
+                worst = std::max<double>(worst, length(c - (d * 0.5f + vec3(0.5f))));
+            }
+        std::printf("  %s: largest error %.4f\n", backend->name(), worst);
+        CHECK(worst < 0.005);
+    }
+    check_parity("sky", sky, config, 1e-5);
+
+    Stage furnace;
+    furnace.add(make_sphere(4), make_material(vec3(1.0f), 1, 0, 0), identity());
+    furnace.delta.set_environment_map(constant_texture(vec3(1.0f)));
+    const Snapshot lit = furnace.commit();
+    check_mean("map furnace", lit, settings(64, 64, 32, 8), vec3(1.0f), 0.002);
+    // Changing the map alone reaches the backends, and so does taking it away.
+    check_mean("map replaced", furnace.session.commit(SceneDelta().set_environment_map(constant_texture(vec3(0.5f)))),
+               settings(64, 64, 32, 8), vec3(0.5f), 0.002);
+    check_mean("map removed", furnace.session.commit(SceneDelta().remove_environment_map()), settings(64, 64, 4, 8),
+               vec3(0.0f), 0.0);
+
+    const auto overcast = make_sky({.zenith = vec3(3.0f), .overcast = 1.0f}, 8, 256);
+    near("overcast zenith", overcast.linear[0], 3, 0.01);
+    near("overcast horizon", overcast.linear[127 * 8 * 4], 1, 0.02);
+}
+
+// --- Fog -------------------------------------------------------------------------------------
+
+void test_fog() {
+    std::printf("fog\n");
+    // A white ball in fog that scatters everything, with the same light from everywhere.
+    Stage s;
+    s.add(make_sphere(4), make_material(vec3(1.0f), 1, 0, 0), identity());
+    FogDesc fog{};
+    fog.density = 0.3f;
+    fog.height_falloff = 0.4f;
+    fog.scatter_albedo = vec3(1.0f);
+    fog.inscatter_radiance = vec3(1.0f);
+    s.delta.set_environment(vec3(1.0f)).set_fog(fog);
+    check_mean("fog furnace", s.commit(), settings(64, 64, 32, 16), vec3(1.0f), 0.002);
+
+    // Fog that only absorbs, in front of a wall.
+    Stage wall;
+    wall.add(make_quad(), make_emitter(vec3(1.0f)), kFacingZ * scaling({9, 1, 9}));
+    wall.delta.set_camera({{0, 0, 4}, {0, 0, 0}, {0, 1, 0}, 1.0f});
+    fog = {};
+    fog.density = 0.25f;
+    wall.delta.set_fog(fog);
+    check_mean("absorbing fog", wall.commit(), settings(32, 32, 4, 4), vec3(std::exp(-1.0f)), 1e-4);
+
+    // A lamp beside the line of sight, against a quadrature of the single scattering integral.
+    Stage lamp;
+    constexpr double kSide = 0.05, kRadiance = 400, kHeight = 1.5;
+    lamp.add(make_quad(), make_emitter(vec3(static_cast<float>(kRadiance))),
+             translation({0, static_cast<float>(kHeight), 0}) * rotation_x(kPi) * scaling({kSide, 1, kSide}));
+    lamp.add(make_quad(), make_material(vec3(0.0f), 1, 0, 0), translation({0, 0, -3}) * kFacingZ * scaling({9, 1, 9}));
+    lamp.delta.set_camera({{0, 0, 3}, {0, 0, 0}, {0, 1, 0}, 0.5f});
+    fog.density = 0.2f;
+    fog.height_falloff = 0.5f;
+    fog.base_height = 0.2f;
+    fog.anisotropy_g = 0.6f;
+    fog.scatter_albedo = {0.9f, 0.5f, 0.0f};
+    lamp.delta.set_fog(fog);
+    double expected = 0;
+    constexpr int kSteps = 4000;
+    const auto density = [](double y) { return 0.2 * std::exp(-0.5 * (y - 0.2)); };
+    for (int i = 0; i < kSteps; ++i) {
+        const double z = 3 - 6 * (i + 0.5) / kSteps, d2 = kHeight * kHeight + z * z, d = std::sqrt(d2);
+        const double cos_light = kHeight / d, cosine = z / d;  // travelling along -z, the lamp is at z = 0
+        const double depth_light = (density(0) - density(kHeight)) / (0.5 * kHeight) * d;
+        const double phase = (1 - 0.36) / (4 * kPiD * std::pow(1.36 - 1.2 * cosine, 1.5));
+        expected += density(0) * std::exp(-density(0) * (3 - z) - depth_light) * phase * kRadiance * kSide * kSide *
+                    cos_light / d2 * 6 / kSteps;
+    }
+    const Snapshot glow = lamp.commit();
+    check_mean("glow of a lamp", glow, settings(32, 32, 256, 1),
+               {static_cast<float>(0.9 * expected), static_cast<float>(0.5 * expected), 0.0f}, 0.01 * expected);
+    check_parity("glow of a lamp", glow, settings(32, 32, 16, 1), 1e-3);
+
+    // No density, no fog: the same bits, whatever the other parameters say.
+    const Snapshot plain = make_builtin_scene("cornell").session.current();
+    auto program = make_builtin_scene("cornell");
+    fog.density = 0.0f;
+    fog.inscatter_radiance = vec3(5.0f);
+    const Snapshot clear = program.session.commit(SceneDelta().set_fog(fog));
+    CHECK(features(*plain.state) == 0 && features(*clear.state) == 0);
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+        const auto a = render(*backend, plain, settings(80, 45, 8, 8)), b = render(*backend, clear, settings(80, 45, 8, 8));
+        CHECK(std::memcmp(a.linear.data(), b.linear.data(), a.linear.size() * sizeof(Vec3)) == 0);
+        CHECK(a.stats.shadow_rays == b.stats.shadow_rays && a.stats.path_rays == b.stats.path_rays);
+    }
+}
+
+// --- Everything at once ----------------------------------------------------------------------
+
+Snapshot everything(bool moving) {
+    Stage s;
+    auto floor = make_material(vec3(1.0f), 1.0f);
+    floor.base_color_tex = s.texture({2, 2, {}, {200, 180, 90, 255, 40, 60, 90, 255, 40, 60, 90, 255, 200, 180, 90, 255}});
+    floor.roughness_tex = s.texture({2, 1, {0, 0.1f, 0, 1, 0, 0.9f, 0, 1}, {}});
+    Mesh tiled = textured_quad();
+    for (Vec2& uv : tiled.uvs) uv = uv * 5;
+    s.add(tiled, floor, scaling({8, 1, 8}));
+    s.add(make_sphere(4), make_glass(1.5f, {0.1f, 0.5f, 1.0f}), translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
+    auto leaf = make_material({0.3f, 0.8f, 0.2f}, 0.6f);
+    leaf.alpha_cutoff = 0.5f;
+    leaf.base_color_tex = s.texture({2, 2, {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1}, {}});
+    const auto mesh = s.mesh(textured_quad());
+    const auto material = s.material(leaf);
+    const Affine at = translation({0.9f, 0.8f, 0.2f}) * kFacingZ * scaling(vec3(1.2f));
+    s.delta.set_instance(s.session.reserve_instance(),
+                         {mesh, material, {at, moving ? translation({0.3f, 0.1f, 0}) * at : at}, true});
+    s.add(make_quad(), make_emitter({20, 16, 10}), translation({0, 3, 0.5f}) * rotation_x(kPi) * scaling(vec3(0.6f)));
+    FogDesc fog{};
+    fog.density = 0.08f;
+    fog.height_falloff = 0.3f;
+    fog.scatter_albedo = vec3(0.9f);
+    fog.inscatter_radiance = {0.02f, 0.03f, 0.05f};
+    fog.anisotropy_g = 0.5f;
+    s.delta.set_fog(fog).set_environment_map(make_sky({}, 64, 32));
+    s.delta.set_camera({{0, 1.6f, 5}, {0, 0.7f, 0}, {0, 1, 0}, 40.0f});
+    return s.commit();
+}
+
+void test_everything() {
+    std::printf("everything at once\n");
+    for (bool moving : {false, true}) {
+        const Snapshot snapshot = everything(moving);
+        CHECK(features(*snapshot.state) == 31u);
+        const auto config = settings(80, 45, 32, 8);
+        check_parity(moving ? "moving" : "still", snapshot, config, 0.01);
+        for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+            auto split = config;
+            split.max_wave_rays = 10000;
+            CHECK(relative_l1(render(*backend, snapshot, split), render(*backend, snapshot, config)) < 1e-5);
+        }
+        auto profiled = config;
+        profiled.profile = true;
+        CHECK(relative_l1(render(*metal, snapshot, profiled), render(*metal, snapshot, config)) == 0.0);
+    }
+}
+
+void test_rejections() {
+    std::printf("rejections\n");
+    auto fast = settings(32, 32, 1, 2);
+    fast.mode = hal::RenderMode::kFast;
+    metal->upload_snapshot(everything(false));
+    hal::RenderOutput out;
+    CHECK(test::throws([&] { metal->render(fast, out); }));
+    CHECK(test::throws([&] { io::scene_json("x", *everything(false).state, fast, {}); }));
+
+    const auto rejects = [](auto edit) {
+        Stage s;
+        edit(s);
+        return test::throws([&] { s.commit(); });
+    };
+    CHECK(rejects([](Stage& s) {
+        auto m = make_material(vec3(1.0f));
+        m.base_color_tex = 0;
+        s.material(m);
+    }));
+    CHECK(rejects([](Stage& s) {
+        auto m = make_material(vec3(1.0f));
+        m.opacity = 1.5f;
+        s.material(m);
+    }));
+    CHECK(rejects([](Stage& s) { s.texture({2, 2, {1, 1, 1, 1}, {}}); }));
+    CHECK(rejects([](Stage& s) { s.delta.set_environment_map({1, 1, {NAN, 1, 1, 1}, {}}); }));
+    CHECK(rejects([](Stage& s) {
+        Mesh m = make_quad();
+        m.uvs = {{0, 0}};
+        s.mesh(m);
+    }));
+    for (auto edit : {+[](FogDesc& f) { f.density = -1; }, +[](FogDesc& f) { f.anisotropy_g = 1; },
+                      +[](FogDesc& f) { f.scatter_albedo = vec3(2.0f); }})
+        CHECK(rejects([&](Stage& s) {
+            FogDesc f{};
+            edit(f);
+            s.delta.set_fog(f);
+        }));
+}
+
+}  // namespace
+
+int main() {
+    metal = hal::make_metal_backend();
+    cpu = hal::make_cpu_backend();
+    test_texture_lookup();
+    test_refraction();
+    test_fog_arithmetic();
+    test_texture_render();
+    test_enclosure();
+    test_cutouts();
+    test_glass();
+    test_environment();
+    test_fog();
+    test_everything();
+    test_rejections();
+    return test::finish();
+}

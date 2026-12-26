@@ -46,6 +46,7 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.max_bounces = c.max_bounces;
     f.light_count = light_count;
     f.total_spp = c.spp;
+    f.environment_tex = state.environment_map ? static_cast<std::uint32_t>(state.textures.size()) : kNoTexture;
     return f;
 }
 

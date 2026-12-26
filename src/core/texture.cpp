@@ -1,0 +1,51 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+#include "core/scene.hpp"
+
+namespace sora::scene {
+
+std::vector<Texel> texels(const TextureDesc& texture) {
+    std::vector<Texel> out(std::size_t{texture.width} * texture.height);
+    if (!texture.linear.empty()) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const float* v = &texture.linear[i * 4];
+            out[i] = {{v[0], v[1], v[2]}, v[3]};
+        }
+        return out;
+    }
+    std::array<float, 256> decoded;
+    for (std::size_t i = 0; i < decoded.size(); ++i) {
+        const double v = static_cast<double>(i) / 255.0;
+        decoded[i] = static_cast<float>(v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+    }
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const std::uint8_t* v = &texture.srgb8[i * 4];
+        out[i] = {{decoded[v[0]], decoded[v[1]], decoded[v[2]]}, static_cast<float>(v[3]) / 255.0f};
+    }
+    return out;
+}
+
+TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width, std::uint32_t height) {
+    TextureDesc map{width, height, {}, {}};
+    map.linear.reserve(std::size_t{width} * height * 4);
+    const Vec3 sun = normalize(sky.sun_direction);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const Vec3 d = equirect_direction({(static_cast<float>(x) + 0.5f) / static_cast<float>(width),
+                                               1.0f - (static_cast<float>(y) + 0.5f) / static_cast<float>(height)});
+            Vec3 c = sky.ground;
+            if (d.y > 0.0f) {
+                const Vec3 clear = lerp(sky.horizon, sky.zenith, std::sqrt(d.y)) +
+                                   sky.sun_glow * std::pow(std::max(dot(d, sun), 0.0f), 64.0f);
+                const Vec3 cloudy = sky.zenith * ((1.0f + 2.0f * d.y) / 3.0f);
+                c = lerp(clear, cloudy, sky.overcast);
+            }
+            map.linear.insert(map.linear.end(), {c.x, c.y, c.z, 1.0f});
+        }
+    }
+    return map;
+}
+
+}  // namespace sora::scene
