@@ -54,40 +54,31 @@ static ChainPair fetch_history(constant FastParams& f, constant FastBindings& r,
                                bool specular) {
     device const History* history = specular ? r.previous_specular_history : r.previous_diffuse_history;
     const Footprint p = footprint(x, y);
+    const float unit = f.signal_scale / f.previous_signal_scale;
     ChainPair out = zero_pair();
-    metal::float3 a(0.0f), b(0.0f);
     float total = 0.0f, total_a = 0.0f, total_b = 0.0f;
-    bool smooth = taps == kAllTaps;
+    bool smooth = taps == kAllTaps && p.x0 > 0 && p.y0 > 0 && p.x0 + 2 < int(f.width) && p.y0 + 2 < int(f.height);
+    metal::float2 counts[4];
     for (u32 k = 0; k < 4u; ++k) {
+        counts[k] = 0.0f;
         if ((taps & (1u << k)) == 0u) continue;
         const float w = tap_weight(p, k);
         const u32 q = u32(tap(p, k).y) * f.width + u32(tap(p, k).x);
-        const History h = history[q];
         const HistoryCounts n = r.previous_counts[q];
-        const float count_a = float(specular ? n.specular_a : n.diffuse_a),
-                    count_b = float(specular ? n.specular_b : n.diffuse_b);
-        out.count_a += count_a * w;
-        out.count_b += count_b * w;
+        counts[k] = specular ? metal::float2(n.specular_a, n.specular_b) : metal::float2(n.diffuse_a, n.diffuse_b);
+        out.count_a += counts[k].x * w;
+        out.count_b += counts[k].y * w;
         total += w;
-        if (count_a > 0.0f) {
-            a += metal::float3(metal::half3(h.a)) * w;
-            total_a += w;
-        }
-        if (count_b > 0.0f) {
-            b += metal::float3(metal::half3(h.b)) * w;
-            total_b += w;
-        }
         smooth = smooth && r.previous_light[q].w > 0.0h;
     }
     if (total <= 0.0f) return out;
     out.count_a /= total;
     out.count_b /= total;
-    a /= f_max(total_a, 1e-6f);
-    b /= f_max(total_b, 1e-6f);
-    if (smooth && p.x0 > 0 && p.y0 > 0 && p.x0 + 2 < int(f.width) && p.y0 + 2 < int(f.height)) {
+    if (smooth) {
         const metal::float4 wx = spline(p.fx), wy = spline(p.fy);
         metal::float3 sum_a(0.0f), sum_b(0.0f);
-        float weights = 0.0f, least = 0.0f;
+        float weights = 0.0f;
+        half least = 0.0h;
         for (u32 j = 0; j < 4u; ++j)
             for (u32 i = 0; i < 4u; ++i) {
                 if ((i == 0u || i == 3u) && (j == 0u || j == 3u)) continue;
@@ -96,16 +87,33 @@ static ChainPair fetch_history(constant FastParams& f, constant FastBindings& r,
                 sum_a += metal::float3(metal::half3(h.a)) * w;
                 sum_b += metal::float3(metal::half3(h.b)) * w;
                 weights += w;
-                least = f_min(least, f_min(float(h.a.x), float(h.b.x)));  // is any of them kNoColor?
+                least = metal::min(least, metal::min(h.a.x, h.b.x));  // is any of them kNoColor?
             }
-        if (least >= 0.0f) {
-            a = metal::max(sum_a / weights, 0.0f);
-            b = metal::max(sum_b / weights, 0.0f);
+        if (least >= 0.0h) {
+            const metal::float3 a = metal::max(sum_a / weights, 0.0f) * unit, b = metal::max(sum_b / weights, 0.0f) * unit;
+            out.a = vec3(a.x, a.y, a.z);
+            out.b = vec3(b.x, b.y, b.z);
+            return out;
         }
     }
-    const float unit = f.signal_scale / f.previous_signal_scale;
-    out.a = vec3(a.x, a.y, a.z) * unit;
-    out.b = vec3(b.x, b.y, b.z) * unit;
+    metal::float3 a(0.0f), b(0.0f);
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((taps & (1u << k)) == 0u) continue;
+        const float w = tap_weight(p, k);
+        const History h = history[u32(tap(p, k).y) * f.width + u32(tap(p, k).x)];
+        if (counts[k].x > 0.0f) {
+            a += metal::float3(metal::half3(h.a)) * w;
+            total_a += w;
+        }
+        if (counts[k].y > 0.0f) {
+            b += metal::float3(metal::half3(h.b)) * w;
+            total_b += w;
+        }
+    }
+    a *= unit / f_max(total_a, 1e-6f);
+    b *= unit / f_max(total_b, 1e-6f);
+    out.a = vec3(a.x, a.y, a.z);
+    out.b = vec3(b.x, b.y, b.z);
     return out;
 }
 
@@ -285,6 +293,10 @@ static float curvature_at(constant FastParams& f, constant FastBindings& r, meta
         if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
         const SurfacePoint other = r.surfaces[u32(q.y) * f.width + u32(q.x)];
         if (other.instance != s.instance) continue;
+        if (other.shading_normal == s.shading_normal) {  // flat, as most surfaces are
+            count += 1.0f;
+            continue;
+        }
         const Vec3 dn = unpack_normal(other.shading_normal) - n, dx = view_position(f.camera, f, q, other.depth) - at;
         const float d2 = dot(dx, dx);
         if (dot(dn, dn) > 0.1f || d2 <= 0.0f) continue;  // a crease is not curvature
@@ -412,6 +424,21 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
 
 static float brightness(metal::half4 v) { return luminance(vec3(float(v.x), float(v.y), float(v.z))); }
 
+// The normal of a FilterGuide in half precision. A product of two of them would say nothing about small angles;
+// half their squared distance is one minus the cosine as well, and exact enough for the sharpest lobe.
+static metal::half3 filter_normal(u32 surface) {
+    const metal::half2 uv = metal::half2(half(int(surface & 0x7ffu) - 1023), half(int((surface >> 11) & 0x7ffu) - 1023)) *
+                            half(1.0f / 1023.0f);
+    metal::half3 n(uv, 1.0h - metal::abs(uv.x) - metal::abs(uv.y));
+    const half fold = metal::max(-n.z, 0.0h);
+    n.xy -= metal::select(metal::half2(-fold), metal::half2(fold), n.xy >= 0.0h);
+    return metal::normalize(n);
+}
+static float tilt(metal::half3 a, metal::half3 b) {
+    const metal::float3 d = metal::float3(a - b);
+    return 0.5f * metal::dot(d, d);
+}
+
 // The two chains give one difference per pixel; averaging its square over the neighbourhood makes a
 // usable variance out of it. That misses what is rare: now and then both chains of a pixel find the same
 // kind of bright path at once and agree on a wrong colour. So a pixel that is brighter than all but two
@@ -427,7 +454,9 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
     metal::float2 variance(0.0f), samples(1.0f);
     FilteredSignal out = r.signals[0][pixel];
     if (p.depth > 0.0f) {
-        const Vec3 n = surface_normal(p.surface), at = view_position(f.camera, f, metal::int2(g), p.depth);
+        const metal::half3 n = filter_normal(p.surface);
+        const ViewAlong along = view_along(f.camera, f, metal::int2(g), surface_normal(p.surface));
+        const float place = p.depth * along.centre, per_distance = 1.0f / (kPlaneTolerance * p.depth);
         const FilteredSignal c = out;
         const float diffuse = brightness(c.diffuse), specular = brightness(c.specular);
         Smallest3 diffuse_gaps = no_values(), specular_gaps = no_values();
@@ -441,9 +470,8 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
                 const u32 index = u32(q.y) * f.width + u32(q.x);
                 const FilterGuide other = r.guides[index];
                 if (other.depth <= 0.0f || !same_instance(other.surface, p.surface)) continue;
-                const float cosine = f_max(dot(n, surface_normal(other.surface)), 0.0f);
-                const float plane = f_abs(dot(n, view_position(f.camera, f, q, other.depth) - at));
-                const float w = f_exp(kNormalPower * (cosine - 1.0f) - plane / (kPlaneTolerance * p.depth));
+                const float plane = f_abs(distance_along(along, float(dx), float(dy), other.depth) - place);
+                const float w = f_exp(-kNormalPower * tilt(n, filter_normal(other.surface)) - plane * per_distance);
                 const metal::float4 noise = metal::float4(r.deviations[0][index]);
                 const metal::float2 count = noise.zw;
                 // The variance of one sample, from the pixels that have both chains.
@@ -494,7 +522,11 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         r.deviations[pass.source ^ 1u][pixel] = metal::half4(0.0h);
         return;
     }
-    const Vec3 n = surface_normal(p.surface), at = view_position(f.camera, f, metal::int2(g), p.depth);
+    const metal::half3 n = filter_normal(p.surface);
+    ViewAlong along = view_along(f.camera, f, metal::int2(g), surface_normal(p.surface));
+    along.right *= float(pass.step);
+    along.down *= float(pass.step);
+    const float place = p.depth * along.centre;
     const metal::float4 own = metal::float4(noise[pixel]);
     const metal::float2 vc = own.xy * own.xy;
     const float centre = 0.25f;
@@ -519,10 +551,9 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
             const FilteredSignal s = source[index];
             const metal::float4 there = metal::float4(noise[index]);
             const metal::float2 v = there.xy * there.xy;
-            const float cosine = f_max(dot(n, surface_normal(other.surface)), 0.0f);
-            const float plane = f_abs(dot(n, view_position(f.camera, f, q, other.depth) - at)) * per_distance;
+            const float plane = f_abs(distance_along(along, float(dx), float(dy), other.depth) - place) * per_distance;
             const metal::float2 geometry =
-                power * (cosine - 1.0f) - plane - metal::float2(0.0f, falloff * float(dx * dx + dy * dy));
+                -power * tilt(n, filter_normal(other.surface)) - plane - metal::float2(0.0f, falloff * float(dx * dx + dy * dy));
             // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
             // two pixels closer together stops at the first and averages the second away. One chain has
             // twice the variance of the mean; the noise of the pixels counts half each.
@@ -768,17 +799,20 @@ kernel void fast_mark_lights(constant FastParams& f [[buffer(kFastBufParams)]],
 static Vec3 emitted(Material m, bool front) { return front ? m.emission : vec3(0.0f); }
 
 static bool neighbours_differ(constant FastParams& f, constant FastBindings& r, metal::uint2 g, SurfacePoint s) {
-    const Vec3 at = view_position(f.camera, f, metal::int2(g), s.depth);
+    const Vec3 normal = unpack_normal(s.shading_normal);
+    const ViewAlong along = view_along(f.camera, f, metal::int2(g), unpack_normal(s.geometric_normal));
+    const float place = s.depth * along.centre;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
             const metal::int2 q = metal::int2(g) + metal::int2(dx, dy);
             if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
             const SurfacePoint other = r.surfaces[u32(q.y) * f.width + u32(q.x)];
             if (other.instance != s.instance) return true;
             if (s.depth <= 0.0f) continue;
-            if (dot(unpack_normal(other.shading_normal), unpack_normal(s.shading_normal)) < 0.9f) return true;
-            const Vec3 there = view_position(f.camera, f, q, other.depth);
-            if (!on_same_plane(at, unpack_normal(s.geometric_normal), there, s.depth, 0.02f)) return true;
+            if (other.shading_normal != s.shading_normal && dot(unpack_normal(other.shading_normal), normal) < 0.9f)
+                return true;
+            if (f_abs(distance_along(along, float(dx), float(dy), other.depth) - place) > 0.02f * s.depth) return true;
         }
     return false;
 }
