@@ -1,5 +1,6 @@
 // Test 3: Scene IR. A transform-only delta must move no vertex data and rebuild no BLAS, and the
-// incrementally updated backend must render exactly what a fresh one does.
+// incrementally updated backend must render exactly what a fresh one does. A camera-only delta must
+// not even rebuild the TLAS, unless a commit in between was never uploaded.
 #include "test_util.hpp"
 
 using namespace sora;
@@ -89,10 +90,62 @@ void backend_sync(const char* name) {
     CHECK(std::abs(after.stats.mean_luminance - 0.25) < 1e-5);
 }
 
+// Uploads only the last of `commits`, then checks the TLAS work and the image against a fresh backend.
+void check_upload(const char* name, const char* what, const std::vector<scene::SceneDelta>& commits,
+                  std::uint32_t tlas_builds) {
+    auto program = scene::make_builtin_scene("moving_shadow");
+    auto& session = program.session;
+    hal::RenderConfig config;
+    config.width = 64;
+    config.height = 36;
+    config.spp = 4;
+    hal::RenderOutput before, after, expected;
+    auto backend = hal::make_backend(name);
+    backend->upload_snapshot(session.current());
+    backend->render(config, before);
+
+    for (const auto& delta : commits) session.commit(delta);
+    const auto stats = backend->upload_snapshot(session.current());
+    backend->render(config, after);
+    std::printf("%-5s %s: %u TLAS\n", name, what, stats.tlas_builds);
+    CHECK(stats.tlas_builds == tlas_builds && stats.blas_builds == 0);
+    CHECK(stats.vertex_upload_bytes == 0 && stats.vertex_reupload_bytes == 0);
+
+    auto fresh = hal::make_backend(name);
+    CHECK(fresh->upload_snapshot(session.current()).tlas_builds == 1);
+    fresh->render(config, expected);
+    CHECK(difference(after, before) > 1e-3);
+    CHECK(difference(after, expected) < 1e-6);
+}
+
+void view_only_updates(const char* name) {
+    auto program = scene::make_builtin_scene("moving_shadow");
+    auto camera = program.session.current().state->camera;
+    camera.position.x += 0.5f;
+    const auto view = scene::SceneDelta().set_camera(camera);
+    const auto view_and_sky = scene::SceneDelta().set_camera(camera).set_environment(vec3(0.5f));
+    const auto move = program.evaluate(0.25f);
+    check_upload(name, "camera only", {view}, 0);
+    check_upload(name, "camera and environment", {view_and_sky}, 0);
+    check_upload(name, "unseen transform, then camera", {move, view}, 1);
+    check_upload(name, "unseen camera, then transform", {view, move}, 1);
+
+    // A clean commit of another session is not a view change, even with the next revision number.
+    auto backend = hal::make_backend(name);
+    backend->upload_snapshot(program.session.current());
+    auto other = scene::make_builtin_scene("moving_shadow");
+    const auto foreign = other.session.commit(view);
+    CHECK(foreign.revision == program.session.current().revision + 1 && foreign.dirty == DirtyBits::None);
+    CHECK(backend->upload_snapshot(foreign).tlas_builds == 1);
+    CHECK(backend->upload_snapshot(foreign).tlas_builds == 0);  // the very same state again
+}
+
 }  // namespace
 
 int main() {
     session_rules();
+    view_only_updates("cpu");
+    view_only_updates("metal");
     backend_sync("cpu");
     backend_sync("metal");
     return test::finish();

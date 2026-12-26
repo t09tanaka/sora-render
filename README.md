@@ -31,6 +31,10 @@ ctest --test-dir build --output-on-failure
 | `--width`, `--height`, `--spp` | default 1280 x 720, 16 samples per pixel |
 | `--max-bounces` | scattering events per path, default 8 |
 | `--out` | PNG, AgX tone-mapped |
+| `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
+| `--seed` | sampler seed, default 1 |
+| `--frame <k>`, `--frames <n>` | frames of an 8-frame camera track (seed + k); `--frames` adds `_0000` to file names |
+| `--export-scene-json` | scene, materials and camera track for other renderers |
 | `--diagnostics-json` | statistics file; the same JSON always goes to stdout |
 | `--shot-json` | overrides, see below. Values in this file win over the command line |
 
@@ -49,7 +53,8 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 ### Diagnostics
 
 - `total_ms` is backend setup (including shader compilation) + scene upload + `render_ms`; file
-  output is not included.
+  output is not included. With `--frames`, setup and the initial upload count towards the first
+  frame only.
 - `stage_ms.build` is wall-clock time for uploads and acceleration structures. The other Metal
   stages are GPU timestamps, so they include time taken by other processes sharing the GPU. On
   the CPU backend all stages are wall-clock.
@@ -58,6 +63,38 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 - `vertex_reupload_bytes` counts vertex data sent again for a mesh the backend already had. The
   CLI always applies `evaluate(time)` on top of the uploaded scene, so this is a live measurement.
 - NaN / Inf samples are excluded from the image and counted, never clamped away silently.
+
+## Benchmark against Blender Cycles
+
+```sh
+python3 scripts/bench_vs_blender.py --lock                       # once: golden + Cycles baseline
+python3 scripts/bench_vs_blender.py --label my_change --spp 64   # exit 0 only if quality holds
+```
+
+Needs numpy, Pillow and Blender (`--blender`, `$BLENDER` or `PATH`). Both renderers draw the same
+exported `multilight` scene, 8 frames at 1280 x 720, and both outputs go through the same AgX
+code. Every gate must pass against the golden reference; limits are relative to Cycles unless noted.
+
+| Gate | Limit |
+|---|---|
+| NaN, Inf, negative radiance, ray time mismatches | none |
+| PSNR over all frames / worst frame | -0.5 dB / -1 dB |
+| SSIM | -0.015, and at least 0.92 |
+| frame-to-frame change of the error, luma and per RGB channel: RMS / worst transition | x 1.15 / x 1.25 |
+| relative MSE of linear radiance: mean / worst frame | x 1.25 / x 1.5 |
+| mean radiance per RGB channel: sequence / worst frame | within 2% / 3% of the golden |
+| bias in each of four brightness bands | + 2 percentage points |
+| worst 64 x 64 tile, partial edge tiles included | -1 dB; same tile at most 3 dB worse |
+| detail (gradient residual) per tile | same tile at most 2 dB worse |
+
+`speedup_vs_blender` is a number only when `QUALITY_PASS` and `TIMING_VALID` both hold, and null
+otherwise; the unchecked quotient is then in `raw_speedup_unverified`. Timing is invalid when other
+processes load the machine or frame times jitter (max / median above 1.25). `--lock` refuses such
+timings, and any Cycles image that does not line up with the golden, and then leaves the previous
+lock untouched. `--allow-contended` locks a baseline that never yields an official speedup.
+
+Exit codes: `0` quality holds, `1` a gate failed, `2` the benchmark could not run. Results land in
+`bench/` (`history.jsonl`, `runs/<label>/`, `compare_<label>.jpg`).
 
 ## Design
 
@@ -79,7 +116,8 @@ tests/oracle/          Layer B: independent reference path tracer
   use `time[path_id]`. Shadow rays also store their `shutter_t`, and the shadow stage counts
   any disagreement.
 - **Incremental scenes.** `commit(SceneDelta)` returns an immutable snapshot. A transform-only
-  change re-sends no vertex data and rebuilds only the top-level acceleration structure.
+  change re-sends no vertex data and rebuilds only the top-level acceleration structure; a
+  camera-only change rebuilds nothing.
 - **Two layers of validation.** Layer A shares the maths with the GPU and catches porting and ABI
   errors. Layer B shares nothing: it is written from
   [docs/RENDERING_CONTRACT.md](docs/RENDERING_CONTRACT.md) and catches errors in the shared maths

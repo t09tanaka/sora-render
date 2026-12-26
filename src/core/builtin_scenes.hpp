@@ -14,6 +14,11 @@ std::vector<std::string_view> builtin_scene_names();
 // at t = 0; feed evaluate(t) back into commit() to move in time.
 Program make_builtin_scene(std::string_view name);
 
+// Benchmark camera track: a slow sideways dolly with a slight pan, centred on `base`.
+// Frame k of kTrackFrames; the target moves less than the eye, so the view also turns a little.
+inline constexpr std::uint32_t kTrackFrames = 8;
+Camera track_camera(const Camera& base, std::uint32_t frame);
+
 Mesh make_quad();                    // unit square in the xz plane, facing +y
 Mesh make_box();                     // unit cube centred on the origin, facing out
 Mesh make_sphere(int subdivisions);  // unit icosphere with smooth normals

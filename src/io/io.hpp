@@ -15,6 +15,14 @@ namespace sora::io {
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
                const std::vector<std::uint8_t>& rgba8);
 void write_text(const std::string& path, const std::string& text);
+// Scene-referred linear RGB as raw little-endian float32, width * height * 3 values, row 0 at the
+// top: numpy.fromfile(path, "<f4").reshape(height, width, 3). Creates missing parent directories.
+void write_hdr(const std::string& path, const std::vector<Vec3>& linear);
+// Everything another renderer needs to draw the same image: world geometry, materials, camera per
+// frame and film settings. Throws std::runtime_error for moving instances, degenerate cameras and
+// non-finite values.
+std::string scene_json(const std::string& scene, const scene::SceneState& state, const hal::RenderConfig& config,
+                       const std::vector<scene::Camera>& cameras);
 
 // Overrides read from a shot file; absent keys leave the defaults alone.
 struct Shot {
@@ -29,10 +37,11 @@ Shot load_shot(const std::string& path);
 struct RunInfo {
     std::string backend, scene;
     hal::RenderConfig config;
+    // Only the first frame of a run has setup and initial upload costs; zero for the others.
     hal::UploadStats initial_upload;  // scene as built
     hal::UploadStats frame_upload;    // after evaluate(time)
     double setup_ms = 0.0;            // backend creation, including shader compilation
-    double total_ms = 0.0;            // setup + upload + render, without file output
+    double total_ms = 0.0;            // this frame's setup + upload + render, without file output
 };
 std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats);
 

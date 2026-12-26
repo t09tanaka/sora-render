@@ -63,6 +63,11 @@ public:
     UploadStats upload_snapshot(const scene::Snapshot& snapshot) override {
         const auto start = Clock::now();
         UploadStats stats;
+        if (scene::only_view_changed(state_, snapshot)) {
+            state_ = snapshot.state;  // render() reads the camera and environment from here
+            stats.build_ms = ms_since(start);
+            return stats;
+        }
         const scene::SceneState& state = *snapshot.state;
         meshes_.resize(state.meshes.size());
         for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);

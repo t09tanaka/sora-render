@@ -137,7 +137,16 @@ struct Snapshot {
     std::shared_ptr<const SceneState> state;
     std::uint64_t revision = 0;
     DirtyBits dirty = DirtyBits::None;  // what the commit that produced this snapshot changed
+    std::shared_ptr<const SceneState> previous;  // the state that commit was applied to
 };
+
+// True when `next` draws the same geometry, materials and lights as the state a backend already
+// holds, so that at most the camera or environment moved. `dirty` only describes the last commit, so
+// that commit must have been applied to exactly the held state: not to a later one that was never
+// uploaded, and not to another session's.
+inline bool only_view_changed(const std::shared_ptr<const SceneState>& held, const Snapshot& next) {
+    return held && (next.state == held || (next.previous == held && next.dirty == DirtyBits::None));
+}
 
 class SceneSession {
 public:

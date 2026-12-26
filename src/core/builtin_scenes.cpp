@@ -7,6 +7,17 @@
 
 namespace sora::scene {
 
+Camera track_camera(const Camera& base, std::uint32_t frame) {
+    constexpr float kStep = 0.1f;    // world units per frame
+    constexpr float kFollow = 0.6f;  // fraction of the eye's motion that the target follows
+    const float offset = (static_cast<float>(frame) - 0.5f * static_cast<float>(kTrackFrames - 1)) * kStep;
+    const Vec3 right = normalize(cross(base.target - base.position, base.up));
+    Camera camera = base;
+    camera.position = base.position + right * offset;
+    camera.target = base.target + right * (offset * kFollow);
+    return camera;
+}
+
 Mesh make_quad() {
     return {{{-0.5f, 0, -0.5f}, {-0.5f, 0, 0.5f}, {0.5f, 0, 0.5f}, {0.5f, 0, -0.5f}},
             {},

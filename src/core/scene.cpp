@@ -219,7 +219,7 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
     }
 
     next_version_ = version;
-    current_ = {std::move(next), current_.revision + 1, dirty};
+    current_ = {std::move(next), current_.revision + 1, dirty, current_.state};
     return current_;
 }
 

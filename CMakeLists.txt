@@ -46,6 +46,7 @@ add_library(sora STATIC
   src/hal/cpu_ref/cpu_backend.cpp
   src/hal/metal/metal_backend.mm
   src/io/diagnostics.cpp
+  src/io/scene_export.cpp
   src/io/apple_io.mm
   ${shader_header})
 target_include_directories(sora PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)

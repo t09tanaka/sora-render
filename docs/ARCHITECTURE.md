@@ -1,106 +1,96 @@
-# 3者会議 最終設計書: `sora-render` アーキテクチャ完全仕様
+# `sora-render` アーキテクチャ設計書
 
-- **参加者**: Gemini（Gemini Pro / Carbon 相当・議長兼パネリスト） / Claude（`claude-opus-5-6` / `high`） / Codex（`gpt-6.3-astra` / `max`）
-- **形式**: 3 ラウンド全自動（ブラインド独立提案 → 相互クリティーク → 収束・反証条件）
-- **確定前提**: C++20 / MIT＋Apache-2.0 デュアルライセンス / **Blender 依存不要・Python 不要・フロントエンド（GUI/ビューポート）不要のヘッドレス・AI ネイティブ設計**
+`sora-render` の設計方針、採用した構成とその理由、ロードマップ、方針を見直す条件をまとめる。
+画像の厳密な定義は [RENDERING_CONTRACT.md](RENDERING_CONTRACT.md)、使い方は [README](../README.md) を参照。
 
----
-
-## 1. 最終結論（Executive Decision）
-
-**`sora-render` は、GUI・ビューポート・Blender Hydra・Vulkan RT・独自プログラミング言語（DSL）をすべて切り落とした「ヘッドレス・AI ネイティブ C++20 パストレーシングエンジン」として構築する。** コアは **v0.1 から固定容量 1M レイの Wavefront Path Tracing（SOA キュー＋フェーズ排他アリーナ、16GB 機 4K ピーク < 10 GiB）** を採用し、**BSDF・PDF・サンプリング・リザーバ更新・AgX は C++20 / MSL / CUDA 共通の「値渡し純粋数値ヘッダ（`include/sora/shared/*.h`）」で 1 ソース化**、レイ交差とバッファ参照だけを **Metal 3/4 と OptiX/CUDA の薄いネイティブ HAL** へ分離する。すべてのレイ（一次・交差・影・媒質）が `time[path_id]` を共有してシャッター時刻を厳密統一し、AI 自律開発の要として **「共有ヘッダ CPU 版（移植ミス検出）」＋「非共有・独立 CPU 参照 PT（物理的正しさの真のオラクル）」の 2 層検証ハーネス＋`--diagnostics-json`** を v0.1 から組み込む。
-
-- **合意度**: **全員一致（3 対 0）**（Wavefront＋SOA、共通純粋数値ヘッダ＋ネイティブ交差 HAL、Slang/Python/独自 DSL/Hydra/Vulkan の必須除外、`time[path_id]` 全レイ統一、2 層検証オラクル、細毛の時間再利用デフォルト OFF、ReSTIR/NRC の等時間ゲート採否の 7 大項目で完全一致）
-- **信頼度**: **非常に高**（Round 2 でモーションブラー時刻ズレ・自己参照オラクル・ReSTIR 可視性タイミング・NRC の z 検定矛盾など設計段階の致命的バグをすべて摘出・修正済み）
+- **言語とライセンス**: C++20、MIT / Apache-2.0 デュアルライセンス
+- **前提**: ヘッドレスかつ AI ネイティブ。エンジンは Blender・Python・GUI・ビューポートに依存しない
 
 ---
 
-## 2. 確定した 6 大設計仕様（着工レベル）
+## 1. 概要
 
-### ① GPU バックエンド＆シェーダー抽象化
-- **採用**: **薄いネイティブ HAL（Metal 3 ベースライン / Metal 4 拡張 ＋ OptiX / CUDA）＋ 単一ソース共有純粋数値ヘッダ `include/sora/shared/*.h`**
-  - 共有ヘッダは **値渡し（by-value）の純粋数値関数**（BSDF・PDF・MIS・乱数・リザーバ更新・AgX）に厳密限定し、ポインタ・バッファ参照・テクスチャサンプル・レイ交差は各バックエンドに書く。
-  - **Slang は v0.1 不採用**（Claude も Round 3 で撤回）。共有ヘッダのバックエンド別 `#ifdef` 分岐が 10% 超または GPU 時間が手書き比 1.15 倍超になった場合のみ再評価する。
-  - **Vulkan RT は v1.0 以降**へ除外し、Metal と CUDA/OptiX の 2 系統に集中する。
+`sora-render` は、GUI・ビューポート・Hydra・Vulkan RT・独自 DSL を持たないヘッドレスのパストレーシングエンジンである。
 
-### ② 積分器アーキテクチャ＆メモリ予算（16GB 機 4K 安全保証）
-- **採用**: **v0.1 から Wavefront Path Tracing（SOA キュー）＋ 固定容量バッチ（`MAX_WAVE_RAYS = 1,048,576`）**
-  - パイプライン段: `RayGen → Intersect → Medium → Shade（材質別） → Shadow → Accumulate / Compact`
-  - **時刻統一（必須不変条件）**: 全レイ（`RayItem`, `ShadowRayItem`, `MediumStep`）が `path_id` を保持し、**`PathTimeSOA`（`time[path_id]`）を交差・影・媒質評価のすべてで共有**する（動く羽根とその影が異なる時刻で評価されるバグを構造的に排除）。
-  - **16GB 機（Mac mini M6）のメモリ契約**:
-    - 一時キュー合計: **約 258 MiB 固定**（`ShadowRayItem` は FP32 RGB + `float shutter_t` 直持ちの 64B）
-    - **フェーズ排他アリーナ（約 1.50 GiB）**: BLAS ビルドスクラッチ / 一時キュー / OIDN ワークスペースをフェーズ排他でエイリアス再利用
-    - **合格条件**: 16GB M6 実機で 28 万本細毛＋4K レンダリング時のピーク **10 GiB 未満**（超過時は自動でストリップタイリングへフォールバック）
+- コアは v0.1 から、固定容量 1M レイの Wavefront Path Tracing（SOA キュー）とする。
+- BSDF・PDF・サンプリング・AgX は、C++20 / MSL / CUDA 共通の値渡し純粋数値ヘッダ（`include/sora/shared/*.h`）に 1 ソースで書く。レイ交差とバッファ参照だけを、Metal と OptiX / CUDA の薄いネイティブ HAL へ分離する。
+- すべてのレイ（一次・交差・影・媒質）が `time[path_id]` を共有し、シャッター時刻を統一する。
+- 共有ヘッダの CPU 版（移植ミスの検出）と、コードを共有しない独立 CPU 参照パストレーサー（物理的な正しさの基準）の 2 層で検証する。結果は `--diagnostics-json` で機械可読に出力する。
 
-### ③ Scene IR とヘッドレス AI ネイティブ制御インターフェース
-- **GUI・Hydra・独自 DSL・Python 常設を全カット**:
-  - 独自 DSL は AI の学習資産・LSP・デバッガがなく開発の泥沼になるため 3 者一致で却下。
-  - 制御入口は **C++20 型付き Scene API（`sora::scene`）＋ `evaluate(t) -> SceneDelta` 純関数契約 ＋ 軽量 CLI `sora-cli`（`shot.json` パラメータ微調整 ＋ バイナリ資産読込 ＋ `--diagnostics-json`）** に一本化する。
-  - ショットは普通の C++20 実行ファイル（常駐 GUI がないため `.dylib` ホットリロードも不要）とし、数値微調整だけ JSON Schema 検証済み `shot.json` へ逃がす。
-  - **Scene IR**: 世代付き `Handle<T>`、属性別 `DirtyBits`（`Topology / Points / Transform / Material / Visibility`）、`commit(SceneDelta) -> Snapshot`。変換のみ変更で頂点再転送 **0 byte**（TLAS のみ更新）、頂点変形は条件付き BLAS refit（劣化ガード：連続 16 回または bbox 1.35× で自動 rebuild）。
-  - **外部アセット**: オープン標準（**glTF 2.0 / `.sorageom` (`mmap`) / NanoVDB**、任意で OpenUSD / Alembic Reader）のみ。
+---
 
-### ④ ReSTIR DI / GI ＋ NRC ＋ 難所対策（厳密ルール）
-- **ReSTIR DI**: リザーバに `shutter_t` を保持。Temporal / Spatial 再利用で選択光源が入れ替わった後、**最終確定光源に対して現在点・現在時刻から遮蔽と霧透過率を必ず再評価**する。
-- **ReSTIR GI**: `sample_prim_id` + `sample_bary_uv` + `shutter_t` を保持し、初期実装では **二次面が静止した拡散面の場合に限定**して再接続する（濡れた路面の方向依存 `Lo` 破綻を防止）。
-- **細毛（28 万本）**: 1 ピクセルに複数本入るため、**毛の一次ヒットに対する時空間再利用は既定 OFF**。まず NEE + MIS / ライトツリーを基準とし、数値改善が実証された場合のみ解禁。
-- **水たまり鏡面反射・7.4Hz 羽ばたき**: 一次面と鏡面仮想の **2 系統 FP32 モーションベクター**を分離し、ID・法線・深度・粗さ・曲面曲率の不一致で履歴を即破棄。2〜5 キーフレーム適応モーションブラーで高速羽ばたきを追従。
-- **採否ゲート**: ReSTIR DI/GI および NRC は「常に ON」にせず、**ライトツリー＋MIS（素の PT）を基準に等時間 `relMSE` ＋ OIDN 後の時間チラつき**の両方で勝った構成だけ本番既定化する。
+## 2. 設計仕様
 
-### ⑤ AI エージェント協働に最適化された 2 層 QA ハーネス
-- **Layer A（移植パリティ検証）**: `include/sora/shared/*.h` をそのままコンパイルする CPU 実行バックエンド（`hal/cpu_ref/`）→ Metal / CUDA のコンパイラ差・ABI ずれ・原子競合を即検出。
-- **Layer B（真の物理オラクル）**: GPU と **コードを一切共有しない** 独立手書きの極小 CPU 参照パストレーサー（`tests/oracle/`）→ BSDF 数式ミス等の共通バグ（common-mode bug）を検出。
-- **判定基準の厳密分離**:
-  - **無偏機能（素の PT / MIS / Light Tree）**: Furnace Test（白色炉誤差 **≤ 0.5%**）、PDF 正規化、相反性、`NaN = 0`、独立参照との統計検定 **`|z| ≤ 3.5`**。
-  - **有偏機能（ReSTIR / NRC / OIDN）**: z 検定から外し、**等時間 `relMSE` / `FLIP` / バイアス上限 / 時間チラつき / 残像減衰**で判定。
-- **AI 向け診断出力**: すべての CLI 実行で `--diagnostics-json`（ステージ別 GPU 時間・ピーク VRAM・`NaN` 数・FLIP/PSNR・リザーバ棄却率）を機械可読出力し、失敗時は差分ヒートマップ PNG を自動生成。基準画像の AI による自動上書きは厳禁。
+### ① GPU バックエンドとシェーダー抽象化
 
-### ⑥ マイルストーン（v0.1 → v1.0）と最小依存
-- **依存方針**: コアは極小・MIT/Apache-2.0/BSD-3 のみ（`metal-cpp` / `yyjson` / `tinyexr` / `stb` / `nanovdb`、OIDN は CMake オプション）。OptiX SDK はリポジトリ同梱禁止。
+- **構成**: 薄いネイティブ HAL（Metal 3 を基準、Metal 4 は拡張。加えて OptiX / CUDA）と、単一ソースの共有純粋数値ヘッダ `include/sora/shared/*.h`。
+- 共有ヘッダは値渡しの純粋数値関数（BSDF・PDF・MIS・乱数・リザーバ更新・AgX）に限る。ポインタ・バッファ参照・テクスチャサンプル・レイ交差は各バックエンドに書く。
+- **Slang は採用しない**。再評価の条件は 4 節に示す。
+- **Vulkan RT は v1.0 以降**とし、Metal と CUDA / OptiX の 2 系統に集中する。
 
-| 版 | 必須完了条件（DoD） |
+### ② 積分器とメモリ予算
+
+- **構成**: Wavefront Path Tracing（SOA キュー）と固定容量バッチ（`kMaxWaveRays = 1,048,576`）。
+- パイプライン段: `RayGen → Intersect → Medium → Shade → Shadow → Accumulate`（`Medium` は v0.2 以降）。
+- **時刻統一（不変条件）**: 全レイが `path_id` を持ち、`time[path_id]` を交差・影・媒質評価のすべてで共有する。動く物体とその影が異なる時刻で評価される誤りを、構造として起こせなくする。
+- **メモリ予算の目標**: ユニファイドメモリ 16 GB の機種で、大量の曲線プリミティブを含む 4K レンダリングのピークを 10 GiB 未満に収める。
+  - 一時キューは固定容量とし、解像度に比例させない。設計上の合計は約 258 MiB（`ShadowRayItem` は `shutter_t` を直接持つ 64 バイト）。
+  - BLAS ビルドのスクラッチ・一時キュー・デノイザの作業領域は、同時に使わないフェーズの間で同じ領域（約 1.5 GiB のフェーズ排他アリーナ）を再利用する。
+  - 予算を超える場合はストリップ単位のタイリングへ切り替える。
+
+### ③ Scene IR と制御インターフェース
+
+- **制御入口**: 型付き C++20 Scene API（`sora::scene`）、純関数の契約 `evaluate(t) -> SceneDelta`、軽量 CLI `sora-cli`。ショットは普通の C++20 コードで書き、数値の微調整だけを `shot.json` に置く。
+- **独自 DSL を作らない理由**: LSP・デバッガ・学習資産がなく、保守の負担だけが増える。
+- **Scene IR**: 世代付き `Handle<T>`、属性別 `DirtyBits`（`Topology / Points / Transform / Material / Visibility`）、`commit(SceneDelta) -> Snapshot`。
+  - 変換だけの変更では、頂点を再転送せず TLAS だけを作り直す。
+  - カメラと環境光だけの変更では、TLAS も作り直さない。ただし、バックエンドに渡していない commit が間にあれば作り直す。
+  - 頂点変形は条件付きの BLAS refit とし、連続 16 回、またはバウンディングボックスが 1.35 倍を超えたら自動で再構築する（v0.2 以降。v0.1 は常に再構築）。
+- **外部アセット**（v0.2 以降）: glTF 2.0、`mmap` できるジオメトリ形式 `.sorageom`、NanoVDB。OpenUSD と Alembic の読み込みは任意とする。
+
+### ④ 時空間再利用とニューラルキャッシュ
+
+- **ReSTIR DI**: リザーバに `shutter_t` を保持する。再利用で選択光源が入れ替わった後は、確定した光源に対する遮蔽と透過率を、現在の点と時刻で必ず再評価する。
+- **ReSTIR GI**: プリミティブ ID・重心座標・`shutter_t` を保持する。初期実装は、二次面が静止した拡散面の場合に限って再接続する。
+- **細い曲線（毛など）**: 1 ピクセルに複数本が入るため、一次ヒットに対する時空間再利用は既定で無効とする。
+- **鏡面反射と高速な動き**: 一次面と鏡面の仮想像で、モーションベクターを分ける。ID・法線・深度・粗さ・曲率のどれかが一致しなければ履歴を破棄する。高速な動きは 2〜5 キーの適応モーションブラーで追う。
+- **採否ゲート**: ReSTIR DI / GI とニューラル放射輝度キャッシュ（NRC）は既定で有効にしない。ライトツリー＋MIS の素のパストレーシングを基準とし、等時間の `relMSE` とデノイズ後の時間チラつきの両方で勝った構成だけを既定にする。
+
+### ⑤ 検証ハーネス
+
+- **Layer A（移植パリティ）**: 共有ヘッダをそのままコンパイルする CPU バックエンド（`src/hal/cpu_ref/`）。コンパイラ差・ABI のずれ・原子操作の競合を検出する。
+- **Layer B（独立参照）**: GPU とコードを一切共有しない小さな CPU 参照パストレーサー（`tests/oracle/`）。BSDF の数式ミスなど、共有ヘッダ自体の誤りを検出する。
+- **判定基準の分離**:
+  - 無偏な機能（素のパストレーシング・MIS・ライトツリー）: Furnace Test（誤差 0.5% 以下）、PDF の正規化、相反性、`NaN = 0`、独立参照との統計検定（`|z| <= 3.5`）。
+  - 有偏な機能（ReSTIR・NRC・デノイザ）: 統計検定の対象から外し、等時間の `relMSE`・`FLIP`・バイアス上限・時間チラつき・残像で判定する。
+- **速度と品質の同時判定**: `scripts/bench_vs_blender.py` が、同じシーンを Blender Cycles と比べる。画面全体・最悪フレーム・最悪タイル・線形輝度の偏り・時間変化のすべてのゲートに合格し、かつ計測時にマシンが空いていた場合だけ、速度比を公式の値として記録する。
+- **診断出力**: `--diagnostics-json` は、ステージ別の時間・ピークメモリ・異常サンプル数・再構築回数を出力する。基準画像は自動では更新しない。
+
+### ⑥ 依存方針
+
+- コアの依存は最小限とし、MIT / Apache-2.0 / BSD-3 のものに限る。v0.1 は OS 標準のフレームワークだけを使う。今後の候補は `metal-cpp`・`yyjson`・`tinyexr`・`stb`・`nanovdb`。
+- デノイザ（OIDN）は CMake オプションとする。OptiX SDK はリポジトリに同梱しない。
+
+---
+
+## 3. ロードマップ
+
+| 版 | 完了条件 |
 |---|---|
-| **v0.1** | Metal 3 Wavefront（1M バッチ・SOA・時刻統一）、三角形・PBR・NEE+MIS・AgX、Scene IR 差分同期、**Layer A + Layer B（独立参照 PT）**、Furnace ≤ 0.5%、`NaN = 0`、`--diagnostics-json`、CUDA 共有ヘッダ compile-only CI |
-| **v0.2** | 毛（Chiang Hair BSDF）・水面・NanoVDB 動的霧・適応モーションブラー・DOF・OIDN。実ショット 1 本が **16GB M6 で < 10 GiB** 完走＋RTX 実機スモーク（交差・ABI・時刻照合） |
-| **v0.3** | ライトツリー基準 vs ReSTIR DI/GI の等時間比較（`relMSE`＋時間チラつき）で採否確定、二重 MV |
-| **v0.4** | CUDA / OptiX フル機能同等性（NRC 無効で Metal・OptiX・参照 PT が統計一致） |
-| **v1.0** | 4K 短編連番完走、NRC は等時間勝利時のみ既定有効、公開 OSS 品質保証完備 |
+| **v0.1** | Metal 3 Wavefront（1M バッチ・SOA・時刻統一）、三角形・PBR・NEE + MIS・AgX、Scene IR の差分同期、Layer A + Layer B、Furnace 0.5% 以下、`NaN = 0`、`--diagnostics-json`、共有ヘッダの CUDA compile-only CI |
+| **v0.2** | 毛の BSDF・水面・NanoVDB の動的な霧・適応モーションブラー・被写界深度・OIDN。毛と霧は Layer B にも実装する。ユニファイドメモリ 16 GB の機種で、ピーク 10 GiB 未満で実ショットを完走する。RTX 実機で交差・ABI・時刻照合のスモークテストを通す |
+| **v0.3** | ライトツリーを基準に、ReSTIR DI / GI の採否を等時間比較で決める。モーションベクターを 2 系統にする。動く物体と動く影のシーンをベンチマークに加えてから、時間再利用を導入する |
+| **v0.4** | CUDA / OptiX の機能を同等にする（NRC 無効で、Metal・OptiX・参照パストレーサーが統計的に一致） |
+| **v1.0** | 4K 連番の短編を完走する。NRC は等時間比較で勝った場合だけ既定で有効にする |
+
+RTX 実機のスモークテストを v0.2 に置くのは、コンパイル検査だけでは ABI の欠陥を見逃し、v0.4 まで待つと交差段の契約を変えにくくなるためである。
 
 ---
 
-## 3. 3 者の最終立場比較
+## 4. 方針を見直す条件
 
-| 観点 | Gemini | Claude | Codex (`gpt-6.3-astra`) |
-|---|---|---|---|
-| **GPU / シェーダー** | `shared/*.h`（C++/MSL/CUDA 値渡し純粋関数）＋ネイティブ交差 HAL | **Slang 案を撤回し** `shared/*.h`＋ネイティブ交差 HAL に合流 | `shared/*.h`＋ネイティブ交差 HAL（Slang は条件付き将来再評価） |
-| **制御フロントエンド** | C++20 API＋CLI＋`shot.json`（`.dylib` は任意） | **Python 案を撤回し** C++20 実行ファイル＋`shot.json`（`.dylib` 不要） | C++20 API＋CLI＋`shot.json`（Python・`.dylib` 不採用） |
-| **検証オラクル** | Layer A（共有 CPU）＋Layer B（非共有参照 PT）の 2 層化 | 同左（**毛・霧も独立参照 PT に含めるべき**と主張） | 同左（2 層化＋バイアスあり/なしの判定分離） |
-| **NVIDIA 実機時期** | v0.1 から CUDA compile-only CI、実機パリティは v0.4 | v0.1 compile-only CI、**v0.2 末尾で交差スモーク**、本格同等性は v0.4 | **v0.2 までの RTX 実機スモークを必須**（コンパイル検査では ABI 欠陥を見逃す） |
-
----
-
-## 4. 最後まで残った少数意見・リスク（Dissent）と反証条件
-
-1. **独立参照 PT（Layer B）の範囲（Claude の異論）**: Lambert・GGX・誘電体だけでなく、最もバグが潜みやすい **毛（Hair BSDF）と霧（Volume）も独立参照 PT に実装すべき** → **v0.2 で採用**する（v0.1 は三角形＋PBR＋エリアライト）。
-2. **NVIDIA 実機スモークの時期（Codex の異論）**: v0.4 まで待つと交差段の契約変更が手遅れになるため、**v0.2 末尾で RTX 実機 1 台の最小スモーク（三角形・曲線・動体交差＋ABI 照合）** を必須ゲートに入れる（Claude・Codex 2 対 1 で採用）。
-3. **主要な反証・切替条件**:
-   - **共有ヘッダ → Slang / 専用カーネル**: 共有ヘッダの `#ifdef` 分岐が 10% 超、または毛 BSDF の GPU 時間が手書き MSL 比 1.15 倍超なら、該当カーネル専用化または Slang を再評価。
-   - **C++ ショット記述 → Python バインディング**: 1 行変更から低解像度 1 枚出力まで **10 秒超** かつ主因がビルド時間なら、薄い C ABI（`sora_c.h`）上に `nanobind` を外付け。
-   - **ReSTIR / NRC → プレビュー専用または無効化**: ライトツリー＋MIS に対する等時間比較で `relMSE` と OIDN 後チラつきの両方に勝てなければ本番既定 OFF。
-
----
-
-## 5. ネクストアクション（v0.1 着工ステップ）
-
-1. **Step 1（v0.1 縦貫通プロトタイプ）**: `sora-render` に C++20 + Metal 3 Wavefront（1M バッチ・SOA・`time[path_id]` 統一）＋ `include/sora/shared/*.h` ＋ **Layer A（共有 CPU）＆ Layer B（独立参照 PT）** ＋ Furnace Test ＋ `cornell` / `multilight` シーン ＋ `--diagnostics-json` を一気に構築し、1 コマンドで全検証を通す。
-2. **Step 2（Day 1 共有ヘッダ検証）**: 毛 BSDF の最小プロトタイプを C++20 / MSL / CUDA の 3 コンパイラでビルド確認し、数値一致（`≤ 1e-4`）と ABI 一致をロックする。
-3. **Step 3（v0.2 メモリ契約検証）**: 16GB M6 実機で 28 万本曲線 BLAS ビルド＋OIDN 排他アリーナのピーク `< 10 GiB` を実測確認してから v0.2 本実装へ進む。
-
----
-
-## 6. 議論の推移（Round 1 → 2 → 3 要約）
-
-- **Round 1**: 3 者とも Wavefront＋SOA＋独自 Scene IR で一致したが、シェーダー言語（Claude=Slang / Gemini=共有ヘッダ / Codex=手動分離）、CPU 参照器のコード共有有無、Hydra の扱いで真っ向対立。
-- **Round 2**: Claude・Codex が Gemini のモーションブラー時刻ズレ・自己参照オラクル・ReSTIR 可視性タイミング・NRC の z 検定矛盾を撃破。Gemini・Codex が Claude の Slang 検証不足・独立リザーバ平均の数学的誤り・16GB メモリ予算欠落を撃破。ユーザー新方針（Blender 不要・Python 不要・フロントエンド不要）を受け、全員が Hydra・独自 DSL・GUI をカット。
-- **Round 3**: Claude が Slang と Python を撤回して共有ヘッダ＋C++20 実行ファイル案へ合流し、Codex も共有純粋数値ヘッダ＋v0.2 末尾 RTX スモークで収束。設計段階の矛盾ゼロで 3 者完全一致の最終仕様が確定した。
-
+| 現在の方針 | 見直す条件 | 切り替え先 |
+|---|---|---|
+| 共有ヘッダ | バックエンド別の `#ifdef` 分岐が 10% を超える、または GPU 時間が手書きカーネルの 1.15 倍を超える | 該当カーネルの専用化、または Slang の再評価 |
+| C++ でのショット記述 | 1 行の変更から低解像度の 1 枚を得るまでが 10 秒を超え、主な原因がビルド時間である | 薄い C ABI の上に外付けする Python バインディング |
+| ReSTIR / NRC の開発 | ライトツリー + MIS との等時間比較で、`relMSE` とデノイズ後のチラつきの両方に勝てない | プレビュー専用、または無効化 |

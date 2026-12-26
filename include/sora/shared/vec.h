@@ -28,6 +28,9 @@ SORA_HD Vec3 operator*(float s, Vec3 a) { return a * s; }
 SORA_HD Vec3 operator/(Vec3 a, float s) { return a * (1.0f / s); }
 SORA_HD Vec3 operator-(Vec3 a) { return vec3(-a.x, -a.y, -a.z); }
 
+// Element-wise float comparison: -0 equals 0, NaN equals nothing.
+SORA_HD bool operator==(Vec3 a, Vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
 SORA_HD float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 SORA_HD Vec3 cross(Vec3 a, Vec3 b) {
     return vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
@@ -44,6 +47,8 @@ struct Affine {
     Vec3 c0, c1, c2, t;
 };
 static_assert(sizeof(Affine) == 48, "Affine must match a packed 4x3 matrix");
+
+SORA_HD bool operator==(Affine a, Affine b) { return a.c0 == b.c0 && a.c1 == b.c1 && a.c2 == b.c2 && a.t == b.t; }
 
 SORA_HD Affine lerp(Affine a, Affine b, float t) {
     Affine r;
