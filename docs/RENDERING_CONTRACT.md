@@ -1,9 +1,9 @@
-# Rendering contract (v0.4)
+# Rendering contract (v0.5)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
 text, never against each other. The oracle covers opaque, untextured scenes in clear air; everything
-else (sections 3.1 to 3.3, 9 and environment maps) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
+else (sections 3.1 to 3.8, 9 and environment maps) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
 and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
 
 ## 1. Geometry
@@ -52,7 +52,7 @@ Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`. All 
   `G2 = 1 / (1 + Lambda(wo) + Lambda(wi))`.
 - `f = f_d + f_s`. With `specular = 0, metallic = 0` this is exactly Lambert.
 
-Single scattering only: no multiple-scattering compensation.
+Single scattering only, unless `multiscatter` (3.5) asks for more.
 
 ### 3.1 Textures
 
@@ -80,7 +80,66 @@ The part `transmission` of a surface is perfectly smooth glass, the rest is the 
 - Light loses `1 - exp(-absorption * distance)` on its way inside.
 - Radiance inside is given divided by `ior^2`, which leaves it unchanged by refraction. It makes no difference unless
   a camera or an emitter is inside.
-- Glass blocks shadow rays. Light through it is found by scattered rays, and small bright lamps behind it are noisy.
+- Glass blocks shadow rays, except for panes (3.8). Light through it is found by scattered rays, and small bright lamps
+  behind it are noisy.
+
+Sections 3.4 to 3.8 add to this. With the default of every parameter in them the image is the same, bit by bit.
+
+### 3.4 Normal maps
+
+`normal_tex` holds directions in tangent space, `n = 2 c - 1` for the colour `c`, read as linear data. `x` points where
+`u` grows, `y` where `v` grows (upwards in the image, the convention of OpenGL) and `z` along the shading normal of
+section 1; `x` and `y` are multiplied by `normal_strength`. `u` and `v` are made orthonormal around the normal, `u` first.
+
+- Triangles whose texture coordinates span no area keep the normal they have.
+- If the mirror direction of `wo` would point below `ng`, the normal is bent towards `ng` just as far as it takes for that
+  direction to be above it. Otherwise bumps turn black at grazing angles.
+- Light that reaches the surface only according to the mapped normal, or only according to `ng`, counts for nothing.
+
+### 3.5 Layers
+
+From the outside in. `c` is a cosine to the shading normal and `S(c) = (1 - c)^5`.
+
+- **Coat**, a film with an index of 1.5 on the share `clearcoat` of the surface: a GGX lobe of width
+  `max(clearcoat_roughness^2, 0.002)` with the Fresnel term `Fc(c) = clearcoat (0.04 + 0.96 S(c))`. Everything below it is
+  multiplied by `(1 - Fc(cos_o)) (1 - Fc(cos_i))`.
+- **Sheen**, the soft white rim of cloth and fur: `sheen 10 / pi r(cos_o) r(cos_i)` with `r(c) = (1 - c)^3`, which reflects
+  exactly the share `sheen r(cos_o)`. Everything below is multiplied by `(1 - sheen r(cos_o)) (1 - sheen r(cos_i))`.
+- **Specular**, as in section 3, with two changes. With `anisotropy`, the widths are `a / s` along `u` and `a s` along `v`
+  with `s = sqrt(1 - 0.9 anisotropy)`, which stretches highlights along `u`: hair and brush marks run along `v`. With
+  `multiscatter`, the lobe is multiplied by `1 + multiscatter F0 (1 - E) / E` (Turquin 2019), where `E` is the albedo of
+  the lobe for `F = 1` and `F0` its Fresnel term at `c = 1`. `E` is a fit for the smaller of the two widths, never below
+  the true value, so no light is invented. The factor depends on `wo`, so this lobe is not reciprocal.
+- **Diffuse**, as in section 3, see 3.6.
+
+### 3.6 Light below the surface
+
+The share `subsurface` of the diffuse light has the albedo `subsurface_color` instead of `base_color` and
+
+- with `thin = 1` (leaves, petals, paper) leaves on the other side, as a Lambertian lobe there;
+- with `thin = 0` (wax, skin) leaves on the same side with `1 / pi` replaced by `0.6 (3 - 2 cos_i) / pi`: flatter, with the
+  same albedo. This is an approximation of the look. Light does not move sideways and does not pass through the object.
+
+### 3.7 Rough glass
+
+With `transmission_roughness > 0`, the glass of 3.3 has GGX microfacets of width `max(transmission_roughness^2, 0.002)`
+(Walter et al. 2007). `roughness` stays that of the opaque part. Microfacets shadow each other with the height-correlated
+`G2` in reflection and with the product of both `G1` in transmission. Single scattering only: very rough white glass loses
+light. Light samples are taken on both sides. An index within 0.01 of one counts as smooth.
+
+### 3.8 Panes
+
+Smooth glass with `thin = 1` and without a normal map is a pane: a closed mesh with parallel faces. Shadow rays, those in
+fog included, go straight through it and are multiplied, at each of its faces, by `transmission`, `base_color` and one minus
+the Fresnel reflectance, and by the absorption along the refracted path inside. This is not a scattering event of section 6.
+
+- Paths still refract through panes. If one has done nothing else since it was scattered outside of glass, an emitter it
+  meets is weighed (MIS) against the light sample of that point, so nothing counts twice. All other paths through glass,
+  such as those reflected within the pane, have no such rival and count in full.
+- Refraction also moves light to the side by a part of the thickness, which shadow rays leave out. The error is of the
+  order of the thickness over the distance to the lamp. Do not set `thin` for lenses, balls or water: light that they
+  focus would be lost.
+- At the limit of section 6, paths that needed two more events for a pane are missing while the light sample is not.
 
 ## 4. Camera and film
 
@@ -117,7 +176,7 @@ stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
 
 ## 8. Fast mode
 
-`--mode fast` does not support textures, holes, glass, environment maps and fog yet, and refuses scenes that use them.
+`--mode fast` does not support textures, holes, glass, environment maps, fog and sections 3.4 to 3.8 yet, and refuses scenes that use them.
 It estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
 
@@ -171,4 +230,4 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   - from `inscatter_radiance`, the same from all directions, which stands for all other light, such as the sky and light
     scattered more than once.
 - Scattering in the fog counts as an event of section 6, after which the path ends. Light that reaches the fog through
-  glass is missing.
+  glass is missing, unless the glass is a pane (3.8).

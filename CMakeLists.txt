@@ -34,6 +34,7 @@ set(shared_headers  # dependency order
   include/sora/shared/sampling.h
   include/sora/shared/brdf.h
   include/sora/shared/surface.h
+  include/sora/shared/layers.h
   include/sora/shared/volume.h
   include/sora/shared/wave_types.h
   include/sora/shared/tonemap.h

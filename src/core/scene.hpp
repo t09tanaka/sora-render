@@ -59,6 +59,8 @@ struct TextureDesc {
     std::vector<std::uint8_t> srgb8;
 };
 std::vector<Texel> texels(const TextureDesc& texture);
+// Normal map of a surface whose height is the red channel, where one stands for `scale` texels. Repeats, like textures.
+TextureDesc normals_from_height(const TextureDesc& height, float scale);
 
 // Sky from closed formulas, as an environment map: a gradient with a glow around the sun, or, as `overcast` goes to
 // one, the CIE standard overcast sky, which is three times brighter at the zenith than at the horizon.

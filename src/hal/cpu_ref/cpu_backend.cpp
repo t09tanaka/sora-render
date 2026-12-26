@@ -183,6 +183,7 @@ private:
         radiance_.resize(capacity);
         bsdf_pdf_.resize(capacity);
         medium_.resize(capacity);
+        straight_.resize(capacity);
         hits_.resize(capacity);
         rays_[0].items.resize(capacity);
         rays_[1].items.resize(capacity);
@@ -236,6 +237,7 @@ private:
         radiance_[path] = vec3(0.0f);
         bsdf_pdf_[path] = 0.0f;
         medium_[path] = kNoMedium;
+        straight_[path] = kNoStraightWay;
         rays_[0].items[path] = {frame_.camera.position, 1e30f,
                                 camera_direction(frame_.camera, x, y, static_cast<float>(frame_.width),
                                                  static_cast<float>(frame_.height)),
@@ -252,6 +254,16 @@ private:
         if (mesh.uvs.empty()) return vec2(0.0f, 0.0f);
         return mesh.uvs[mesh.indices[primitive * 3]] * (1.0f - b1 - b2) + mesh.uvs[mesh.indices[primitive * 3 + 1]] * b1 +
                mesh.uvs[mesh.indices[primitive * 3 + 2]] * b2;
+    }
+
+    static Tangents triangle_tangents(const CpuMesh& mesh, std::uint32_t primitive, const Triangle& t) {
+        Vec2 a = vec2(0.0f, 0.0f), b = a;
+        if (!mesh.uvs.empty()) {
+            const Vec2 uv0 = mesh.uvs[mesh.indices[primitive * 3]];
+            a = mesh.uvs[mesh.indices[primitive * 3 + 1]] + uv0 * -1.0f;
+            b = mesh.uvs[mesh.indices[primitive * 3 + 2]] + uv0 * -1.0f;
+        }
+        return surface_tangents(t.v1 - t.v0, t.v2 - t.v0, a, b);
     }
 
     float surface_coverage(const Material& m, const CpuMesh& mesh, std::uint32_t primitive, float b1, float b2) const {
@@ -291,8 +303,8 @@ private:
         return {wave_pixel(w, path), wave_sample(w, path), segment};
     }
 
-    // Closest hit, or any hit when `any` is set, in the world at shutter time t.
-    HitItem closest(Vec3 origin, Vec3 direction, float t_max, float t, bool any, RayName name) const {
+    // Closest hit farther away than `from`, or any hit when `any` is set, in the world at shutter time t.
+    HitItem closest(Vec3 origin, Vec3 direction, float t_max, float t, bool any, RayName name, float from = 0.0f) const {
         HitItem hit{t_max, kNoHit, 0, 0.0f, 0.0f};
         tlas_.traverse(origin, direction, t_max, [&](std::uint32_t i, float& limit) {
             const scene::DrawInstance& in = instances_[i];
@@ -310,7 +322,7 @@ private:
                 const Triangle tri{mesh.positions[mesh.indices[p * 3]], mesh.positions[mesh.indices[p * 3 + 1]],
                                    mesh.positions[mesh.indices[p * 3 + 2]]};
                 float distance = local_limit, b1, b2;
-                if (!intersect(tri, o, d, distance, b1, b2)) return false;
+                if (!intersect(tri, o, d, distance, b1, b2) || distance < from) return false;
                 if (has(kFeatureCutouts) &&
                     hole_random(frame_.seed, name.pixel, name.sample, name.segment, i, p) >=
                         surface_coverage(materials_[in.material], mesh, p, b1, b2))
@@ -330,6 +342,28 @@ private:
     void trace(const WaveParams& w, std::uint32_t depth, const RayItem& ray, HitItem& hit) const {
         hit = closest(ray.origin, ray.direction, ray.t_max, time_[ray.path_id], false,
                       ray_name(w, ray.path_id, path_segment(depth)));
+    }
+
+    // Share of the light that arrives from the distance t_max, at shutter time t: all, nothing, or what panes let through.
+    Vec3 visibility(Vec3 origin, Vec3 direction, float t_max, float t, RayName name) const {
+        if (!has(kFeaturePanes))
+            return vec3(closest(origin, direction, t_max, t, true, name).instance == kNoHit ? 1.0f : 0.0f);
+        PaneCrossing c = begin_crossing();
+        float from = 0.0f;
+        for (std::uint32_t face = 0; face < kMaxPaneFaces; ++face) {
+            const HitItem hit = closest(origin, direction, t_max, t, false, name, from);
+            if (hit.instance == kNoHit) return end_crossing(c);
+            const scene::DrawInstance& in = instances_[hit.instance];
+            Material m = materials_[in.material];
+            if (!is_pane(m)) break;
+            if (has(kFeatureTextures)) m = textured(m, surface_uv(meshes_[in.mesh], hit.primitive, hit.b1, hit.b2));
+            const Triangle tri = world_triangle(in, hit.primitive, lerp(in.transform.open, in.transform.close, t));
+            const float cosine = -dot(normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)), direction);
+            c = cross_face(c, m, hit.distance, f_abs(cosine), cosine > 0.0f);
+            if (is_black(c.transmittance)) break;
+            from = behind_hole(hit.distance);
+        }
+        return vec3(0.0f);
     }
 
     // A point chosen on one of the lights, at shutter time t.
@@ -402,7 +436,7 @@ private:
         if (is_black(light_in)) return vec3(0.0f);
         medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
         const RayName name = ray_name(w, path, fog_segment(depth, k));
-        return closest(point, wi, distance, t, true, name).instance == kNoHit ? light_in : vec3(0.0f);
+        return light_in * visibility(point, wi, distance, t, name);
     }
 
     Triangle world_triangle(const scene::DrawInstance& in, std::uint32_t primitive, const Affine& m) const {
@@ -444,14 +478,20 @@ private:
             ns = normalize(transform_normal(m, n));
         }
         const Vec3 wo = -ray.direction;
-        const SurfaceNormals normals = orient_normals(ng, ns, wo);
+        SurfaceNormals normals = orient_normals(ng, ns, wo);
+        const Tangents tangents = triangle_tangents(mesh, hit.primitive, tri);
+        if (has(kFeatureNormalMaps) && material.normal_tex != kNoTexture)
+            normals.shading = mapped_normal(
+                normals.geometric, normals.shading, wo, tangents,
+                sample_texture(material.normal_tex, surface_uv(mesh, hit.primitive, hit.b1, hit.b2), false).color,
+                material.normal_strength);
 
         if (normals.front && in.first_light != kNoLight) {
             float weight = 1.0f;
             if (depth > 0) {
                 const float pick = lights_[in.first_light + hit.primitive].pick_pdf;
-                const float light_pdf =
-                    area_to_solid_angle(pick * 2.0f / double_area, hit.distance * hit.distance, dot(ng, wo));
+                const float distance = hit.distance + f_max(straight_[path], 0.0f);
+                const float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
                 weight = mis_power(bsdf_pdf_[path], light_pdf);
             }
             radiance_[path] = radiance_[path] + throughput * material.emission * weight;
@@ -459,35 +499,55 @@ private:
         if (depth >= frame_.max_bounces) return;
 
         const std::uint32_t dim = kDimBounce + depth * kDimsPerBounce;
-        const Frame frame = make_frame(normals.shading);
+        const bool whole_surface = has(kFeatureLayers | kFeatureRoughGlass);
+        const Frame frame =
+            material.anisotropy > 0.0f ? surface_frame(normals.shading, tangents) : make_frame(normals.shading);
         const Vec3 wo_local = to_local(frame, wo);
         const Vec3 origin = offset_origin(position, normals.geometric);
+        const float eta = normals.front ? 1.0f / material.ior : material.ior;
+        // Where a path is on the other side of the surface.
+        const Vec3 origin_behind = offset_origin(position, -normals.geometric);
+        const std::uint32_t medium = medium_[path];
+        const std::uint32_t medium_behind =
+            material.transmission > 0.0f ? (normals.front ? in.material : kNoMedium) : medium;
 
         if (frame_.light_count > 0) {
             const Sample2 u = random(w, path, dim + kDimLight);
             const LightPoint light = sample_light(u, t);
-            const Vec3 to_light = light.position - origin;
+            const bool behind =
+                whole_surface && crosses(material) && dot(normals.geometric, light.position - position) < 0.0f;
+            const Vec3 start = behind ? origin_behind : origin;
+            const Vec3 to_light = light.position - start;
             const float distance = length(to_light);
             const Vec3 wi = to_light / distance;
             const Vec3 wi_local = to_local(frame, wi);
             const float light_pdf =
                 area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
                                     -dot(light.normal, wi));
-            if (light_pdf > 0.0f && wi_local.z > 0.0f && dot(normals.geometric, wi) > 0.0f) {
-                BrdfEval e = eval_brdf(material, wo_local, wi_local);
-                if (has(kFeatureGlass)) {
-                    e.f = e.f * (1.0f - material.transmission);
-                    e.pdf *= 1.0f - material.transmission;
+            const float side = behind ? -1.0f : 1.0f;
+            if (light_pdf > 0.0f && side * wi_local.z > 0.0f && side * dot(normals.geometric, wi) > 0.0f) {
+                Vec3 contribution;
+                if (whole_surface) {
+                    const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
+                    contribution = throughput * e.value * light_emission(light.item, light.barycentrics) *
+                                   (mis_power(light_pdf, e.pdf) / light_pdf);
+                } else {
+                    BrdfEval e = eval_brdf(material, wo_local, wi_local);
+                    if (has(kFeatureGlass)) {
+                        e.f = e.f * (1.0f - material.transmission);
+                        e.pdf *= 1.0f - material.transmission;
+                    }
+                    const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
+                    contribution = throughput * e.f * light_emission(light.item, light.barycentrics) * weight;
                 }
-                const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
-                Vec3 contribution = throughput * e.f * light_emission(light.item, light.barycentrics) * weight;
-                if (has(kFeatureGlass) && medium_[path] != kNoMedium)
-                    contribution = contribution * absorb(materials_[medium_[path]].absorption, distance);
+                const std::uint32_t through = behind ? medium_behind : medium;
+                if (has(kFeatureGlass) && through != kNoMedium)
+                    contribution = contribution * absorb(materials_[through].absorption, distance);
                 else if (has(kFeatureFog))
-                    contribution = contribution * fog_transmittance(fog_, origin, wi, distance);
+                    contribution = contribution * fog_transmittance(fog_, start, wi, distance);
                 if (!is_black(contribution)) {
                     ShadowRayItem s;
-                    s.origin = origin;
+                    s.origin = start;
                     s.t_max = distance;
                     s.direction = wi;
                     s.shutter_t = t;
@@ -500,18 +560,35 @@ private:
 
         Sample2 lobe = random(w, path, dim + kDimLobeAndRoulette);
         Vec3 wi, next_origin = origin;
-        float pdf;
-        if (has(kFeatureGlass) && lobe.x < material.transmission) {
+        float pdf, way = kNoStraightWay;
+        if (has(kFeatureGlass) && lobe.x < material.transmission && !rough_glass(material)) {
             const GlassSample s =
-                sample_glass(normals.geometric, normals.shading, wo, normals.front ? 1.0f / material.ior : material.ior,
-                             lobe.x / material.transmission);
+                sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
             wi = s.wi;
             pdf = kDeltaPdf;
             if (s.refracted) {
                 throughput = throughput * material.base_color;
-                next_origin = offset_origin(position, -normals.geometric);
-                medium_[path] = normals.front ? in.material : kNoMedium;
+                next_origin = origin_behind;
+                medium_[path] = medium_behind;
+                if (straight_[path] >= 0.0f && is_pane(material)) {
+                    pdf = bsdf_pdf_[path];
+                    way = straight_[path] + hit.distance;
+                }
             }
+        } else if (whole_surface) {
+            const BrdfSample s = sample_surface(material, wo_local, eta, lobe.x, random(w, path, dim + kDimBsdf));
+            if (s.pdf <= 0.0f) return;
+            wi = to_world(frame, s.wi);
+            const bool behind = s.wi.z < 0.0f;
+            const float height = dot(normals.geometric, wi);
+            if (behind ? height >= 0.0f : height <= 0.0f) return;
+            throughput = throughput * s.weight;
+            pdf = s.pdf;
+            if (behind) {
+                next_origin = origin_behind;
+                medium_[path] = medium_behind;
+            }
+            if (medium_[path] == kNoMedium) way = 0.0f;
         } else {
             if (has(kFeatureGlass)) lobe.x = (lobe.x - material.transmission) / (1.0f - material.transmission);
             const BrdfSample s = sample_brdf(material, wo_local, lobe.x, random(w, path, dim + kDimBsdf));
@@ -520,19 +597,21 @@ private:
             if (dot(normals.geometric, wi) <= 0.0f) return;
             throughput = throughput * s.weight;
             pdf = has(kFeatureGlass) ? s.pdf * (1.0f - material.transmission) : s.pdf;
+            if (medium == kNoMedium) way = 0.0f;
         }
         const float survival = roulette_survival(throughput, depth);
         if (is_black(throughput) || lobe.y >= survival) return;
         throughput_[path] = throughput / survival;
         bsdf_pdf_[path] = pdf;
+        straight_[path] = way;
         next.push({next_origin, 1e30f, wi, path});
     }
 
     void shadow(const WaveParams& w, std::uint32_t depth, const ShadowRayItem& s) {
         if (s.shutter_t != time_[s.path_id]) time_mismatch_.fetch_add(1, std::memory_order_relaxed);
         const RayName name = ray_name(w, s.path_id, light_segment(depth));
-        if (closest(s.origin, s.direction, s.t_max, s.shutter_t, true, name).instance == kNoHit)
-            radiance_[s.path_id] = radiance_[s.path_id] + s.radiance;
+        radiance_[s.path_id] =
+            radiance_[s.path_id] + s.radiance * visibility(s.origin, s.direction, s.t_max, s.shutter_t, name);
     }
 
     void accumulate(const WaveParams& w, std::uint32_t local_pixel, PixelArray<Vec3>& film) {
@@ -565,6 +644,7 @@ private:
     std::vector<Vec3> throughput_, radiance_;
     std::vector<float> bsdf_pdf_;
     std::vector<std::uint32_t> medium_;  // the glass a path is in, by its material, or kNoMedium
+    std::vector<float> straight_;        // how far a path has gone straight on through panes, see layers.h
     std::atomic<std::uint32_t> medium_shadow_rays_{0};
     std::vector<HitItem> hits_;
     Queue<RayItem> rays_[2];

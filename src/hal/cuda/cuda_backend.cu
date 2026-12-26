@@ -90,8 +90,8 @@ public:
         validate(c);
         if (!geometry_.state) throw std::logic_error("render() called before upload_snapshot()");
         if (scene::features(*geometry_.state) != 0)
-            throw std::invalid_argument("the cuda backend does not support textures, holes, glass, environment maps "
-                                        "or fog");
+            throw std::invalid_argument("the cuda backend does not support textures, holes, glass, environment maps, "
+                                        "fog or layered materials");
         const auto start = std::chrono::steady_clock::now();
         const u32 n = c.width * c.height;
         out = {};

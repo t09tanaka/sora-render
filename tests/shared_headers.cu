@@ -25,6 +25,16 @@ __attribute__((device)) float use_cinema_headers(sora::Material m, sora::Fog fog
            sora::absorb(m.absorption, s.distance).x;
 }
 
+__attribute__((device)) float use_layers(sora::Material m, sora::Vec3 wo, sora::Vec2 uv, sora::u32 i) {
+    const sora::Sample2 u = sora::sample_2d(sora::kSamplerSobol, 1u, i, i, 0u);
+    const sora::Vec3 n = sora::vec3(0.0f, 0.0f, 1.0f);
+    const sora::Tangents t = sora::surface_tangents(wo, n, uv, uv * 2.0f);
+    const sora::Frame f = sora::surface_frame(sora::mapped_normal(n, n, wo, t, wo, m.normal_strength), t);
+    const sora::BrdfSample s = sora::sample_surface(m, sora::to_local(f, wo), 1.0f / m.ior, u.x, u);
+    const sora::PaneCrossing c = sora::cross_face(sora::begin_crossing(), m, 1.0f, u.y, sora::crosses(m));
+    return s.pdf + sora::luminance(s.weight * sora::end_crossing(c));
+}
+
 __attribute__((device)) float use_fast_headers(sora::ShadingPoint x, sora::LightTriangle light, sora::u32 i) {
     const sora::Sample2 u = sora::sample_2d_chain(1u, i, i, sora::regular_sample(i, 0u), 1u, 0u);
     const sora::LightContribution c = sora::light_contribution(x, light, u.x, u.y, 32.0f);

@@ -53,7 +53,7 @@ public:
             if (config.mode == RenderMode::kFast) {
                 if (features != 0)
                     throw std::invalid_argument("the fast mode does not support textures, holes, glass, environment "
-                                                "maps and fog yet; use the path tracing mode");
+                                                "maps, fog and layered materials yet; use the path tracing mode");
                 fast_.prepare(scene_.moving());
             } else {
                 pipelines_ = compile(scene_.moving(), features);
@@ -125,6 +125,9 @@ private:
         const std::size_t media = (features_ & kFeatureGlass) || (features_ & kFeatureFog) ? capacity_ : 1;
         if (!medium_ || medium_.length < media * sizeof(std::uint32_t))
             medium_ = context_.buffer(media * sizeof(std::uint32_t), gpu_only);
+        const std::size_t straight = (features_ & kFeaturePanes) ? capacity_ : 1;
+        if (!straight_ || straight_.length < straight * sizeof(float))
+            straight_ = context_.buffer(straight * sizeof(float), gpu_only);
         if (pixels > film_pixels_) {
             film_ = context_.buffer(pixels * sizeof(Vec3), gpu_only);
             film_pixels_ = pixels;
@@ -202,6 +205,7 @@ private:
         [e setBuffer:scene_.textures offset:0 atIndex:kBufTextures];
         [e setBytes:&scene_.state()->fog length:sizeof(Fog) atIndex:kBufFog];
         [e setBuffer:medium_ offset:0 atIndex:kBufMedium];
+        [e setBuffer:straight_ offset:0 atIndex:kBufStraight];
         [e setThreadgroupMemoryLength:16 atIndex:0];  // two counters each, for the two queues shade() fills
         [e setThreadgroupMemoryLength:16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
@@ -277,7 +281,7 @@ private:
     std::map<std::pair<bool, std::uint32_t>, Pipelines> compiled_;  // by that and the features of the scene
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
-    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, rays_[2], hits_, shadows_, queues_, film_;
+    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, rays_[2], hits_, shadows_, queues_, film_;
     Batch batches_[2];
 
     // Of the frame being encoded.
