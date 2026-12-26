@@ -3,7 +3,8 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.4.** Triangles, a PBR material (Lambert + GGX) with textures, cutouts and smooth glass, area
+**Status: v0.4**, with the layered materials of v0.5. Triangles, a PBR material (Lambert + GGX) with textures,
+normal maps, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
 lights, environment maps, fog, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
 two integrators:
 
@@ -42,7 +43,7 @@ compiler, pkg-config, libpng and json-c.
 ./build/sora-cli --scene cornell --backend metal --width 1280 --height 720 --spp 64 \
   --out out/cornell.png --diagnostics-json out/cornell.json
 
-# a wet street at night: textures, glass, leaves with cutouts, an environment map and fog (--mode pt only)
+# a wet street at night: textures, glass, leaves that let light through, normal maps, wet coats and fog (--mode pt only)
 ./build/sora-cli --scene cinema_rain --mode pt --spp 64 --out out/cinema_rain.png
 
 # a scene of your own
@@ -254,12 +255,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 
 ### Known limits in v0.4
 
-- Glass is smooth: "rough dielectric" means an opaque diffuse base under a dielectric GGX coat.
+- Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
   have been checked for syntax and run on a CPU only, so their speed is not known. Like the fast mode, the backend
-  refuses textures, cutouts, glass, environment maps and fog.
+  refuses textures, cutouts, glass, environment maps, fog and layered materials.
 - `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
-- GGX is single-scattering, so rough metals lose some energy.
+- GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly.
 - Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights

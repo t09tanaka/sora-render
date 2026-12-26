@@ -1,5 +1,5 @@
 // A narrow street on a rainy night: street lamps in fog, wet cobbles with puddles, a lit shop behind glass, a tree with
-// leaves cut out of their cards, and brick walls. All images are computed here.
+// leaves cut out of their cards that glow in the light behind them, and brick walls. All images are computed here.
 #include <algorithm>
 #include <cmath>
 
@@ -77,6 +77,14 @@ Texel street_roughness(float u, float v) {
     return {vec3(f_lerp(wet, 0.05f, puddle(u, v))), 1.0f};
 }
 
+// Heights, where one is the top of a stone. The water lies flat over whatever is below it.
+Texel street_height(float u, float v) {
+    const Block b = block_at(u, v, kStones, kStones, 1.0f, 11);
+    const float dome = smooth(0.0f, 0.30f, b.edge) * (0.8f + 0.2f * b.shade);
+    const float grain = 0.10f * noise(u * 256, v * 256, 256, 13) + 0.12f * noise(u * 120, v * 120, 120, 14);
+    return {vec3(f_lerp(dome + grain, 0.9f, puddle(u, v))), 1.0f};
+}
+
 Texel brick_color(float u, float v) {
     const Block b = block_at(u, v, 8, 24, 3.0f, 21);
     const Vec3 clay = lerp(vec3(0.20f, 0.060f, 0.036f), vec3(0.36f, 0.135f, 0.08f), b.shade);
@@ -86,6 +94,12 @@ Texel brick_color(float u, float v) {
 Texel brick_roughness(float u, float v) {
     const Block b = block_at(u, v, 8, 24, 3.0f, 21);
     return {vec3(f_lerp(0.9f, 0.38f + 0.3f * b.shade, smooth(0.05f, 0.12f, b.edge))), 1.0f};
+}
+
+Texel brick_height(float u, float v) {
+    const Block b = block_at(u, v, 8, 24, 3.0f, 21);
+    const float face = smooth(0.03f, 0.14f, b.edge) * (0.85f + 0.15f * b.shade);
+    return {vec3(face + 0.16f * noise(u * 96, v * 96, 96, 23) + 0.10f * noise(u * 192, v * 192, 192, 24)), 1.0f};
 }
 
 Texel checker(float u, float v) {
@@ -161,15 +175,22 @@ Program make_cinema_rain() {
         for (Vec2& uv : m.uvs) uv = uv * (1.0f / tile);
         b.instance(b.mesh(std::move(m)), material, translation((low + high) * 0.5f));
     };
-    const auto textured = [&](TextureDesc color, TextureDesc roughness) {
+    // `relief` is the height of the bumps in metres on an image that covers `tile` metres. `film` is the water on it.
+    const auto textured = [&](TextureDesc color, TextureDesc roughness, const TextureDesc& height, float relief,
+                              float tile, float film) {
         MaterialDesc m = make_material(vec3(1.0f), 1.0f);
+        m.normal_tex = b.texture(normals_from_height(height, relief / tile * static_cast<float>(height.width)));
+        m.clearcoat = film;
+        m.clearcoat_roughness = 0.12f;
         m.base_color_tex = b.texture(std::move(color));
         m.roughness_tex = b.texture(std::move(roughness));
         return b.material(m);
     };
 
-    const auto street = textured(paint(2048, 2048, street_color), paint(1024, 1024, street_roughness));
-    const auto brick = textured(paint(768, 768, brick_color), paint(384, 384, brick_roughness));
+    const auto street = textured(paint(2048, 2048, street_color), paint(1024, 1024, street_roughness),
+                                 paint(2048, 2048, street_height), 0.012f, kStreetTile, 0.6f);
+    const auto brick = textured(paint(768, 768, brick_color), paint(384, 384, brick_roughness),
+                                paint(768, 768, brick_height), 0.007f, kBrickTile, 0.25f);
     MaterialDesc tile_values = make_material(vec3(1.0f), 0.12f);
     tile_values.base_color_tex = b.texture(paint(64, 64, checker));
     const auto tiles = b.material(tile_values);
@@ -186,7 +207,9 @@ Program make_cinema_rain() {
     block({kWall - 0.3f, 0, -18}, {kWall, 9, kFar}, brick, kBrickTile);
     block({kWall - 0.3f, kLintel, kFar}, {kWall, 9, kNear}, brick, kBrickTile);
     block({kWall - 0.3f, 0, kFar}, {kWall + 0.02f, kSill, kNear}, tiles, 0.3f);
-    block({kWall - 0.16f, kSill, kFar}, {kWall - 0.14f, kLintel, kNear}, b.material(make_glass(1.5f, {0.6f, 0.15f, 0.35f})));
+    MaterialDesc window = make_glass(1.5f, {0.6f, 0.15f, 0.35f});
+    window.thin = 1;  // the lamps in the shop shine through it
+    block({kWall - 0.16f, kSill, kFar}, {kWall - 0.14f, kLintel, kNear}, b.material(window));
     for (float z : {kNear - 0.05f, -1.7f, kFar + 0.05f})
         block({kWall - 0.2f, kSill, z - 0.05f}, {kWall + 0.03f, kLintel, z + 0.05f}, frame);
     block({kWall - 0.2f, kSill - 0.04f, kFar}, {kWall + 0.12f, kSill + 0.04f, kNear}, frame);
@@ -200,8 +223,10 @@ Program make_cinema_rain() {
     const Affine down = rotation_x(kPi);
     b.instance(quad, b.material(make_emitter(vec3(1.0f, 0.70f, 0.40f) * 9.0f)),
                translation({-4.0f, 2.98f, -1.7f}) * down * scaling({1.6f, 1, 3.2f}));
+    MaterialDesc brass = make_material({0.85f, 0.60f, 0.15f}, 0.25f, 1.0f);
+    brass.multiscatter = 1.0f;
     const std::array<Handle<MaterialDesc>, 5> goods = {
-        b.material(make_material({0.70f, 0.10f, 0.06f}, 0.3f)), b.material(make_material({0.85f, 0.60f, 0.15f}, 0.25f, 1.0f)),
+        b.material(make_material({0.70f, 0.10f, 0.06f}, 0.3f)), b.material(brass),
         b.material(make_material({0.10f, 0.32f, 0.42f}, 0.35f)), b.material(make_material({0.80f, 0.74f, 0.60f}, 0.5f)),
         b.material(make_glass(1.5f, {0.4f, 2.5f, 4.0f}))};
     for (int shelf = 0; shelf < 3; ++shelf) {
@@ -248,6 +273,11 @@ Program make_cinema_rain() {
     MaterialDesc leaves = make_material(vec3(1.0f), 0.35f);
     leaves.base_color_tex = b.texture(paint(64, 96, leaf));
     leaves.alpha_cutoff = 0.5f;
+    leaves.thin = 1;
+    leaves.subsurface = 0.45f;
+    leaves.subsurface_color = {0.30f, 0.42f, 0.06f};
+    leaves.clearcoat = 0.5f;  // wet
+    leaves.clearcoat_roughness = 0.1f;
     const auto bark = b.material(make_material({0.07f, 0.05f, 0.035f}, 0.6f));
     b.instance(b.mesh(crown(3400)), b.material(leaves), translation({2.35f, 3.25f, -4.1f}) * scaling({1.05f, 1.2f, 1.05f}));
     block({2.29f, 0, -4.16f}, {2.41f, 3.0f, -4.04f}, bark);
