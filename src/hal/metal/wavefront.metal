@@ -209,6 +209,12 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     ray.origin = frame.camera.position;
     ray.t_max = 1e30f;
     ray.direction = camera_direction(frame.camera, x, y, float(frame.width), float(frame.height));
+    if (frame.lens.radius > 0.0f) {
+        const LensRay through =
+            thin_lens_ray(frame.camera, frame.lens, ray.direction, path_random(frame, wave, path, kDimLens));
+        ray.origin = through.origin;
+        ray.direction = through.direction;
+    }
     ray.path_id = path;
     rays[path] = ray;
     if (path == 0) queues.ray_count[0] = wave.pixel_count * wave.sample_count;

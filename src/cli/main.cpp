@@ -53,6 +53,16 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --out-hdr <file.bin>         linear float32 RGB, raw, row 0 at the top
   --lut <file.cube>            look of --out and --out-qoi: 3D LUT for display-encoded colours
   --grain <strength>           look of --out and --out-qoi: film grain, 0 (default) to 1
+  --bloom <strength>           look: glow around highlights, 0 (default) to 1
+  --bloom-threshold <l>        luminance from which bloom and halation take light, default: 1
+  --halation <strength>        look: wide red-orange glow of film around highlights, 0 to 1
+  --vignette <strength>        look: cos^4 falloff towards the corners, 0 to 1
+  --ca <strength>              look: lateral chromatic aberration, 0 to 1
+  --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
+                               needs --mode pt
+  --f-stop <n>                 the same as an f-number on 35 mm film, scene units in metres
+  --focus-distance <d>         distance of the sharp plane, default: that of the camera target
+  --aperture-blades <n>        shape of the bokeh: 0 (default) round, 5 to 9 a polygon
   --seed <n>                   sampler seed, default: 1
   --frame <k>                  frame k of the camera track (uses seed + k)
   --frames <n>                 frames 0..n-1 of the track in one process; output names get _0000
@@ -64,7 +74,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --diagnostics-json <file>    machine-readable statistics
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
-  --shot-json <file>           camera, exposure_ev, spp, max_bounces, seed, time; wins over the flags
+  --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time; wins over the flags
 )";
 
 struct UsageError {
@@ -83,6 +93,8 @@ struct Options {
     std::uint32_t warmup = 0;
     std::optional<std::uint32_t> spp;
     std::optional<bool> restir, denoise;
+    std::optional<float> aperture, f_stop, focus_distance;
+    std::optional<std::uint32_t> aperture_blades;
     sora::hal::RenderConfig config;
 };
 
@@ -106,6 +118,14 @@ float parse_strength(std::string_view flag, const char* text) {
     const float value = std::strtof(text, &end);
     if (end == text || *end != '\0' || !(value >= 0.0f && value <= 1.0f))
         throw UsageError{std::string(flag) + " expects a number from 0 to 1, got '" + text + "'"};
+    return value;
+}
+
+float parse_non_negative(std::string_view flag, const char* text) {
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0' || !(value >= 0.0f && value <= 1e9f))
+        throw UsageError{std::string(flag) + " expects a non-negative number, got '" + text + "'"};
     return value;
 }
 
@@ -143,6 +163,15 @@ Options parse(int argc, char** argv) {
         else if (flag == "--out-qoi") o.out_qoi = value;
         else if (flag == "--lut") o.lut = value;
         else if (flag == "--grain") o.config.look.grain = parse_strength(flag, value);
+        else if (flag == "--bloom") o.config.look.bloom = parse_strength(flag, value);
+        else if (flag == "--bloom-threshold") o.config.look.bloom_threshold = parse_non_negative(flag, value);
+        else if (flag == "--halation") o.config.look.halation = parse_strength(flag, value);
+        else if (flag == "--vignette") o.config.look.vignette = parse_strength(flag, value);
+        else if (flag == "--ca") o.config.look.chromatic_aberration = parse_strength(flag, value);
+        else if (flag == "--aperture") o.aperture = parse_non_negative(flag, value);
+        else if (flag == "--f-stop") o.f_stop = parse_non_negative(flag, value);
+        else if (flag == "--focus-distance") o.focus_distance = parse_non_negative(flag, value);
+        else if (flag == "--aperture-blades") o.aperture_blades = parse_count(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -162,6 +191,8 @@ Options parse(int argc, char** argv) {
         throw UsageError{"exactly one of --scene, --scene-file and --gltf is required"};
     if (!o.gltf.empty() && !o.export_scene.empty())
         throw UsageError{"--export-scene-json needs --scene or --scene-file"};
+    if (o.aperture && o.f_stop) throw UsageError{"--aperture and --f-stop both set the aperture"};
+    if (o.f_stop && !(*o.f_stop > 0.0f)) throw UsageError{"--f-stop must be positive"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
@@ -244,7 +275,17 @@ int run(Options o) {
     // Other scenes are evaluated once; a glTF animation anew for every frame.
     sora::scene::SceneDelta delta;
     if (!gltf) delta = program.evaluate(shot.time.value_or(0.0f));
-    const auto with_shot = [&shot](sora::scene::Camera camera) {
+    // Lens and camera of the scene, then the flags, then the shot file.
+    const auto with_shot = [&shot, &o](sora::scene::Camera camera) {
+        const auto lens = [&camera](std::optional<float> aperture, std::optional<float> f_stop,
+                                    std::optional<float> focus, std::optional<std::uint32_t> blades) {
+            if (aperture) camera.aperture_radius = *aperture, camera.f_stop = 0.0f;
+            if (f_stop) camera.f_stop = *f_stop;
+            if (focus) camera.focus_distance = *focus;
+            if (blades) camera.aperture_blades = *blades;
+        };
+        lens(o.aperture, o.f_stop, o.focus_distance, o.aperture_blades);
+        lens(shot.aperture, shot.f_stop, shot.focus_distance, shot.aperture_blades);
         if (shot.camera_position) camera.position = *shot.camera_position;
         if (shot.camera_target) camera.target = *shot.camera_target;
         if (shot.camera_up) camera.up = *shot.camera_up;
@@ -254,6 +295,8 @@ int run(Options o) {
     const sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
     if (!o.export_scene.empty()) {
+        if (sora::scene::camera_lens(base).radius > 0.0f)
+            throw std::invalid_argument("--export-scene-json has no thin lens");
         std::vector<sora::scene::Camera> cameras;
         for (std::uint32_t k = 0; k < sora::scene::kTrackFrames; ++k)
             cameras.push_back(sora::scene::track_camera(base, k));

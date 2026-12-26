@@ -36,6 +36,8 @@ std::string scene_json(const std::string& scene, const scene::SceneState& state,
 struct Shot {
     std::optional<Vec3> camera_position, camera_target, camera_up;
     std::optional<float> camera_vfov_deg;
+    std::optional<float> aperture, f_stop, focus_distance;  // keys of "camera", as the next one
+    std::optional<std::uint32_t> aperture_blades;
     std::optional<float> exposure_ev, time;
     std::optional<std::uint32_t> spp, max_bounces, seed;
 };

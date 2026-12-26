@@ -488,7 +488,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     if (!config.hidden) {
         const int label = profile ? static_cast<int>(gpu.log().size()) : kPresent;
         id<MTLComputeCommandEncoder> e = timer_.encoder(commands, label, MTLDispatchTypeConcurrent);
-        presenter.encode(e, config, linear_, 1);
+        presenter.encode(e, config, linear_, 1, f.camera);
         [e endEncoding];
     }
     [commands commit];

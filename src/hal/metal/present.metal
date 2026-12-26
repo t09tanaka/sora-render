@@ -4,6 +4,7 @@
 
 #include "hal/metal/metal_types.h"
 #include "sora/shared/film.h"
+#include "sora/shared/optics.h"
 #include "sora/shared/tonemap.h"
 
 using namespace sora;
@@ -46,4 +47,68 @@ kernel void present(constant PresentParams& p [[buffer(0)]],
     float total = 0.0f;
     for (u32 k = 0; k < simd_groups; ++k) total += partial_sums[k];
     sums[group] = total;
+}
+
+// --- Optics ----------------------------------------------------------------------------------------
+// Only run when the look asks for them, after present(), whose 8-bit image develop() then replaces. The linear
+// image is read, never written.
+
+struct Level {
+    device const Vec3* pixels;
+    u32 w, h;
+    u32 width() const { return w; }
+    u32 height() const { return h; }
+    Vec3 at(int x, int y) const {
+        return pixels[u32(metal::clamp(y, 0, int(h) - 1)) * w + u32(metal::clamp(x, 0, int(w) - 1))];
+    }
+};
+
+// Level k of the glow pyramid, whose levels follow one another in one buffer.
+static u32 glow_offset(constant OpticsParams& p, u32 k) {
+    u32 offset = 0u;
+    for (u32 i = 0u; i < k; ++i) offset += glow_side(p.width, i) * glow_side(p.height, i);
+    return offset;
+}
+static Level glow_level(constant OpticsParams& p, device const Vec3* glow, u32 k) {
+    return {glow + glow_offset(p, k), glow_side(p.width, k), glow_side(p.height, k)};
+}
+
+kernel void optics_extract(constant OpticsParams& p [[buffer(0)]],
+                           device const Vec3* linear [[buffer(1)]],
+                           device Vec3* glow [[buffer(2)]],
+                           metal::uint2 g [[thread_position_in_grid]]) {
+    const Level picture = {linear, p.width, p.height};
+    glow[g.y * glow_side(p.width, 0u) + g.x] = glow_extract(picture, g.x, g.y, p.threshold);
+}
+
+kernel void optics_down(constant OpticsParams& p [[buffer(0)]],
+                        device Vec3* glow [[buffer(2)]],
+                        constant u32& k [[buffer(3)]],
+                        metal::uint2 g [[thread_position_in_grid]]) {
+    glow[glow_offset(p, k) + g.y * glow_side(p.width, k) + g.x] = glow_down(glow_level(p, glow, k - 1u), g.x, g.y);
+}
+
+kernel void optics_up(constant OpticsParams& p [[buffer(0)]],
+                      device Vec3* glow [[buffer(2)]],
+                      constant u32& k [[buffer(3)]],
+                      metal::uint2 g [[thread_position_in_grid]]) {
+    const u32 i = glow_offset(p, k) + g.y * glow_side(p.width, k) + g.x;
+    glow[i] = glow_up(glow_level(p, glow, k + 1u), Vec3(glow[i]), g.x, g.y);
+}
+
+kernel void develop(constant PresentParams& p [[buffer(0)]],
+                    constant OpticsParams& o [[buffer(1)]],
+                    device const Vec3* linear [[buffer(2)]],
+                    device const Vec3* glow [[buffer(3)]],
+                    device metal::uchar4* rgba [[buffer(4)]],
+                    device const Vec3* lut [[buffer(5)]],
+                    u32 i [[thread_position_in_grid]]) {
+    const Level picture = {linear, o.width, o.height};
+    const Level bloom = o.levels > 0u ? glow_level(o, glow, 0u) : picture;
+    const Level halo = o.levels > 1u ? glow_level(o, glow, 1u) : bloom;
+    const Vec3 c = optics_pixel(o, picture, bloom, halo, i % o.width, i / o.width);
+    Vec3 d = tonemap_agx(c, p.exposure_scale);
+    if (p.lut_size > 0u) d = look_up(p, lut, d);
+    if (p.grain > 0.0f) d = film_grain(d, p.grain, p.seed, i % p.width, i / p.width, p.height);
+    rgba[i] = metal::uchar4(quantize_unorm8(d.x), quantize_unorm8(d.y), quantize_unorm8(d.z), 255);
 }

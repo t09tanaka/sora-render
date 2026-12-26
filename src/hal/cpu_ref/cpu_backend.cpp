@@ -129,9 +129,15 @@ public:
 
         const auto tone = Clock::now();
         out.rgba8.resize(out.linear.size() * 4);
-        parallel_for(static_cast<std::uint32_t>(out.linear.size()), [&](std::uint32_t i) {
-            out.linear[i] = out.linear[i] / static_cast<float>(config.spp);
-            const Vec3 c = apply_look(config.look, tonemap_agx(out.linear[i], frame_.exposure_scale), config.seed,
+        const std::uint32_t pixels = static_cast<std::uint32_t>(out.linear.size());
+        parallel_for(pixels, [&](std::uint32_t i) { out.linear[i] = out.linear[i] / static_cast<float>(config.spp); });
+        // What the lens and the film add goes to the displayed image only.
+        std::vector<Vec3> optics;
+        if (has_optics(config.look))
+            optics = apply_optics(config.look, out.linear, config.width, config.height, frame_.camera);
+        const Vec3* seen = optics.empty() ? out.linear.data() : optics.data();
+        parallel_for(pixels, [&](std::uint32_t i) {
+            const Vec3 c = apply_look(config.look, tonemap_agx(seen[i], frame_.exposure_scale), config.seed,
                                       i % config.width, i / config.width, config.height);
             out.rgba8[i * 4 + 0] = static_cast<std::uint8_t>(quantize_unorm8(c.x));
             out.rgba8[i * 4 + 1] = static_cast<std::uint8_t>(quantize_unorm8(c.y));
@@ -238,10 +244,15 @@ private:
         bsdf_pdf_[path] = 0.0f;
         medium_[path] = kNoMedium;
         straight_[path] = kNoStraightWay;
-        rays_[0].items[path] = {frame_.camera.position, 1e30f,
-                                camera_direction(frame_.camera, x, y, static_cast<float>(frame_.width),
-                                                 static_cast<float>(frame_.height)),
-                                path};
+        Vec3 origin = frame_.camera.position;
+        Vec3 direction = camera_direction(frame_.camera, x, y, static_cast<float>(frame_.width),
+                                          static_cast<float>(frame_.height));
+        if (frame_.lens.radius > 0.0f) {
+            const LensRay through = thin_lens_ray(frame_.camera, frame_.lens, direction, random(w, path, kDimLens));
+            origin = through.origin;
+            direction = through.direction;
+        }
+        rays_[0].items[path] = {origin, 1e30f, direction, path};
     }
 
     Texel sample_texture(std::uint32_t index, Vec2 uv, bool clamp_rows) const {

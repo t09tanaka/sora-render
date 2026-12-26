@@ -67,7 +67,7 @@ function(embed_shader name variable math)
     VERBATIM)
   set(embedded_shaders ${embedded_shaders} ${header} PARENT_SCOPE)
 endfunction()
-embed_shader(present kPresentShader strict ${shared_headers} src/hal/metal/present.metal)
+embed_shader(present kPresentShader strict ${shared_headers} include/sora/shared/optics.h src/hal/metal/present.metal)
 embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   src/hal/metal/gpu_common.metal
   src/hal/metal/wavefront.metal)

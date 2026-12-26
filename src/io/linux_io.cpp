@@ -90,8 +90,17 @@ Shot load_shot(const std::string& path) {
                     shot.camera_vfov_deg = static_cast<float>(number(k, field));
                     if (!(*shot.camera_vfov_deg > 0 && *shot.camera_vfov_deg < 180))
                         bad(k, "must be between 0 and 180");
-                } else bad(k, "is not a known key");
+                } else if (k == "camera.aperture") {
+                    shot.aperture = static_cast<float>(number(k, field));
+                    if (!(*shot.aperture >= 0)) bad(k, "must not be negative");
+                } else if (k == "camera.f_stop") {
+                    shot.f_stop = static_cast<float>(number(k, field));
+                    if (!(*shot.f_stop > 0)) bad(k, "must be positive");
+                } else if (k == "camera.focus_distance") shot.focus_distance = static_cast<float>(number(k, field));
+                else if (k == "camera.aperture_blades") shot.aperture_blades = integer(k, field);
+                else bad(k, "is not a known key");
             }
+            if (shot.aperture && shot.f_stop) bad("camera.f_stop", "and aperture exclude each other");
         } else if (key == "exposure_ev") shot.exposure_ev = static_cast<float>(number(key, value));
         else if (key == "time") shot.time = static_cast<float>(number(key, value));
         else if (key == "spp") shot.spp = integer(key, value);

@@ -72,6 +72,12 @@ compiler, pkg-config, libpng and json-c.
 | `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
 | `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
 | `--grain <strength>` | film grain that keeps the mean light, 0 (default) to 1; try 0.1 |
+| `--bloom <strength>`, `--halation <strength>` | glow around highlights, and the wide red-orange glow of film; 0 (default) to 1 |
+| `--bloom-threshold <l>` | luminance from which both take their light, default 1 |
+| `--vignette <strength>`, `--ca <strength>` | cos^4 falloff to the corners, lateral chromatic aberration; 0 (default) to 1 |
+| `--aperture <radius>`, `--f-stop <n>` | thin lens for depth of field, as a radius in scene units or as an f-number (35 mm film, metres); `pt` only |
+| `--focus-distance <d>` | distance of the sharp plane, default that of the camera target |
+| `--aperture-blades <n>` | shape of the bokeh: 0 (default) round, 5 to 9 a polygon |
 | `--seed` | sampler seed, default 1 |
 | `--frame <k>` | frame `k` of the camera track, which goes back and forth without end; uses seed + k |
 | `--frames <n>` | frames 0 to n - 1; adds `_0000` and so on to file names |
@@ -82,13 +88,18 @@ compiler, pkg-config, libpng and json-c.
 | `--profile on` | time every stage (`pt`) or kernel (`fast`), which makes the frame a little slower |
 | `--shot-json` | overrides, see below. Values in this file win over the command line |
 
+Bloom, halation, vignetting and chromatic aberration work with Metal and the CPU, not with CUDA, and change only
+the displayed image, as LUT and grain do. The lens changes what is rendered, so it shows in every output; the fast
+mode and `--export-scene-json` do not have it.
+
 LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 ms at 1280 x 720 on an M2
 Max. QOI files are about as large as PNG and take about 7 ms to write instead of 45.
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / Inf samples or
 inconsistent ray times were found.
 
-A shot file may contain any subset of these keys; unknown keys are errors.
+A shot file may contain any subset of these keys; unknown keys are errors. `camera` also takes `aperture` or
+`f_stop`, `focus_distance` and `aperture_blades`.
 
 ```json
 {

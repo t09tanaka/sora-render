@@ -111,11 +111,18 @@ struct Camera {
     Vec3 target{0, 0, 0};
     Vec3 up{0, 1, 0};
     float vfov_deg = 40.0f;
+    // Thin lens. Without an aperture the camera is a pinhole, sharp everywhere.
+    float aperture_radius = 0.0f;  // in scene units
+    float f_stop = 0.0f;           // if positive, decides the radius instead: 35 mm film, scene units in metres
+    float focus_distance = 0.0f;   // along the view; 0 for the distance of the target
+    std::uint32_t aperture_blades = 0;  // 0 for a round aperture, else 5 to 9
 };
 // Throws std::invalid_argument for a camera that has no image. Every backend gets its camera from camera_basis(), which
 // checks it too.
 void validate(const Camera& camera);
 CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_t height);
+// The camera must be valid.
+Lens camera_lens(const Camera& camera);
 
 // A batch of edits. Handles come from SceneSession::reserve_*().
 class SceneDelta {

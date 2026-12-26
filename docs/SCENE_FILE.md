@@ -9,7 +9,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 
 | Key | Content |
 |---|---|
-| `camera` | `position`, `target`, `up`, `vfov_deg` |
+| `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9) |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
 | `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |

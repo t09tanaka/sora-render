@@ -157,7 +157,7 @@ private:
                 batch.commands = [context_.queue commandBuffer];
                 const std::size_t end = std::min(first + per_batch, waves.size());
                 for (std::size_t w = first; w < end; ++w) encode_wave(batch, waves[w]);
-                if (end == waves.size()) presenter_.encode(next_stage(batch, kPresent), config, film_, config.spp);
+                if (end == waves.size()) presenter_.encode(next_stage(batch, kPresent), config, film_, config.spp, frame_.camera);
                 [batch.encoder endEncoding];
                 batch.encoder = nil;
                 [batch.commands commit];
