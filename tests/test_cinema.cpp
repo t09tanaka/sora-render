@@ -184,6 +184,32 @@ void test_fog_arithmetic() {
     }
     fog.height_falloff = 0.5f;
     near("straight up to infinity", fog_transmittance(fog, {0, 0.5f, 0}, {0, 1, 0}, 1e30f), std::exp(-0.6), 1e-6);
+
+    // Endless rays that leave the fog fast, and rays that come down from far above it. Every one has a closed form.
+    const auto exact = [&](double y, double dy, double length) {
+        const double rate = double{fog.height_falloff} * dy;
+        const double here = double{fog.density} * std::exp(-double{fog.height_falloff} * (y - double{fog.base_height}));
+        const double there = double{fog.density} * std::exp(-double{fog.height_falloff} * (y + dy * length - double{fog.base_height}));
+        return std::exp(-(here - there) / rate);
+    };
+    fog.density = 1.0f;
+    fog.base_height = 0.0f;
+    for (float falloff : {0.5f, 4.0f, 10.0f}) {
+        fog.height_falloff = falloff;
+        for (float dy : {0.01f, 0.25f, 1.0f}) {
+            const Vec3 d{std::sqrt(1 - dy * dy), dy, 0};
+            near("upwards without an end", fog_transmittance(fog, {0, 0.3f, 0}, d, 1e30f), exact(0.3, dy, 1e30), 1e-5);
+        }
+        near("downwards without an end", fog_transmittance(fog, {0, 3, 0}, {0, -1, 0}, 1e30f), 0, 0);
+    }
+    fog.density = 0.03f;
+    fog.height_falloff = 0.5f;
+    for (float y : {30.0f, 119.0f, 121.0f, 1000.0f})
+        for (float end : {0.0f, 2.0f, 0.5f * y})
+            near("down from " + std::to_string(y).substr(0, 6) + " to " + std::to_string(end).substr(0, 5),
+                 fog_transmittance(fog, {0, y, 0}, {0, -1, 0}, y - end), exact(y, -1, y - end), 2e-5);
+    near("level, far above", fog_transmittance(fog, {0, 1000, 0}, {1, 0, 0}, 1e30f), 1, 0);
+    near("level, far below", fog_transmittance(fog, {0, -1000, 0}, {1, 0, 0}, 1.0f), 0, 0);
     for (float g : {-0.5f, 0.0f, 0.85f}) {
         double sum = 0;
         constexpr int kSteps = 100000;
@@ -496,6 +522,19 @@ void test_fog() {
     check_mean("glow under an open sky", open.commit(), settings(32, 32, 1024, 1),
                {static_cast<float>(0.9 * endless), static_cast<float>(0.5 * endless), 0.0f}, 0.01 * endless);
 
+    // The sky straight up, through fog that thins out within a tenth of a unit, and from far above fog on the ground.
+    Stage sky;
+    sky.add(make_quad(), make_emitter(vec3(1.0f)), scaling({20, 1, 20}));
+    FogDesc thin{};
+    thin.density = 1.0f;
+    thin.height_falloff = 10.0f;
+    sky.delta.set_environment(vec3(1.0f)).set_fog(thin).set_camera({{0, 0.0f, 50}, {0, 1, 50}, {0, 0, 1}, 1.0f});
+    check_mean("sky above thin fog", sky.commit(), settings(16, 16, 4, 1), vec3(std::exp(-0.1f)), 1e-4);
+    thin.density = 0.03f;
+    thin.height_falloff = 0.5f;
+    sky.delta.set_fog(thin).set_camera({{0, 1000, 0}, {0, 0, 0}, {0, 0, 1}, 0.5f});
+    check_mean("ground seen from high above", sky.commit(), settings(16, 16, 4, 1), vec3(std::exp(-0.06f)), 1e-4);
+
     // No density, no fog: the same bits, whatever the other parameters say.
     const Snapshot plain = make_builtin_scene("cornell").session.current();
     auto program = make_builtin_scene("cornell");
@@ -590,6 +629,11 @@ void test_rejections() {
         m.uvs = {{0, 0}};
         s.mesh(m);
     }));
+    for (float ior : {0.0f, -1.0f, INFINITY, NAN}) CHECK(rejects([&](Stage& s) { s.material(make_material(vec3(1.0f), 0.5f, 0, 1, ior)); }));
+    CHECK(rejects([](Stage& s) { s.material(make_material({1, INFINITY, 1})); }));
+    CHECK(rejects([](Stage& s) { s.material(make_material(vec3(1.0f), NAN)); }));
+    CHECK(rejects([](Stage& s) { s.material(make_emitter({INFINITY, 0, 0})); }));
+    CHECK(rejects([](Stage& s) { s.delta.set_environment(vec3(INFINITY)); }));
     for (auto edit : {+[](FogDesc& f) { f.density = -1; }, +[](FogDesc& f) { f.anisotropy_g = 1; },
                       +[](FogDesc& f) { f.scatter_albedo = vec3(2.0f); }})
         CHECK(rejects([&](Stage& s) {
@@ -597,6 +641,49 @@ void test_rejections() {
             edit(f);
             s.delta.set_fog(f);
         }));
+}
+
+// A camera that looks along its `up`, or at itself, has no image. It must say so instead of showing an empty scene.
+void test_cameras() {
+    std::printf("cameras\n");
+    auto fast = settings(16, 16, 1, 2);
+    fast.mode = hal::RenderMode::kFast;
+    for (const Camera& camera : {Camera{{0, 5, 0}, {0, 0, 0}, {0, 1, 0}, 40}, Camera{{0, 5, 0}, {0, 9, 0}, {0, -2, 0}, 40},
+                                 Camera{{1, 2, 3}, {1, 2, 3}, {0, 1, 0}, 40}, Camera{{0, 5, 0}, {0, 0, 0}, {0, 0, 0}, 40},
+                                 Camera{{0, NAN, 0}, {0, 0, 0}, {0, 0, 1}, 40}, Camera{{0, 5, 0}, {0, 0, 0}, {0, 0, 1}, 180}}) {
+        const Snapshot s = make_builtin_scene("cornell").session.commit(SceneDelta().set_camera(camera));
+        for (const auto& backend : {metal.get(), cpu.get()}) CHECK(test::throws([&] { render(*backend, s, settings(16, 16, 1, 2)); }));
+        metal->upload_snapshot(s);
+        hal::RenderOutput out;
+        CHECK(test::throws([&] { metal->render(fast, out); }));
+    }
+    // Straight down is fine with another `up`, and so are cameras of any size.
+    for (float size : {1e-3f, 1.0f, 1e4f}) {
+        const Snapshot s = make_builtin_scene("cornell").session.commit(
+            SceneDelta().set_camera({{0, size, 0}, {0, 0, 0}, {0, 0, -size}, 40}));
+        CHECK(!test::throws([&] { render(*metal, s, settings(16, 16, 1, 2)); }));
+    }
+}
+
+// Vertex normals without a direction, as some exporters write them, stand for none.
+void test_zero_normals() {
+    std::printf("zero normals\n");
+    const auto scene = [](bool zero) {
+        Stage s;
+        Mesh box = make_box();
+        box.normals.clear();
+        if (zero) box.normals.assign(box.positions.size(), vec3(0.0f));
+        s.add(box, make_material(vec3(0.7f)), rotation_y(0.5f));
+        s.add(make_quad(), make_emitter(vec3(8.0f)), translation({0, 2, 1}) * rotation_x(kPi));
+        s.delta.set_environment(vec3(0.2f)).set_camera({{0, 1, 4}, {0, 0, 0}, {0, 1, 0}, 40.0f});
+        return s.commit();
+    };
+    for (hal::RenderBackend* backend : {metal.get(), cpu.get()})
+        CHECK(relative_l1(render(*backend, scene(true), settings(64, 36, 16, 4)),
+                          render(*backend, scene(false), settings(64, 36, 16, 4))) < 1e-5);
+    auto fast = settings(64, 36, 1, 4);
+    fast.mode = hal::RenderMode::kFast;
+    CHECK(relative_l1(render(*metal, scene(true), fast), render(*metal, scene(false), fast)) < 1e-3);
 }
 
 }  // namespace
@@ -615,5 +702,7 @@ int main() {
     test_fog();
     test_everything();
     test_rejections();
+    test_cameras();
+    test_zero_normals();
     return test::finish();
 }

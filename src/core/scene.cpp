@@ -54,18 +54,22 @@ void validate(const MotionTransform& m) {
 bool in_unit_range(float x) { return x >= 0.0f && x <= 1.0f; }  // false for NaN
 bool not_negative(Vec3 v) { return finite(v) && v.x >= 0.0f && v.y >= 0.0f && v.z >= 0.0f; }
 
-// Only what is new since textures and glass; the older parameters have always been taken as they are.
+// The older parameters may have any finite value, except for the index of refraction: the Fresnel terms divide by
+// ior + 1.
 void validate(const MaterialDesc& m) {
+    if (!finite(m.base_color) || !finite(m.emission) || !std::isfinite(m.roughness) || !std::isfinite(m.metallic) ||
+        !std::isfinite(m.specular))
+        throw std::invalid_argument("material contains non-finite values");
+    if (!(m.ior > 0.0f && std::isfinite(m.ior)))
+        throw std::invalid_argument("the index of refraction must be positive and finite");
     if (!in_unit_range(m.transmission) || !in_unit_range(m.opacity) || !in_unit_range(m.alpha_cutoff))
         throw std::invalid_argument("transmission, opacity and alpha_cutoff must be in [0, 1]");
     if (!not_negative(m.absorption)) throw std::invalid_argument("absorption must be finite and not negative");
-    if (m.transmission > 0.0f && !(m.ior > 0.0f && std::isfinite(m.ior)))
-        throw std::invalid_argument("glass needs a positive index of refraction");
 }
 
 void validate(const TextureDesc& t) {
-    if (t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384)
-        throw std::invalid_argument("texture width and height must be in [1, 16384]");
+    if (t.width == 0 || t.height == 0 || t.width > kMaxTextureSide || t.height > kMaxTextureSide)
+        throw std::invalid_argument("texture width and height must be in [1, " + std::to_string(kMaxTextureSide) + "]");
     const std::size_t values = std::size_t{t.width} * t.height * 4;
     if (t.linear.size() + t.srgb8.size() != values || (!t.linear.empty() && !t.srgb8.empty()))
         throw std::invalid_argument("a texture needs four values per texel, either linear or srgb8");
@@ -153,7 +157,18 @@ Affine operator*(const Affine& a, const Affine& b) {
 }
 MotionTransform still(const Affine& m) { return {m, m}; }
 
+// The negated comparisons also reject cameras that are not finite.
+void validate(const Camera& c) {
+    const Vec3 forward = c.target - c.position;
+    const float scale = length(forward) * length(c.up);
+    if (!(scale > 0.0f) || !(length(cross(forward, c.up)) > 1e-6f * scale))
+        throw std::invalid_argument("degenerate camera: position equals target, or up is parallel to the view");
+    if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f))
+        throw std::invalid_argument("the camera's vfov_deg must be between 0 and 180");
+}
+
 CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_t height) {
+    validate(camera);
     const Vec3 forward = normalize(camera.target - camera.position);
     const Vec3 right = normalize(cross(forward, camera.up));
     const Vec3 up = cross(right, forward);
@@ -290,7 +305,10 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     dirty |= DirtyBits::Topology;
                 },
                 [&](const SceneDelta::SetCamera& e) { next->camera = e.value; },
-                [&](const SceneDelta::SetEnvironment& e) { next->environment = e.value; },
+                [&](const SceneDelta::SetEnvironment& e) {
+                    if (!finite(e.value)) throw std::invalid_argument("environment must be finite");
+                    next->environment = e.value;
+                },
                 [&](const SceneDelta::SetTexture& e) {
                     validate(*e.value);
                     slot_for(next->textures, e.h.index, e.h.generation, reserved_textures_, "texture").value =

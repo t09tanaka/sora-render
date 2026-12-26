@@ -114,13 +114,14 @@ struct SurfaceNormals {
     bool front;
 };
 
-// Orients both normals towards the viewer (contract section 1).
+// Orients both normals towards the viewer (contract section 1). A shading normal without a direction is NaN here, for
+// which only the negated comparison is true.
 SORA_HD SurfaceNormals orient_normals(Vec3 ng, Vec3 ns, Vec3 wo) {
     SurfaceNormals r;
     r.front = dot(ng, wo) > 0.0f;
     r.geometric = r.front ? ng : -ng;
     r.shading = dot(ns, r.geometric) < 0.0f ? -ns : ns;
-    if (dot(r.shading, wo) <= 0.0f) r.shading = r.geometric;
+    if (!(dot(r.shading, wo) > 0.0f)) r.shading = r.geometric;
     return r;
 }
 

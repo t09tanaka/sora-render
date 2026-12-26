@@ -46,10 +46,11 @@ void values() {
     session.commit(scene::SceneDelta().set_transform({0, 1}, {open, close}));
     CHECK(test::throws([&] { export_with(camera, *session.current().state); }));  // moving
 
-    session.commit(scene::SceneDelta()
-                       .set_transform({0, 1}, scene::still(open))
-                       .set_environment(vec3(std::numeric_limits<float>::infinity())));
-    CHECK(test::throws([&] { export_with(camera, *session.current().state); }));
+    // The scene itself takes no such number, but the exporter must not write one either.
+    scene::SceneState state = *session.commit(scene::SceneDelta().set_transform({0, 1}, scene::still(open))).state;
+    CHECK(!test::throws([&] { export_with(camera, state); }));
+    state.environment = vec3(std::numeric_limits<float>::infinity());
+    CHECK(test::throws([&] { export_with(camera, state); }));
 }
 
 }  // namespace

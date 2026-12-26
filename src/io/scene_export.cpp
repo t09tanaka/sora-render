@@ -55,18 +55,6 @@ void array(std::string& out, const Range& items, Write write) {
     out += ']';
 }
 
-// A camera without a usable basis would reach the other renderer as NaN. The negated comparison
-// also rejects non-finite cameras.
-void require_usable(const scene::Camera& c) {
-    const Vec3 forward = c.target - c.position;
-    const float scale = length(forward) * length(c.up);
-    if (!(scale > 0.0f) || !(length(cross(forward, c.up)) > 1e-6f * scale))
-        throw std::runtime_error("scene export: degenerate camera (position equals target, or up is parallel "
-                                 "to the view)");
-    if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f))
-        throw std::runtime_error("scene export: vfov_deg must be between 0 and 180");
-}
-
 }  // namespace
 
 std::string scene_json(const std::string& scene, const scene::SceneState& state, const hal::RenderConfig& config,
@@ -139,7 +127,7 @@ std::string scene_json(const std::string& scene, const scene::SceneState& state,
 
     out += ",\n\"cameras\":";
     array(out, cameras, [&](const scene::Camera& c) {
-        require_usable(c);
+        scene::validate(c);
         out += "{\"position\":";
         triple(out, c.position);
         out += ",\"target\":";

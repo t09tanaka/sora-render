@@ -49,6 +49,8 @@ struct Mesh {
     std::vector<Vec2> uvs = {};          // empty, which means (0, 0) everywhere, or one per position
 };
 
+inline constexpr std::uint32_t kMaxTextureSide = 16384;
+
 // An image with row 0 at the top, in exactly one of two forms: linear values, or sRGB-encoded colours with a linear
 // alpha, which are decoded before they are interpolated. RGBA, not premultiplied.
 struct TextureDesc {
@@ -108,6 +110,9 @@ struct Camera {
     Vec3 up{0, 1, 0};
     float vfov_deg = 40.0f;
 };
+// Throws std::invalid_argument for a camera that has no image. Every backend gets its camera from camera_basis(), which
+// checks it too.
+void validate(const Camera& camera);
 CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_t height);
 
 // A batch of edits. Handles come from SceneSession::reserve_*().

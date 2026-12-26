@@ -23,16 +23,20 @@ SORA_HD bool operator==(Fog a, Fog b) {
            a.base_height == b.base_height && a.anisotropy_g == b.anisotropy_g;
 }
 
+// Goes to zero far above the ground. Far below it, where nothing passes anyway, it stops growing.
 SORA_HD float fog_density(Fog f, float y) {
-    return f.density * f_exp(-f_clamp(f.height_falloff * (y - f.base_height), -60.0f, 60.0f));
+    return f.density * f_exp(f_min(f.height_falloff * (f.base_height - y), 60.0f));
 }
 
-// Part of the light that passes a segment, by the closed-form integral of the density along it. The clamps keep
-// rays without an end finite.
+// Part of the light that passes a segment, by the closed-form integral of the density along it. That is taken from the
+// lower end, where the fog is densest, so that nothing grows on the way: tau = density(low) * (1 - exp(-x)) / rate
+// with x = rate * distance. Rays without an end are nothing special.
 SORA_HD float fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float distance) {
-    float x = f_clamp(f.height_falloff * direction.y * distance, -60.0f, 1e30f);
-    float mean = f_abs(x) < 1e-2f ? 1.0f - x * (0.5f - x * (1.0f / 6.0f)) : (1.0f - f_exp(-x)) / x;
-    return f_exp(-fog_density(f, origin.y) * distance * mean);
+    float rate = f_abs(f.height_falloff * direction.y), x = rate * distance;
+    float low = direction.y < 0.0f ? origin.y + direction.y * distance : origin.y;
+    // How long the segment would be if the fog were as dense everywhere.
+    float reach = x < 1e-2f ? distance * (1.0f - x * (0.5f - x * (1.0f / 6.0f))) : (1.0f - f_exp(-x)) / rate;
+    return f_exp(-(fog_density(f, low) * reach));
 }
 
 // Density over solid angle; `cosine` is that of the angle between the old and the new direction of travel.

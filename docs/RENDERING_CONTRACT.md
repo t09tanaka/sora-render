@@ -23,7 +23,7 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 - Surfaces are two-sided for scattering. With `wo` the unit direction back along the ray:
   1. if `dot(ng, wo) < 0`, negate `ng`;
   2. if `dot(ns, ng) < 0`, negate `ns`;
-  3. if `dot(ns, wo) <= 0`, use `ns = ng`.
+  3. if `dot(ns, wo) <= 0`, or if the vertex normals add up to nothing, use `ns = ng`.
 - A scattered direction `wi` carries energy only if `dot(ng, wi) > 0` **and**
   `dot(ns, wi) > 0`. Otherwise the BRDF is zero.
 
@@ -39,7 +39,7 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 
 ## 3. BRDF
 
-Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`.
+Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`. All are finite, and `ior > 0`.
 `a = max(roughness^2, 0.002)`; cosines are measured against `ns`; `h = normalize(wo + wi)`.
 
 - `r0 = ((ior - 1) / (ior + 1))^2`
@@ -86,6 +86,7 @@ The part `transmission` of a surface is perfectly smooth glass, the rest is the 
 
 - Pinhole at `position`, looking at `target`; `forward = normalize(target - position)`,
   `right = normalize(cross(forward, up))`, `true_up = cross(right, forward)`.
+- `position` and `target` differ and `up` is not parallel to the view. Other cameras are refused.
 - `vfov_deg` is the full vertical field of view; pixels are square.
 - Pixel `(0, 0)` is the **top-left** corner. A sample at continuous film position
   `(x + jx, y + jy)`, `jx, jy` uniform in `[0, 1)`, has
