@@ -13,8 +13,9 @@ that the frames before the chunk would have left. A chunk that fails is tried ag
 one, and its frames appear under their names only when all of them have arrived. Only a node that cannot be reached
 or does not run sora-cli is given up; bad chunks are not its fault.
 
-Every node needs the same build of sora-cli, and SSH nodes a login without a password. Shot and LUT files are
-sent along; nothing stays behind on a node.
+Every node needs the same build of sora-cli, and SSH nodes a login without a password. Shot and LUT files and the scene
+of --gltf or --scene-file are sent along; nothing stays behind on a node. SSH nodes only take scenes in a single file: a
+.glb with its buffers inside, or a scene file without images and OBJ meshes.
 
 effective_ms_per_frame covers everything from the start to the last file in its place. S_c is the time per
 frame of Blender Cycles on one machine, taken from --baseline, divided by it. It is null when that baseline is
@@ -30,6 +31,7 @@ import hashlib
 import json
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -48,6 +50,7 @@ WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
                     "--diagnostics-json", "--export-scene-json", "--shot-json", "--lut"}
+SCENE_OPTIONS = "--gltf", "--scene-file"  # these name a file, too
 # Where the time of a node goes. other_ms: launching sora-cli, its last files, and the way back.
 PARTS = ("render_ms", "warmup_ms", "startup_ms", "other_ms")
 
@@ -78,6 +81,8 @@ def split(frames, size):
 # arguments refer to, {name: path}. Raises subprocess.SubprocessError.
 
 class LocalNode:
+    remote = False
+
     def __init__(self, name, cli):
         self.name, self.cli = name, cli
 
@@ -89,6 +94,8 @@ class LocalNode:
 
 
 class SshNode:
+    remote = True
+
     def __init__(self, address):
         """`address` is <host> with sora-cli on its PATH, or <host>:<path>, relative to the home directory."""
         self.name = address
@@ -134,7 +141,12 @@ def render_chunk(args, node, chunk):
                for option, name, path in (("--out", "image", args.out), ("--out-hdr", "linear", args.out_hdr)) if path}
     inputs = {option: (f"{name}{path.suffix}", path)
               for option, name, path in (("--shot-json", "shot", args.shot_json), ("--lut", "look", args.lut)) if path}
-    arguments = [*args.cli_args, "--frame-range", str(chunk), "--diagnostics-json", "diagnostics.json"]
+    # sora-cli runs in a directory of its own. Here it can still read the scene where it is, next to what belongs to it.
+    scene = args.scene_args
+    if scene and node.remote:
+        inputs[scene[0]] = f"scene{Path(scene[1]).suffix}", Path(scene[1])
+        scene = []
+    arguments = [*args.cli_args, *scene, "--frame-range", str(chunk), "--diagnostics-json", "diagnostics.json"]
     if args.warmup:
         arguments += ["--warmup", str(args.warmup)]
     for option, (name, _) in {**inputs, **outputs}.items():
@@ -249,7 +261,7 @@ def load_baseline(args):
     with tempfile.TemporaryDirectory() as directory:
         scene = Path(directory) / "scene.json"
         shot = ["--shot-json", args.shot_json] if args.shot_json else []
-        subprocess.run([args.cli, *args.cli_args, *shot, "--export-scene-json", scene], check=True)
+        subprocess.run([args.cli, *args.cli_args, *args.scene_args, *shot, "--export-scene-json", scene], check=True)
         if hashlib.sha256(scene.read_bytes()).hexdigest() != data["scene_sha256"]:
             problems.append("baseline: measured with another scene, camera or size")
     return data["steady_ms_per_frame"], problems
@@ -317,6 +329,56 @@ def not_negative(text):
     return int(text)
 
 
+def other_files(option, path):
+    """The files that a scene refers to. Raises ValueError if it cannot be read."""
+    data = path.read_bytes()
+    if data[:4] == b"glTF":
+        length, kind = struct.unpack_from("<I4s", data, 12) if len(data) >= 20 else (0, b"")
+        if kind != b"JSON":
+            raise ValueError("a .glb without a JSON chunk")
+        data = data[20:20 + length]
+    root = json.loads(data)
+
+    def values(*path):
+        """What is under a path of keys; None stands for every entry of a list or an object."""
+        found = [root]
+        for key in path:
+            if key is None:
+                found = [v for x in found for v in (x.values() if isinstance(x, dict) else x if isinstance(x, list) else ())]
+            else:
+                found = [x[key] for x in found if isinstance(x, dict) and key in x]
+        return [x for x in found if isinstance(x, str)]
+
+    if option == "--gltf":  # sora-cli does not read images
+        return [uri for uri in values("buffers", None, "uri") if not uri.startswith("data:")]
+    return values("environment_map", "image") + values("textures", None, "image") + values("meshes", None, "obj")
+
+
+def take_scene(parser, args):
+    """Moves the option that names a scene file from cli_args to scene_args, with an absolute path."""
+    args.scene_args = []
+    for i in range(len(args.cli_args) - 2, -1, -2):
+        option, value = args.cli_args[i:i + 2]
+        if option not in SCENE_OPTIONS:
+            continue
+        if args.scene_args:
+            parser.error(f"more than one of {' and '.join(SCENE_OPTIONS)}")
+        path = Path(value).resolve()
+        if not path.is_file():
+            parser.error(f"{value} does not exist")
+        if option == "--gltf" and args.baseline:
+            parser.error("there is no baseline for --gltf")
+        if args.ssh:
+            try:
+                others = other_files(option, path)
+            except (ValueError, struct.error) as error:
+                parser.error(f"{value}: {error}")
+            if others:
+                parser.error(f"{value} needs other files, which are not sent to SSH nodes: {', '.join(others[:3])}")
+        args.scene_args = [option, str(path)]
+        del args.cli_args[i:i + 2]
+
+
 def tell_apart(nodes):
     """Numbers the nodes that have the same name, such as two processes on one host."""
     names = [node.name for node in nodes]
@@ -349,7 +411,10 @@ def parse_args(argv=None):
     parser.add_argument("cli_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    options = dict(zip(args.cli_args[::2], args.cli_args[1::2]))  # every option of sora-cli takes one value
+    # Every option of sora-cli takes one value.
+    if len(args.cli_args) % 2:
+        parser.error(f"behind the --, {args.cli_args[-1]} has no value or is one too many")
+    options = dict(zip(args.cli_args[::2], args.cli_args[1::2]))
     reserved = RESERVED_OPTIONS.intersection(options)
     if reserved:
         parser.error(f"not allowed behind the --: {', '.join(sorted(reserved))}")
@@ -358,6 +423,7 @@ def parse_args(argv=None):
     for path in filter(None, (args.shot_json, args.lut, args.baseline)):
         if not path.is_file():
             parser.error(f"{path} does not exist")
+    take_scene(parser, args)
     args.cli = args.cli.resolve()
     if args.local is None:
         args.local = 0 if args.ssh else 1

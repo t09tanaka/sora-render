@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shlex
+import struct
 import subprocess
 import sys
 import tarfile
@@ -369,13 +370,63 @@ class Runs(unittest.TestCase):
             options = dict(zip(arguments[::2], arguments[1::2]))
             self.assertEqual(options.get("--warmup"), expected)
 
+    def test_local_nodes_read_the_scene_in_its_place(self):
+        (self.home / "scene.gltf").write_text('{"buffers": [{"uri": "a.bin"}]}')
+        (self.home / "scene.json").write_text('{"meshes": {"a": {"obj": "a.obj"}}}')
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.home)
+        for option, name in (("--gltf", "scene.gltf"), ("--scene-file", "scene.json")):
+            (self.tools / "calls").unlink(missing_ok=True)
+            code, output = self.run_script("--frame-range", "0:1", "--out", self.out / "f.png",
+                                           cli_args=("--spp", "4", option, name, "--mode", "pt"))
+            self.assertEqual(code, 0, output)
+            (files, arguments), = self.calls()
+            self.assertEqual(files, [])
+            path = arguments[arguments.index(option) + 1]
+            self.assertTrue(os.path.isabs(path) and os.path.samefile(path, name))
+            self.assertEqual(arguments[:4], ["--spp", "4", "--mode", "pt"])
+
+    def test_ssh_nodes_are_sent_the_scene(self):
+        document = json.dumps({"buffers": [{"byteLength": 4}, {"uri": "data:;base64,AAAA"}],
+                               "images": [{"uri": "not read.png"}]}).encode()
+        document += b" " * (-len(document) % 4)
+        glb = b"glTF" + struct.pack("<II", 2, 20 + len(document)) + struct.pack("<I", len(document)) + b"JSON" + document
+        (self.home / "my scene.glb").write_bytes(glb)
+        (self.home / "plain.json").write_text('{"meshes": {"a": {"primitive": "box"}}}')
+        for option, name in (("--gltf", "my scene.glb"), ("--scene-file", "plain.json")):
+            (self.tools / "calls").unlink(missing_ok=True)
+            code, output = self.run_script("--ssh", f"one:{self.cli}", "--frame-range", "0:1", "--out", self.out / "f.png",
+                                           cli_args=("--mode", "fast", option, str(self.home / name)))
+            self.assertEqual(code, 0, output)
+            (files, arguments), = self.calls()
+            sent = "scene" + Path(name).suffix
+            self.assertEqual((files, arguments[arguments.index(option) + 1]), ([sent], sent))
+
+    def test_ssh_nodes_refuse_scenes_in_several_files(self):
+        for name, option, text, missing in (
+                ("a.gltf", "--gltf", '{"buffers": [{"uri": "mesh.bin"}]}', "mesh.bin"),
+                ("b.json", "--scene-file", '{"textures": {"t": {"image": "wood.png"}}}', "wood.png"),
+                ("c.json", "--scene-file", '{"environment_map": {"image": "sky.hdr"}}', "sky.hdr"),
+                ("d.json", "--scene-file", '{"meshes": {"m": {"obj": "house.obj"}}}', "house.obj"),
+                ("e.glb", "--gltf", "glTF", "JSON"), ("f.json", "--scene-file", "{", "f.json")):
+            with self.subTest(name=name):
+                (self.home / name).write_text(text)
+                code, output = self.run_script("--ssh", f"one:{self.cli}", "--frame-range", "0:1", "--out",
+                                               self.out / "f.png", cli_args=(option, str(self.home / name)))
+                self.assertEqual(code, 2, output)
+                self.assertIn(missing, output)
+        self.assertFalse((self.tools / "ssh_calls").exists())
+
     def test_usage_errors(self):
         good = "--frame-range", "0:2", "--out", self.out / "f.png"
         for args, cli_args in ((good[:2], ()), (good[2:], ()), (("--frame-range", "0:0", *good[2:]), ()),
                                (("--frame-range", "5", *good[2:]), ()), ((*good, "--local", 0), ()),
                                ((*good, "--chunk", 0), ()), ((*good, "--warmup", -1), ()), ((*good, "--local", -1), ()),
                                ((*good, "--lut", self.out / "none.cube"), ()),
-                               (good, ("--frames", "3")), (good, ("--scene", "cornell", "--out", "x.png"))):
+                               (good, ("--frames", "3")), (good, ("--mode", "fast", "--out")),
+                               (good, ("--mode", "fast", "--frames")), (good, ("--gltf", "none.glb")),
+                               (good, ("--gltf", __file__, "--scene-file", __file__)), (good, ("--scene", "cornell", "--out", "x.png"))):
             with self.subTest(args=args, cli_args=cli_args):
                 self.assertEqual(self.run_script(*args, cli_args=cli_args)[0], 2)
         self.assertFalse((self.tools / "calls").exists())
@@ -466,6 +517,29 @@ class RealCli(unittest.TestCase):
             for suffix in ("qoi", "bin"):
                 self.assertEqual((self.dir / f"many_{k:04d}.{suffix}").read_bytes(),
                                  (self.dir / f"one_{k:04d}.{suffix}").read_bytes())
+
+    def test_scenes_of_ones_own(self):
+        """From the directory of the scene, as one would type it: sora-cli itself runs somewhere else."""
+        scene = {"camera": {"position": [0, 1, 4]}, "environment": [0.5, 0.5, 0.5],
+                 "meshes": {"b": {"obj": "b.obj"}}, "instances": [{"mesh": "b"}]}
+        (self.dir / "s.json").write_text(json.dumps(scene))
+        (self.dir / "b.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+        points = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+        (self.dir / "p.bin").write_bytes(points)
+        (self.dir / "g.gltf").write_text(json.dumps({
+            "asset": {"version": "2.0"}, "buffers": [{"byteLength": 36, "uri": "p.bin"}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}], "nodes": [{"mesh": 0}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}))
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.dir)
+        for option, name in (("--scene-file", "s.json"), ("--gltf", "g.gltf")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as log:
+                code = distributed.main(["--cli", str(CLI), "--frame-range", "0:2", "--out", f"{name}.png", "--", option,
+                                         name, "--width", "32", "--height", "18", "--spp", "1"])
+            self.assertEqual(code, 0, log.getvalue())
+            self.assertTrue((self.dir / f"{name}_0001.png").is_file() or (self.dir / f"{Path(name).stem}.json_0001.png").is_file())
 
     def test_chunks_of_the_fast_mode_warm_up(self):
         summary = self.distributed("fast", "--frame-range", "0:12", "--chunk", "6", "--warmup", "4",
