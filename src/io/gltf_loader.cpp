@@ -336,8 +336,10 @@ public:
     Json root;
     std::vector<Bytes> buffers;
 
-    // The accessor named by object[key], which must have `components` per element.
-    Accessor accessor(const Json& object, std::string_view key, std::size_t components) const {
+    // The accessor named by object[key], which must have `components` per element and, if given, `count` of those.
+    // Nothing has been read or set aside for its elements yet.
+    Accessor accessor(const Json& object, std::string_view key, std::size_t components,
+                      std::optional<std::size_t> count = {}) {
         const auto& accessors = root.list("accessors");
         const auto index = reference(object, key, accessors.size());
         if (!index) fail(std::string(key) + " is missing");
@@ -352,6 +354,7 @@ public:
         if (out.components != components) fail(std::string(key) + " has the wrong accessor type");
         out.type = static_cast<std::uint32_t>(integer_or(a, "componentType", 0));
         out.count = static_cast<std::size_t>(integer_or(a, "count", 0));
+        if (count && out.count != *count) fail(std::string(key) + " has the wrong number of elements");
         const Json* normalized = a.find("normalized");
         out.normalized = normalized && normalized->boolean;
         const std::size_t element = components * Accessor::size_of(out.type);
@@ -359,7 +362,10 @@ public:
         const auto& views = root.list("bufferViews");
         const auto view_index = reference(a, "bufferView", views.size());
         if (!view_index) {
-            if (out.count > (1u << 24)) fail("accessor without bufferView is too large");
+            // No bytes in the file stand behind these zeros, so nothing but this limits what they take in memory.
+            const std::uint64_t bytes = std::uint64_t{out.count} * components * sizeof(float);
+            if (bytes > zeros_left_) fail("accessors without bufferView are too large");
+            zeros_left_ -= bytes;
             return out;
         }
         const Json& view = views[*view_index];
@@ -377,7 +383,16 @@ public:
         out.data = buffers[*buffer].data() + view_offset + offset;
         return out;
     }
+
+private:
+    std::uint64_t zeros_left_ = 64u << 20;  // bytes, for all accessors without bufferView together
 };
+
+// The extensions that load_material() reads.
+constexpr std::string_view kExtensions[] = {"KHR_materials_emissive_strength", "KHR_materials_ior"};
+bool supported(const Json& extension) {
+    return std::find(std::begin(kExtensions), std::end(kExtensions), extension.string) != std::end(kExtensions);
+}
 
 Document open_document(const std::string& path) {
     Bytes file = read_file(path);
@@ -407,13 +422,8 @@ Document open_document(const std::string& path) {
     const Json* asset = doc.root.find("asset");
     const Json* version = asset ? asset->find("version") : nullptr;
     if (!version || !version->string.starts_with("2.")) fail("asset.version 2.x expected");
-    for (const Json& e : doc.root.list("extensionsRequired")) {
-        static constexpr std::string_view kKnown[] = {"KHR_materials_emissive_strength", "KHR_materials_ior",
-                                                      "KHR_materials_specular", "KHR_materials_unlit",
-                                                      "KHR_texture_transform", "KHR_lights_punctual"};
-        if (std::find(std::begin(kKnown), std::end(kKnown), e.string) == std::end(kKnown))
-            fail("required extension is not supported: " + e.string);
-    }
+    for (const Json& e : doc.root.list("extensionsRequired"))
+        if (!supported(e)) fail("required extension is not supported: " + e.string);
     doc.buffers = load_buffers(doc.root, std::filesystem::path(path).parent_path(), std::move(bin));
     return doc;
 }
@@ -453,7 +463,7 @@ void load_nodes(const Json& root, anim::Skeleton& skeleton) {
     }
 }
 
-void load_animation(const Document& doc, anim::Skeleton& skeleton, std::vector<std::string>& warnings) {
+void load_animation(Document& doc, anim::Skeleton& skeleton, std::vector<std::string>& warnings) {
     const auto& animations = doc.root.list("animations");
     if (animations.empty()) return;
     if (animations.size() > 1) warnings.push_back("only the first of " + std::to_string(animations.size()) +
@@ -485,7 +495,9 @@ void load_animation(const Document& doc, anim::Skeleton& skeleton, std::vector<s
             else if (mode->string != "LINEAR") fail("unknown interpolation " + mode->string);
         }
         c.times = doc.accessor(s, "input", 1).to_floats();
-        c.values = doc.accessor(s, "output", c.path == anim::Path::Rotation ? 4 : 3).to_floats();
+        const std::size_t per_key = c.interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
+        c.values =
+            doc.accessor(s, "output", c.path == anim::Path::Rotation ? 4 : 3, c.times.size() * per_key).to_floats();
         skeleton.channels.push_back(std::move(c));
     }
     if (morph) warnings.push_back("morph target animation is not supported");
@@ -521,7 +533,7 @@ struct Primitive {
     std::optional<std::size_t> material;
 };
 
-Primitive load_primitive(const Document& doc, const Json& p) {
+Primitive load_primitive(Document& doc, const Json& p, std::vector<std::string>& warnings) {
     if (integer_or(p, "mode", 4) != 4) fail("only triangle primitives (mode 4) are supported");
     const Json* attributes = p.find("attributes");
     if (!attributes) fail("primitive without attributes");
@@ -529,8 +541,7 @@ Primitive load_primitive(const Document& doc, const Json& p) {
     out.mesh.positions = to_vec3(doc.accessor(*attributes, "POSITION", 3).to_floats());
     const std::size_t count = out.mesh.positions.size();
     if (attributes->find("NORMAL")) {
-        out.mesh.normals = to_vec3(doc.accessor(*attributes, "NORMAL", 3).to_floats());
-        if (out.mesh.normals.size() != count) fail("NORMAL and POSITION differ in length");
+        out.mesh.normals = to_vec3(doc.accessor(*attributes, "NORMAL", 3, count).to_floats());
         for (Vec3& n : out.mesh.normals) {
             const float length2 = dot(n, n);
             n = length2 > 0 && std::isfinite(length2) ? n / std::sqrt(length2) : vec3(0, 1, 0);
@@ -549,10 +560,11 @@ Primitive load_primitive(const Document& doc, const Json& p) {
     }
     if (out.mesh.indices.size() % 3 != 0) fail("triangles need three indices each");
     if (attributes->find("JOINTS_0") && attributes->find("WEIGHTS_0")) {
-        const Accessor joints = doc.accessor(*attributes, "JOINTS_0", 4);
-        const Accessor weights = doc.accessor(*attributes, "WEIGHTS_0", 4);
+        const Accessor joints = doc.accessor(*attributes, "JOINTS_0", 4, count);
+        const Accessor weights = doc.accessor(*attributes, "WEIGHTS_0", 4, count);
         if (joints.type != 5121 && joints.type != 5123) fail("invalid JOINTS_0 type");
-        if (joints.count != count || weights.count != count) fail("skin attributes differ in length");
+        if (attributes->find("JOINTS_1"))
+            warnings.push_back("a vertex follows at most four joints, the weights of others are left out");
         const std::vector<float> w = weights.to_floats();
         out.joints.resize(count);
         out.weights.resize(count);
@@ -565,7 +577,7 @@ Primitive load_primitive(const Document& doc, const Json& p) {
     return out;
 }
 
-anim::Skin load_skin(const Document& doc, const Json& s, std::size_t node_count) {
+anim::Skin load_skin(Document& doc, const Json& s, std::size_t node_count) {
     anim::Skin skin;
     for (const Json& j : s.list("joints")) {
         const std::uint64_t node = to_index(j, "joints");
@@ -574,8 +586,10 @@ anim::Skin load_skin(const Document& doc, const Json& s, std::size_t node_count)
     }
     skin.inverse_bind_matrices.assign(skin.joints.size(), scene::identity());
     if (s.find("inverseBindMatrices")) {
-        const std::vector<float> m = doc.accessor(s, "inverseBindMatrices", 16).to_floats();
-        if (m.size() < skin.joints.size() * 16) fail("too few inverse bind matrices");
+        Accessor matrices = doc.accessor(s, "inverseBindMatrices", 16);
+        if (matrices.count < skin.joints.size()) fail("too few inverse bind matrices");
+        matrices.count = skin.joints.size();
+        const std::vector<float> m = matrices.to_floats();
         for (std::size_t i = 0; i < skin.joints.size(); ++i) skin.inverse_bind_matrices[i] = to_matrix(&m[i * 16]);
     }
     return skin;
@@ -592,6 +606,22 @@ scene::Camera node_camera(const Affine& world, float vfov_deg) {
 
 bool mirrors(const Affine& m) { return dot(m.c0, cross(m.c1, m.c2)) < 0; }
 
+// May this channel change between mirroring and not? Only if a factor of the scale passes zero, on its way from key
+// to key or because of the tangents of a spline.
+bool may_mirror(const anim::AnimationChannel& c) {
+    if (c.path != anim::Path::Scale) return false;
+    if (c.interpolation == anim::Interpolation::CubicSpline) return true;
+    for (std::size_t k = 0; k < 3; ++k) {
+        bool positive = false, negative = false;
+        for (std::size_t i = k; i < c.values.size(); i += 3) {
+            positive = positive || c.values[i] >= 0;
+            negative = negative || c.values[i] <= 0;
+        }
+        if (positive && negative) return true;
+    }
+    return false;
+}
+
 // The changes that bring the scene to `time_sec`.
 scene::SceneDelta pose(const GltfData& data, float time_sec) {
     scene::SceneDelta delta;
@@ -599,9 +629,17 @@ scene::SceneDelta pose(const GltfData& data, float time_sec) {
     for (const GltfSkinned& s : data.skinned) {
         if (!s.animated) continue;
         anim::SkinnedPoints points = anim::skin_points(s.mesh, s.skin, data.skeleton, world);
-        delta.set_points(s.handle, std::move(points.positions), std::move(points.normals));
+        if (s.indices.empty())
+            delta.set_points(s.handle, std::move(points.positions), std::move(points.normals));
+        else
+            delta.set_mesh(s.handle, {std::move(points.positions), std::move(points.normals),
+                                      anim::front_faces(s.indices, points.mirrored)});
     }
-    for (const GltfNodeInstance& i : data.moving) delta.set_transform(i.handle, scene::still(world[i.node]));
+    for (const GltfNodeInstance& i : data.moving) {
+        const Affine& m = world[i.node];
+        if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m)], i.material, scene::still(m), true});
+        else delta.set_transform(i.handle, scene::still(m));
+    }
     if (data.camera_animated) delta.set_camera(node_camera(world[*data.camera_node], data.camera.vfov_deg));
     return delta;
 }
@@ -615,10 +653,12 @@ scene::Camera GltfScene::camera_at(float time_sec) const {
 }
 
 GltfScene load_gltf(const std::string& path) {
-    const Document doc = open_document(path);
+    Document doc = open_document(path);
     const Json& root = doc.root;
     auto data = std::make_shared<GltfData>();
     anim::Skeleton& skeleton = data->skeleton;
+    for (const Json& e : root.list("extensionsUsed"))
+        if (!supported(e)) data->warnings.push_back("extension is not supported: " + e.string);
     load_nodes(root, skeleton);
     load_animation(doc, skeleton, data->warnings);
     anim::validate(skeleton);
@@ -627,13 +667,21 @@ GltfScene load_gltf(const std::string& path) {
     const std::size_t node_count = nodes.size();
     const std::vector<Affine> world = anim::evaluate_pose(skeleton, 0.0f);
 
-    // Animated: the node itself or any node above it has a channel.
-    std::vector<bool> targeted(node_count, false), animated(node_count, false);
-    for (const auto& c : skeleton.channels) targeted[c.joint] = true;
-    for (std::size_t i = 0; i < node_count; ++i)
-        for (std::int32_t j = static_cast<std::int32_t>(i); j >= 0 && !animated[i];
-             j = skeleton.joints[static_cast<std::size_t>(j)].parent)
-            animated[i] = targeted[static_cast<std::size_t>(j)];
+    // Is a node, or any node above it, one of the `chosen` ones?
+    const auto below = [&](const std::vector<bool>& chosen) {
+        std::vector<bool> result(node_count, false);
+        for (std::size_t i = 0; i < node_count; ++i)
+            for (std::int32_t j = static_cast<std::int32_t>(i); j >= 0 && !result[i];
+                 j = skeleton.joints[static_cast<std::size_t>(j)].parent)
+                result[i] = chosen[static_cast<std::size_t>(j)];
+        return result;
+    };
+    std::vector<bool> targeted(node_count, false), turning(node_count, false);
+    for (const auto& c : skeleton.channels) {
+        targeted[c.joint] = true;
+        if (may_mirror(c)) turning[c.joint] = true;
+    }
+    const std::vector<bool> animated = below(targeted), may_turn = below(turning);
 
     // The nodes of the default scene, or all if the file has no scenes.
     std::vector<std::size_t> visible;
@@ -713,7 +761,7 @@ GltfScene load_gltf(const std::string& path) {
         const auto s = reference(node, "skin", skins.size());
         const auto& primitives = meshes[*m].list("primitives");
         for (std::size_t p = 0; p < primitives.size(); ++p) {
-            Primitive primitive = load_primitive(doc, primitives[p]);
+            Primitive primitive = load_primitive(doc, primitives[p], data->warnings);
             if (primitive.mesh.indices.empty()) continue;
             if (meshes[*m].find("weights") || primitives[p].find("targets"))
                 data->warnings.push_back("morph targets are not supported, their base shape is drawn");
@@ -729,28 +777,40 @@ GltfScene load_gltf(const std::string& path) {
                 item.mesh = {std::move(primitive.mesh.positions), std::move(primitive.mesh.normals),
                              std::move(primitive.joints), std::move(primitive.weights)};
                 anim::validate(item.mesh, item.skin, skeleton);
-                item.animated = std::any_of(item.skin.joints.begin(), item.skin.joints.end(),
-                                            [&](std::uint32_t j) { return animated[j]; });
+                const auto any_joint = [&](const std::vector<bool>& which) {
+                    return std::any_of(item.skin.joints.begin(), item.skin.joints.end(),
+                                       [&](std::uint32_t j) { return which[j]; });
+                };
+                item.animated = any_joint(animated);
+                if (any_joint(may_turn)) item.indices = primitive.mesh.indices;
                 anim::SkinnedPoints points = anim::skin_points(item.mesh, item.skin, skeleton, world);
                 bound(points.positions, transform);
                 item.handle = handle = session.reserve_mesh();
                 initial.set_mesh(handle, {std::move(points.positions), std::move(points.normals),
-                                          std::move(primitive.mesh.indices)});
+                                          anim::front_faces(std::move(primitive.mesh.indices), points.mirrored)});
                 data->skinned.push_back(std::move(item));
             } else {
                 transform = world[n];
                 bound(primitive.mesh.positions, transform);
-                const bool flip = mirrors(transform);  // keeps the front faces, and with them lights, outside
-                const auto [it, inserted] = shared.try_emplace({*m, p, flip});
-                if (inserted) {
-                    if (flip)
-                        for (std::size_t i = 0; i < primitive.mesh.indices.size(); i += 3)
-                            std::swap(primitive.mesh.indices[i + 1], primitive.mesh.indices[i + 2]);
-                    it->second = session.reserve_mesh();
-                    initial.set_mesh(it->second, std::move(primitive.mesh));
+                // Mirrored, a mesh keeps its front, and with it its light, outside if the winding is turned.
+                const auto side = [&](bool mirrored) {
+                    const auto [it, inserted] = shared.try_emplace({*m, p, mirrored});
+                    if (inserted) {
+                        scene::Mesh mesh = primitive.mesh;
+                        if (mirrored)
+                            for (std::size_t i = 0; i < mesh.indices.size(); i += 3)
+                                std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
+                        it->second = session.reserve_mesh();
+                        initial.set_mesh(it->second, std::move(mesh));
+                    }
+                    return it->second;
+                };
+                handle = side(mirrors(transform));
+                if (animated[n]) {
+                    GltfNodeInstance item{instance, static_cast<std::uint32_t>(n), material_handle, {}};
+                    if (may_turn[n]) item.sides = {side(false), side(true)};
+                    data->moving.push_back(item);
                 }
-                handle = it->second;
-                if (animated[n]) data->moving.push_back({instance, static_cast<std::uint32_t>(n)});
             }
             initial.set_instance(instance, {handle, material_handle, scene::still(transform), true});
             ++instances;

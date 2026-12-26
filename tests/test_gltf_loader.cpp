@@ -106,6 +106,136 @@ void moving_nodes(const std::filesystem::path& directory) {
     CHECK(near(state().camera.position, vec3(1, 0, 0)) && near(gltf.camera_at(1.0f).position, vec3(2, 0, 0)));
 }
 
+// One bright triangle in the plane z = 0 that faces +z, drawn by a node or by a joint with the given scale. If `keys`
+// are given they are the scale at 0, 1 and 2 seconds.
+struct Lamp {
+    std::string path;
+    bool skinned;
+    std::string scale = "[1,1,1]";
+    std::vector<float> keys = {};
+    std::string interpolation = "LINEAR";
+};
+io::GltfScene lamp(const Lamp& l) {
+    arm::Glb g;
+    const auto n = [](int v) { return std::to_string(v); };
+    const int points = g.add(std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0}, 5126, "VEC3", 3);
+    const int normals = g.add(std::vector<float>{0, 0, 1, 0, 0, 1, 0, 0, 1}, 5126, "VEC3", 3);
+    const int joints = g.add(std::vector<std::uint8_t>(12, 0), 5121, "VEC4", 4);
+    const int weights = g.add(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}, 5126, "VEC4", 4);
+    std::string body = "\"nodes\":[{\"scale\":" + l.scale + (l.skinned ? "},{\"mesh\":0,\"skin\":0}]" : ",\"mesh\":0}]") +
+                       ",\"materials\":[{\"emissiveFactor\":[1,1,1]}],\"meshes\":[{\"primitives\":[{\"material\":0,"
+                       "\"attributes\":{\"POSITION\":" + n(points) + ",\"NORMAL\":" + n(normals);
+    if (l.skinned) body += ",\"JOINTS_0\":" + n(joints) + ",\"WEIGHTS_0\":" + n(weights);
+    body += "}}]}]";
+    if (l.skinned) body += ",\"skins\":[{\"joints\":[0]}]";
+    if (!l.keys.empty()) {
+        const int times = g.add(std::vector<float>{0, 1, 2}, 5126, "SCALAR", 1), scales = g.add(l.keys, 5126, "VEC3", 3);
+        body += ",\"animations\":[{\"samplers\":[{\"input\":" + n(times) + ",\"output\":" + n(scales) +
+                ",\"interpolation\":\"" + l.interpolation + "\"}],\"channels\":[{\"sampler\":0,\"target\":"
+                "{\"node\":0,\"path\":\"scale\"}}]}]";
+    }
+    arm::write(l.path, g.finish(body));
+    return io::load_gltf(l.path);
+}
+// The z component of the side of the only triangle that shines.
+float bright_side(const scene::SceneState& state) {
+    const scene::Instance& in = *state.instances[0].value;
+    const scene::Mesh& mesh = *state.meshes[in.mesh.index].value->data;
+    Vec3 p[3];
+    for (std::size_t k = 0; k < 3; ++k) p[k] = transform_point(in.transform.open, mesh.positions[mesh.indices[k]]);
+    return normalize(cross(p[1] - p[0], p[2] - p[0])).z;
+}
+
+// Mirroring turns the winding of a triangle, but not the side that shines, however it comes about.
+void mirrors_keep_the_bright_side(const std::filesystem::path& directory) {
+    const std::string path = (directory / "lamp.glb").string();
+    for (bool skinned : {false, true}) {
+        for (const char* scale : {"[1,1,1]", "[-1,1,1]", "[-1,-2,1]", "[1,-3,1]"}) {
+            const auto gltf = lamp({path, skinned, scale});
+            CHECK(near(bright_side(*gltf.program.session.current().state), 1));
+        }
+        const std::vector<float> through_zero = {1, 1, 1, -1, 1, 1, 1, -1, 1}, never = {1, 1, 1, 2, 1, 1, 3, 1, 1},
+                                 mirrored = {-1, 1, 1, -2, 1, 1, -3, 1, 1};
+        for (const auto& keys : {through_zero, never, mirrored}) {
+            auto gltf = lamp({path, skinned, "[1,1,1]", keys});
+            auto& session = gltf.program.session;
+            for (float t : {0.0f, 0.4f, 0.6f, 1.0f, 1.2f, 2.0f, 0.1f}) {  // the last goes back in time
+                const auto snapshot = session.commit(gltf.program.evaluate(t));
+                CHECK(near(bright_side(*snapshot.state), 1));
+                // Only what may turn over pays for it.
+                if (&keys != &through_zero && keys != through_zero)
+                    CHECK(snapshot.dirty == (skinned ? scene::DirtyBits::Points : scene::DirtyBits::Transform));
+            }
+        }
+        // Tangents may carry a spline past zero between keys that do not.
+        auto spline = lamp({path, skinned, "[1,1,1]",
+                            {0, 0, 0, 1, 1, 1, -9, 0, 0, 9, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0}, "CUBICSPLINE"});
+        const auto snapshot = spline.program.session.commit(spline.program.evaluate(0.5f));
+        CHECK(near(bright_side(*snapshot.state), 1));
+    }
+    // And so it lights what is in front of it, frame after frame.
+    auto gltf = lamp({path, true, "[1,1,1]", {1, 1, 1, -1, 1, 1, 1, 1, 1}});
+    for (const char* name : {"cpu", "metal"}) {
+        auto backend = hal::make_backend(name);
+        hal::RenderConfig config;
+        config.width = config.height = 32;
+        config.spp = 4;
+        for (float t : {0.0f, 1.0f}) {
+            hal::RenderOutput out;
+            backend->upload_snapshot(gltf.program.session.commit(
+                gltf.program.evaluate(t).set_camera({{0, 0.3f, 3}, {0, 0.3f, 0}, {0, 1, 0}, 40.0f})));
+            backend->render(config, out);
+            CHECK(out.stats.mean_luminance > 0.05);
+        }
+    }
+}
+
+// What the loader does not do it says, and what a file cannot do without it refuses.
+void unsupported_parts(const std::filesystem::path& directory) {
+    const std::string path = (directory / "parts.glb").string();
+    const auto load = [&](const std::string& extra, const std::string& attributes = "") {
+        arm::Glb g;
+        g.add(std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0}, 5126, "VEC3", 3);
+        g.add(std::vector<std::uint8_t>(12, 0), 5121, "VEC4", 4);
+        g.add(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}, 5126, "VEC4", 4);
+        arm::write(path, g.finish(extra + "\"nodes\":[{\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0]}],\"meshes\":[{\"primitives\":"
+                                          "[{\"attributes\":{\"POSITION\":0" + attributes + "}}]}]"));
+        return io::load_gltf(path);
+    };
+    const auto warns = [](const io::GltfScene& gltf, const std::string& about) {
+        return std::any_of(gltf.data->warnings.begin(), gltf.data->warnings.end(),
+                           [&](const std::string& w) { return w.find(about) != std::string::npos; });
+    };
+    for (const char* name : {"KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_specular", "KHR_texture_transform",
+                             "KHR_draco_mesh_compression"}) {
+        CHECK(test::throws([&] { load("\"extensionsRequired\":[\"" + std::string(name) + "\"],"); }));
+        CHECK(warns(load("\"extensionsUsed\":[\"" + std::string(name) + "\"],"), name));
+    }
+    CHECK(!warns(load("\"extensionsRequired\":[\"KHR_materials_emissive_strength\",\"KHR_materials_ior\"],"
+                      "\"extensionsUsed\":[\"KHR_materials_emissive_strength\",\"KHR_materials_ior\"],"), "KHR"));
+    const std::string four = ",\"JOINTS_0\":1,\"WEIGHTS_0\":2";
+    CHECK(!warns(load("", four), "joints"));
+    CHECK(warns(load("", four + ",\"JOINTS_1\":1,\"WEIGHTS_1\":2"), "joints"));
+}
+
+// An accessor without data stands for zeros. A few bytes of JSON must not make room for gigabytes of them.
+void empty_accessors(const std::filesystem::path& directory) {
+    const auto load = [&](const std::string& count, const std::string& primitives) {
+        const std::string file = (directory / "zeros.gltf").string();
+        io::write_text(file, "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":" +
+                                 count + "},{\"componentType\":5126,\"type\":\"VEC4\",\"count\":16777216}],"
+                                 "\"meshes\":[{\"primitives\":[" + primitives + "]}],\"nodes\":[{\"mesh\":0}]}");
+        return io::load_gltf(file);
+    };
+    const std::string points = "{\"attributes\":{\"POSITION\":0}}";
+    CHECK(!test::throws([&] { load("3", points); }));
+    CHECK(test::throws([&] { load("16777215", points); }));
+    std::string many = points;
+    for (int i = 0; i < 4096; ++i) many += "," + points;
+    CHECK(test::throws([&] { load("300000", many); }));  // each of them is fine, all of them are not
+    CHECK(test::throws([&] { load("3", "{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":1}}"); }));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -144,6 +274,9 @@ int main(int argc, char** argv) {
     CHECK(state.materials.size() == 3 && state.materials[1].value->emission == vec3(8.0f));
 
     moving_nodes(directory);
+    mirrors_keep_the_bright_side(directory);
+    unsupported_parts(directory);
+    empty_accessors(directory);
     backend_frames(path, "cpu");
     backend_frames(path, "metal");
 

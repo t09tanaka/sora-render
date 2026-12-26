@@ -72,7 +72,11 @@ struct Skin {
 struct SkinnedPoints {
     std::vector<Vec3> positions;
     std::vector<Vec3> normals;
+    std::vector<std::uint8_t> mirrored;  // one per vertex: did its joints turn it inside out?
 };
+// The triangles `indices` with the winding of those turned around that have been mirrored, so that their front stays
+// the front. The corners of a triangle vote if they disagree.
+std::vector<std::uint32_t> front_faces(std::vector<std::uint32_t> indices, const std::vector<std::uint8_t>& mirrored);
 
 // Throws std::invalid_argument if the arrays do not match or a joint index is out of range.
 void validate(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton);

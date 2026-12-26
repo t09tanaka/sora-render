@@ -157,6 +157,13 @@ void validate(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton) 
         }
 }
 
+std::vector<std::uint32_t> front_faces(std::vector<std::uint32_t> indices, const std::vector<std::uint8_t>& mirrored) {
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3)
+        if (mirrored[indices[i]] + mirrored[indices[i + 1]] + mirrored[indices[i + 2]] >= 2)
+            std::swap(indices[i + 1], indices[i + 2]);
+    return indices;
+}
+
 SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton,
                           const std::vector<Affine>& world) {
     std::vector<Affine> palette(skin.joints.size());
@@ -165,7 +172,8 @@ SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton
         palette[i] = world[node] * (skin.inverse_bind_matrices.empty() ? skeleton.joints[node].inverse_bind_matrix
                                                                        : skin.inverse_bind_matrices[i]);
     }
-    SkinnedPoints out{mesh.rest_positions, mesh.rest_normals};
+    SkinnedPoints out{mesh.rest_positions, mesh.rest_normals,
+                      std::vector<std::uint8_t>(mesh.rest_positions.size(), std::uint8_t{0})};
     for (std::size_t v = 0; v < out.positions.size(); ++v) {
         Affine m{vec3(0.0f), vec3(0.0f), vec3(0.0f), vec3(0.0f)};
         float total = 0;
@@ -180,10 +188,10 @@ SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton
         const float scale = 1.0f / total;
         m = {m.c0 * scale, m.c1 * scale, m.c2 * scale, m.t * scale};
         out.positions[v] = transform_point(m, mesh.rest_positions[v]);
+        out.mirrored[v] = dot(m.c0, cross(m.c1, m.c2)) < 0;
         if (out.normals.empty()) continue;
         // The cofactor matrix flips with a mirroring transform; the normal must not.
-        const float side = dot(m.c0, cross(m.c1, m.c2)) < 0 ? -1.0f : 1.0f;
-        const Vec3 n = transform_normal(m, mesh.rest_normals[v]) * side;
+        const Vec3 n = transform_normal(m, mesh.rest_normals[v]) * (out.mirrored[v] ? -1.0f : 1.0f);
         const float length2 = dot(n, n);
         if (length2 > 0 && std::isfinite(length2)) out.normals[v] = n / std::sqrt(length2);
     }
