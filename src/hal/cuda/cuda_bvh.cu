@@ -46,6 +46,9 @@ UploadStats Geometry::upload(const scene::Snapshot& snapshot) {
         instances.upload(list.instances);
         lights.upload(list.lights);
         light_count = static_cast<u32>(list.lights.size());
+        brightest_light = 0;
+        for (const auto& l : list.lights)
+            brightest_light = std::max(brightest_light, max_component(table[list.instances[l.instance].material].emission));
         motion = std::any_of(list.instances.begin(), list.instances.end(), [](const auto& in) {
             return !(in.transform.open == in.transform.close);
         });

@@ -23,7 +23,7 @@ void check_frame(const hal::RenderOutput& out, const hal::RenderConfig& c) {
 }  // namespace
 
 int main() {
-    auto gpu = hal::make_backend("cuda");
+    auto gpu = hal::make_cuda_backend();
     auto program = scene::make_builtin_scene("moving_shadow");
     auto& session = program.session;
     const auto first = gpu->upload_snapshot(session.current());

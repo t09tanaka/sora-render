@@ -30,8 +30,9 @@ void Timer::collect() {
 
 void Timer::finish(RenderStats& stats, const RenderConfig& c) {
     collect();
-    stats.trace_ms = ms_[Primary] + ms_[Raygen] + ms_[Trace] + ms_[Shade] + ms_[Shadow] + ms_[Accumulate];
-    stats.restir_ms = ms_[Resample] + ms_[Coverage];
+    stats.trace_ms = ms_[Primary] + ms_[Raygen] + ms_[Trace] + ms_[Shade] + ms_[Shadow] + ms_[Accumulate] +
+                     ms_[Coverage];  // primary rays, too
+    stats.restir_ms = ms_[Resample];
     stats.denoise_ms = ms_[Temporal] + ms_[Atrous];
     stats.post_ms = ms_[Post];
     if (!c.profile) return;
@@ -98,7 +99,7 @@ public:
         out.height = c.height;
         auto& stats = out.stats;
         FrameData f{make_frame_params(c, *geometry_.state, geometry_.light_count), geometry_.world(),
-                    counters_.reserve(1), film_.reserve(n), nullptr, nullptr};
+                    counters_.reserve(1), film_.reserve(n)};
         check(cudaMemset(f.counts, 0, sizeof(Counters)));
         Display display{};
         display.grain = c.look.grain;
@@ -110,7 +111,7 @@ public:
         auto* pixels = c.hidden ? nullptr : rgba_.reserve(4 * n);
         Timer timer;
         if (c.mode == RenderMode::kFast) {
-            render_fast(f, c, geometry_, workspace_, fast_, timer, stats);
+            render_fast(f, c, geometry_, fast_, timer, stats);
         } else {
             fast_.state.reset();
             trace_paths(f, c, workspace_, timer, stats);

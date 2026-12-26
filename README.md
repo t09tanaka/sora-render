@@ -255,8 +255,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 ### Known limits in v0.4
 
 - Glass is smooth: "rough dielectric" means an opaque diffuse base under a dielectric GGX coat.
-- The CUDA backend has not been built with `nvcc` or run on a GPU yet, only checked for syntax. Like the fast
-  mode, it refuses textures, cutouts, glass, environment maps and fog.
+- The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
+  have been checked for syntax and run on a CPU only, so their speed is not known. Like the fast mode, the backend
+  refuses textures, cutouts, glass, environment maps and fog.
 - `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
 - GGX is single-scattering, so rough metals lose some energy.
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.

@@ -65,6 +65,7 @@ struct Geometry {
     Buffer<Material> materials;
     Buffer<LightItem> lights;
     u32 light_count = 0;
+    float brightest_light = 0;
     bool motion = false;
 
     UploadStats upload(const scene::Snapshot& snapshot);
@@ -119,6 +120,7 @@ SORA_HD Surface surface(World w, HitItem h, Vec3 wo, float time) {
 
 struct Counters {
     unsigned long long paths, shadows, nan, inf, mismatch, samples;
+    unsigned long long wanted;  // extra samples that the pixels of a fast frame ask for, times 256
 };
 
 __device__ inline bool valid(Vec3 c, Counters* counts) {
@@ -138,7 +140,8 @@ enum Stage { Raygen, Trace, Shade, Shadow, Accumulate, Primary, Resample, Tempor
 // so profiling never requires a host round trip between bounces.
 class Timer {
 public:
-    Timer() { mark(Trace); }
+    // Call this after the last allocation: those of a first frame are not a part of its GPU time.
+    void start() { mark(Trace); }
     ~Timer() { for (auto e : events_) cudaEventDestroy(e); }
     void mark(Stage stage);
     void finish(RenderStats& stats, const RenderConfig& config);
@@ -149,31 +152,95 @@ private:
     double ms_[Stages]{};
 };
 
-struct PrimaryHit {
-    HitItem hit;
-    float time;
-    Vec3 position, normal;
-    bool front;
-    u32 samples;
+// --- Records of the fast mode, see cuda_fast.cu ---------------------------------------------------
+
+// The surface behind the centre of a pixel.
+struct SeenSurface {
+    float depth;   // along the view axis; zero where the ray left the scene
+    u32 instance;  // with kSeenFromFront on the front side
+    float time;    // at which it was hit, or kAnyTime if it stands still
+    Vec3 position, geometric, shading;  // normals towards the viewer
 };
-struct History {
-    Buffer<PrimaryHit> primary;
+// Where that surface was one frame ago.
+struct Track {
+    float x, y;    // film position in the previous frame
+    float wanted;  // samples for this frame, the regular ones included
+    u32 taps;      // which of the four pixels around (x, y) show the same surface, one bit each
+};
+// Result of one path. `arrived` is what came along the first scattered ray; the weights split it into both signals.
+struct PathSlot {
+    Vec3 diffuse, specular, specular_weight, arrived;
+    float diffuse_weight, nearness;
+};
+struct PathName {
+    u32 pixel;
+    ChainSample sample;
+};
+struct PathRay {
+    Vec3 origin, direction, throughput;
+    float pdf;
+    u32 slot;
+};
+struct SlotRange {
+    u32 first, count;
+};
+// Two independent sums or means of one signal. Their difference measures the noise.
+struct ChainPair {
+    Vec3 a, b;
+    float count_a, count_b;
+};
+struct PixelLight {
+    ChainPair diffuse, specular;
+    float near, near_weight;  // weighted sum of nearness() of what a reflection shows, and of the weights
+};
+struct Signal {
+    Vec3 color;
+    float split;  // half the difference of the chains' brightness
+};
+struct Signals {
+    Signal diffuse, specular;
+};
+struct Noise {
+    float diffuse, specular;
+};
+struct Needs {
+    float samples;     // that the pixel could still use
+    bool one_surface;  // is there only one in the 3 x 3 pixels around?
+};
+struct FastHistory {
+    Buffer<SeenSurface> surfaces;
     Buffer<Reservoir> reservoirs;
-    Buffer<Vec3> color;
-    Buffer<float> count;
-    Buffer<u32> extra;
+    Buffer<PixelLight> light;
+    Buffer<Signals> signals;
+    Buffer<Needs> needs;
     std::size_t bytes() const {
-        return primary.bytes() + reservoirs.bytes() + color.bytes() + count.bytes() + extra.bytes();
+        return surfaces.bytes() + reservoirs.bytes() + light.bytes() + signals.bytes() + needs.bytes();
     }
 };
 struct Fast {
-    History current, previous;
-    Buffer<Vec3> scratch;
-    CameraBasis camera{};
+    FastHistory current, previous;
+    Buffer<Track> tracks;
+    Buffer<PathSlot> slots;
+    Buffer<PathName> names;
+    Buffer<SlotRange> extra;
+    Buffer<PathRay> rays[2];
+    Buffer<ShadowRayItem> shadows;
+    Buffer<PixelLight> sums;
+    Buffer<Signals> scratch;
+    Buffer<Noise> noise[2], samples;
+    Buffer<Vec2> lobes;
+    Buffer<u32> marks, edges, queues;
+    // The sequence being rendered, and its latest frame.
     std::shared_ptr<const scene::SceneState> state;
-    u32 width = 0, height = 0, bounces = 0;
-    bool denoise = false, restir = false;
-    std::size_t bytes() const { return current.bytes() + previous.bytes() + scratch.bytes(); }
+    CameraBasis camera{};
+    u32 width = 0, height = 0, bounces = 0, seed = 0, frame = 0, first_sample = 0, next_sample = 0, layers = 0;
+    bool denoise = false;
+    std::size_t bytes() const {
+        return current.bytes() + previous.bytes() + tracks.bytes() + slots.bytes() + names.bytes() + extra.bytes() +
+               rays[0].bytes() + rays[1].bytes() + shadows.bytes() + sums.bytes() + scratch.bytes() +
+               noise[0].bytes() + noise[1].bytes() + samples.bytes() + lobes.bytes() + marks.bytes() + edges.bytes() +
+               queues.bytes();
+    }
 };
 
 struct FrameData {
@@ -181,8 +248,6 @@ struct FrameData {
     World world;
     Counters* counts;
     Vec3* film;
-    PrimaryHit* primary;
-    Reservoir* reservoirs;
 };
 
 struct Workspace {
@@ -199,7 +264,7 @@ struct Workspace {
 };
 
 void trace_paths(FrameData f, const RenderConfig& config, Workspace& workspace, Timer& timer, RenderStats& stats);
-void render_fast(FrameData f, const RenderConfig& config, const Geometry& geometry, Workspace& workspace,
-                 Fast& fast, Timer& timer, RenderStats& stats);
+void render_fast(FrameData f, const RenderConfig& config, const Geometry& geometry, Fast& fast, Timer& timer,
+                 RenderStats& stats);
 
 }  // namespace sora::hal::gpu

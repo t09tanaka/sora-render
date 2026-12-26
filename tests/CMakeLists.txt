@@ -7,6 +7,19 @@ if(APPLE)
 elseif(SORA_ENABLE_CUDA)
   list(APPEND sora_tests cuda_backend parity)
 endif()
+# Lights, edges and changes have to look the same with either backend. test_fast.cpp is only half of use here: any
+# change of the scene starts a new sequence with CUDA, and without a GPU it takes ten minutes.
+function(add_cuda_fast_test library)
+  add_executable(test_cuda_fast test_cuda_fast.cpp)
+  target_compile_definitions(test_cuda_fast PRIVATE SORA_TESTS="test_fast_changes.cpp")
+  target_include_directories(test_cuda_fast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(test_cuda_fast PRIVATE ${library} sora-oracle)
+  add_test(NAME cuda_fast COMMAND test_cuda_fast)
+  set_tests_properties(cuda_fast PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
+endfunction()
+if(SORA_ENABLE_CUDA)
+  add_cuda_fast_test(sora)
+endif()
 foreach(name IN LISTS sora_tests)
   add_executable(test_${name} test_${name}.cpp)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -32,6 +45,41 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     COMMAND ${CMAKE_CXX_COMPILER} -x cuda -std=c++20 -nogpuinc -nogpulib --cuda-device-only
             -Wall -Wextra -Werror -fsyntax-only -I ${PROJECT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/shared_headers.cu)
+endif()
+
+# The CUDA backend without a GPU: clang checks its types, and its kernels run on the CPU, see cuda_host/cuda_runtime.h.
+if(NOT SORA_ENABLE_CUDA)
+  if(APPLE)  # the compiler itself does not know where its headers are
+    execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(sdk -isysroot ${sdk})
+  endif()
+  foreach(name cuda_backend cuda_bvh cuda_wavefront cuda_fast)
+    set(source ${PROJECT_SOURCE_DIR}/src/hal/cuda/${name}.cu)
+    set(output ${CMAKE_CURRENT_BINARY_DIR}/cuda_host/${name}.cpp)
+    add_custom_command(OUTPUT ${output}
+      COMMAND ${CMAKE_COMMAND} -DSOURCE=${source} -DOUTPUT=${output}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/cuda_host/HostKernels.cmake
+      DEPENDS ${source} cuda_host/HostKernels.cmake
+      VERBATIM)
+    list(APPEND host_kernels ${output})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      add_test(NAME ${name}_syntax
+        COMMAND ${CMAKE_CXX_COMPILER} -x cuda -std=c++20 -nogpuinc -nogpulib --cuda-device-only
+                -Wall -Wextra -Werror -fsyntax-only ${sdk} -I ${PROJECT_SOURCE_DIR}/include -I ${PROJECT_SOURCE_DIR}/src
+                -I ${CMAKE_CURRENT_SOURCE_DIR}/cuda_host ${source})
+    endif()
+  endforeach()
+  add_library(sora-cuda-host STATIC ${host_kernels})
+  target_include_directories(sora-cuda-host PRIVATE cuda_host)
+  target_compile_options(sora-cuda-host PRIVATE -ffp-contract=off)  # as --fmad=false
+  target_link_libraries(sora-cuda-host PUBLIC sora)
+  add_executable(test_cuda_backend test_cuda_backend.cpp)
+  target_link_libraries(test_cuda_backend PRIVATE sora-cuda-host sora-oracle)
+  add_test(NAME cuda_backend COMMAND test_cuda_backend)
+  set_tests_properties(cuda_backend PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
+  if(APPLE)  # where Metal renders the reference images
+    add_cuda_fast_test(sora-cuda-host)
+  endif()
 endif()
 
 add_test(NAME cli_usage_error COMMAND sora-cli --scene no_such_scene)
