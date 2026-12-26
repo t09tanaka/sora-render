@@ -209,7 +209,7 @@ struct HistoryLimit {
 // Light samples. RIS picks one of many candidates by its unshadowed contribution. One BRDF sample
 // competes with the light samples for the same light; its weight must not depend on where the
 // candidates come from, so all of them count as k...LightShare samples.
-SORA_CONSTANT u32 kLightCandidates = 8u;   // of each reservoir at the first hit
+SORA_CONSTANT u32 kLightCandidates = 16u;  // of each reservoir at the first hit
 SORA_CONSTANT u32 kExtraCandidates = 32u;  // of each extra sample there
 SORA_CONSTANT float kLightShare = 32.0f;
 SORA_CONSTANT u32 kBounceCandidates = 16u;  // at every later hit
@@ -230,12 +230,11 @@ SORA_CONSTANT float kCachedReach = 16.0f;
 SORA_CONSTANT u32 kUncutBounces = 6u;
 
 // Russian roulette never ends a path with a smaller chance than this. The first scattered ray plays it too,
-// where the history needs no news. Reflections have a shorter memory, so more of their rays are left.
+// for light from the diffuse lobe, where the history needs no news. Reflections have a shorter memory.
 SORA_CONSTANT float kLeastSurvival = 0.1f;
-SORA_CONSTANT float kLeastReflectedSurvival = 0.6f;
 
 // Accumulated samples that the diffuse history may stand for, in each chain; see also specular_memory().
-SORA_CONSTANT float kDiffuseMemory = 40.0f;
+SORA_CONSTANT float kDiffuseMemory = 32.0f;
 // Reflections in rougher surfaces than this are blurred so much that their history needs no spline.
 SORA_CONSTANT float kBlurredLobe = 0.3f;
 
@@ -244,7 +243,7 @@ SORA_CONSTANT float kBlurredLobe = 0.3f;
 // samples, but what they lack shows less.
 SORA_CONSTANT float kGoodDiffuse = 0.001f;
 SORA_CONSTANT float kGoodSpecular = 0.004f;
-SORA_CONSTANT float kMaxExtraSamples = 3.0f;  // next to the regular ones
+SORA_CONSTANT float kMaxExtraSamples = 4.0f;  // next to the regular ones
 SORA_CONSTANT u32 kFirstFrameSamples = 64u;  // without any history
 SORA_CONSTANT u32 kHiddenFirstSamples = 16u;  // the same if nobody sees that frame
 SORA_CONSTANT u32 kRevealedSamples = 4u;     // for a surface that has just come into view

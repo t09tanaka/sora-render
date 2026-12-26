@@ -8,9 +8,9 @@ blur, AgX, and a Metal 3 backend with two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
 - `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 1 sample per
-  pixel, about 1.3 including the adaptive ones, it passes all quality gates of the
+  pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
-  with OIDN. A frame of 1280 x 720 takes 13 ms on an M2 Max.
+  with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max.
 
 ## Build and test
 
@@ -94,8 +94,8 @@ frame; `--warmup` replaces that frame, wherever the sequence has earlier ones, b
 samples for the first and the usual number for the rest. After 8 of them, frames are as good as after 98.
 
 `distributed_render.py` cuts the range into chunks of 64 to 256 frames, longer ones for longer ranges, and hands them
-to local processes and to other machines; `--chunk-size` sets another length. Each node fetches the next chunk when it has delivered one. A chunk that fails is tried again, on
-another node if there is one. Only a node that cannot be reached or does not run `sora-cli` is given up, after two
+to local processes and to other machines; `--chunk-size` sets another length. Each node fetches the next chunk when
+it has delivered one. A chunk that fails is tried again, on another node if there is one. Only a node that cannot be reached or does not run `sora-cli` is given up, after two
 failures in a row; chunks that fail by themselves, such as those with invalid samples (exit code 3), cost no node.
 Nodes need the same build of `sora-cli` and an SSH login without a password. The frames come back through that
 connection and get the names that a single process would give them. Two processes on one GPU (`--local 2`) save a
@@ -241,14 +241,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
   of `multilight`; scenes with thousands will need a light tree.
 - The fast mode has a filter and is therefore biased: brightness stays within about 1% of `pt` in the tests,
-  noise and sub-pixel detail do not. It takes about 0.56 KB of GPU memory per pixel at 1 spp, which makes
-  0.5 GiB at 1280 x 720 and 4.4 GiB at 4K (5.9 GiB at 2 spp), and it does not split large frames into tiles.
+  noise and sub-pixel detail do not. It takes about 0.6 KB of GPU memory per pixel at 1 spp, which makes
+  0.5 GiB at 1280 x 720 and 4.7 GiB at 4K (6.4 GiB at 2 spp), and it does not split large frames into tiles.
+- The benchmark passes with its own seed. With others, the worst tile may miss its limit: 1 of 12 did.
 - The benchmark moves only the camera. In a sequence where something else changes in every frame, looking for
   what has changed takes about 2.5 ms more. Such frames miss the limit for the worst tile now and then: 3 of 36
   runs did. Light that something suddenly blocks in the middle of such motion fades over a few frames.
 - On the benchmark scene, denoised frames score the same with `--restir off`: adaptive sampling and
   the denoiser do the work there. Without the denoiser, reuse is worth 0.7 dB at 1 spp.
-- Only stand-ins and local processes have tested `distributed_render.py` so far, not a real cluster. `sora-cli`
+- `distributed_render.py` has been tested with one other machine so far, not with a larger cluster. `sora-cli`
   starts anew for every chunk, which costs about 40 ms.
 
 ## License

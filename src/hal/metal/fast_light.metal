@@ -257,8 +257,7 @@ static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, V
 }
 
 // Starts a path: direct light, taken from `reservoir` if there is one and from new candidates otherwise, and
-// the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`,
-// one that goes to the other lobe with that or kLeastReflectedSurvival.
+// the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`.
 static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32 pixel, u32 packed,
                            u32 index, u32 reservoir, float survival, thread PathRay& ray, thread bool& alive,
                            thread DirectRay& direct, thread bool& lit) {
@@ -296,17 +295,15 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
         }
     }
 
-    // Reflections have a shorter memory, so they are thinned out less. The weights against light samples do not have
-    // to know, as long as both sides use the same.
+    // The weights against light samples do not have to know of the thinning, as long as both sides use the same.
     const Sample2 lobe = screen_sample(f, g, sample, kDimLobe);
-    const float reflected = f_max(survival, kLeastReflectedSurvival);
-    if (lobe.y >= (lobe.x < x.brdf.p_spec ? reflected : survival) || x.brdf.wo.z <= 0.0f) return slot;
+    if ((lobe.x >= x.brdf.p_spec && lobe.y >= survival) || x.brdf.wo.z <= 0.0f) return slot;
     const Vec3 wi = sample_direction(x.brdf, lobe.x, screen_sample(f, g, sample, kDimScatter));
     const Vec3 direction = to_world(x.basis, wi);
     if (!(wi.z > 0.0f && dot(x.normal, direction) > 0.0f)) return slot;
     const BrdfTerms terms = eval_brdf_terms(x.material, x.brdf, wi);
     if (!(terms.pdf > 0.0f)) return slot;
-    const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival, reflected);
+    const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival);
     slot.diffuse_weight = to_half(terms.diffuse * scale);
     slot.specular_weight = to_half(terms.specular, scale);
     ray = scattered_ray(x.origin, index, direction, terms.pdf, vec3(1.0f));
@@ -718,6 +715,13 @@ static FreshSamples fresh_samples(constant FastParams& f, constant FastBindings&
         const float reach = luminance(from_half(s.specular_weight, 1.0f)), n = float(s.nearness);
         near += reach * n * n * n * n;
         near_weight += reach * n * n * n;
+    }
+    // The mean of the two chains, in half precision like most of what it is made of, often lies midway between two such
+    // numbers. It is only rounded up as often as down if the means of the chains have no digits beyond those.
+    for (u32 k = 0; k < 2u; ++k) {
+        const float n = f_max(out.counts[k], 1.0f), share = 1.0f / n;
+        out.diffuse[k] = from_half(to_half(out.diffuse[k], share), n);
+        out.specular[k] = from_half(to_half(out.specular[k], share), n);
     }
     out.nearness.sum = to_half(near);
     out.nearness.weight = to_half(near_weight);
