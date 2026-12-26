@@ -94,6 +94,12 @@ The part `transmission` of a surface is perfectly smooth glass, the rest is the 
   `v = (1 - 2 (y + jy) / height) * tan(vfov / 2)` and direction
   `normalize(forward + u right + v true_up)`.
 - Box filter: a pixel is the plain mean of its samples. No clamping of any kind.
+- Thin lens, only with an aperture radius `r > 0`: the ray above, `d`, meets the plane of focus at
+  `F = position + d * focus_distance / dot(d, forward)`. The path starts instead at a uniform point `o` of the
+  aperture — the disk of radius `r`, or a regular polygon of 5 to 9 corners on that circle — in the plane of
+  `right` and `true_up` through `position`, towards `F`. `focus_distance` is that of the target unless given.
+  An f-number `N` stands for `r = f / (2 N)` with `f = 0.012 / tan(vfov / 2)`: 35 mm film, scene units in
+  metres. The fast mode refuses an aperture.
 
 ## 5. Time
 
@@ -114,6 +120,9 @@ uses linear radiance. Luminance is Rec. 709: `0.2126 R + 0.7152 G + 0.0722 B`.
 LUT and film grain (`RenderConfig::look`) follow AgX and also reach the 8-bit image only. Grain
 multiplies the decoded sRGB value by `exp(a g - a^2 / 2)` with a standard normal `g`, so the mean light
 stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
+
+Bloom, halation, vignetting and lateral chromatic aberration act on linear radiance before AgX and reach the 8-bit
+image only; `include/sora/shared/optics.h` defines them. All are off at strength 0. The CUDA backend refuses them.
 
 ## 8. Fast mode
 
