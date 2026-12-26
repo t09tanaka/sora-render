@@ -54,8 +54,14 @@ id<MTLLibrary> MetalContext::compile(const Shader& shader, Math math, bool motio
     return library;
 }
 
-id<MTLComputePipelineState> MetalContext::pipeline(id<MTLLibrary> library, NSString* function) {
-    id<MTLFunction> entry = [library newFunctionWithName:function];
+id<MTLComputePipelineState> MetalContext::pipeline(id<MTLLibrary> library, NSString* function,
+                                                   MTLFunctionConstantValues* constants) {
+    NSError* constants_error = nil;
+    id<MTLFunction> entry = constants ? [library newFunctionWithName:function
+                                                      constantValues:constants
+                                                               error:&constants_error]
+                                      : [library newFunctionWithName:function];
+    if (constants_error) metal_failure(std::string("function ") + function.UTF8String, constants_error);
     if (!entry) throw std::runtime_error(std::string("no kernel named ") + function.UTF8String);
     NSError* error = nil;
     MTLComputePipelineDescriptor* descriptor = [MTLComputePipelineDescriptor new];

@@ -26,6 +26,7 @@ Slot<T>& slot_for(std::vector<Slot<T>>& slots, std::uint32_t index, std::uint32_
     return slots[index];
 }
 
+bool finite(Vec2 v) { return std::isfinite(v.x) && std::isfinite(v.y); }
 bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 
 void validate(const Mesh& mesh) {
@@ -33,8 +34,12 @@ void validate(const Mesh& mesh) {
         throw std::invalid_argument("mesh needs positions and a multiple of three indices");
     if (!mesh.normals.empty() && mesh.normals.size() != mesh.positions.size())
         throw std::invalid_argument("mesh normals must be empty or match positions");
-    if (!std::all_of(mesh.positions.begin(), mesh.positions.end(), finite) ||
-        !std::all_of(mesh.normals.begin(), mesh.normals.end(), finite))
+    if (!mesh.uvs.empty() && mesh.uvs.size() != mesh.positions.size())
+        throw std::invalid_argument("mesh uvs must be empty or match positions");
+    const auto all_finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(), [](auto v) { return finite(v); });
+    };
+    if (!all_finite(mesh.positions) || !all_finite(mesh.normals) || !all_finite(mesh.uvs))
         throw std::invalid_argument("mesh contains non-finite values");
     for (auto i : mesh.indices)
         if (i >= mesh.positions.size()) throw std::invalid_argument("mesh index out of range");
@@ -44,6 +49,53 @@ void validate(const MotionTransform& m) {
     for (const Affine& a : {m.open, m.close})
         if (!finite(a.c0) || !finite(a.c1) || !finite(a.c2) || !finite(a.t))
             throw std::invalid_argument("transform contains non-finite values");
+}
+
+bool in_unit_range(float x) { return x >= 0.0f && x <= 1.0f; }  // false for NaN
+bool not_negative(Vec3 v) { return finite(v) && v.x >= 0.0f && v.y >= 0.0f && v.z >= 0.0f; }
+
+// Only what is new since textures and glass; the older parameters have always been taken as they are.
+void validate(const MaterialDesc& m) {
+    if (!in_unit_range(m.transmission) || !in_unit_range(m.opacity) || !in_unit_range(m.alpha_cutoff))
+        throw std::invalid_argument("transmission, opacity and alpha_cutoff must be in [0, 1]");
+    if (!not_negative(m.absorption)) throw std::invalid_argument("absorption must be finite and not negative");
+    if (m.transmission > 0.0f && !(m.ior > 0.0f && std::isfinite(m.ior)))
+        throw std::invalid_argument("glass needs a positive index of refraction");
+}
+
+void validate(const TextureDesc& t) {
+    if (t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384)
+        throw std::invalid_argument("texture width and height must be in [1, 16384]");
+    const std::size_t values = std::size_t{t.width} * t.height * 4;
+    if (t.linear.size() + t.srgb8.size() != values || (!t.linear.empty() && !t.srgb8.empty()))
+        throw std::invalid_argument("a texture needs four values per texel, either linear or srgb8");
+    if (!std::all_of(t.linear.begin(), t.linear.end(), [](float v) { return std::isfinite(v) && v >= 0.0f; }))
+        throw std::invalid_argument("texture values must be finite and not negative");
+}
+
+bool translucent(const TextureDesc& t) {
+    for (std::size_t i = 3; i < t.linear.size(); i += 4)
+        if (t.linear[i] < 1.0f) return true;
+    for (std::size_t i = 3; i < t.srgb8.size(); i += 4)
+        if (t.srgb8[i] < 255) return true;
+    return false;
+}
+
+float mean_luminance(const TextureDesc& t) {
+    double sum = 0.0;
+    const std::vector<Texel> values = texels(t);
+    for (const Texel& v : values) sum += static_cast<double>(luminance(v.color));
+    return static_cast<float>(sum / static_cast<double>(values.size()));
+}
+
+void validate(const FogDesc& f) {
+    if (!(f.density >= 0.0f && std::isfinite(f.density)) || !(f.height_falloff >= 0.0f && std::isfinite(f.height_falloff)) ||
+        !std::isfinite(f.base_height))
+        throw std::invalid_argument("fog density and height falloff must be finite and not negative");
+    if (!not_negative(f.scatter_albedo) || max_component(f.scatter_albedo) > 1.0f || !not_negative(f.inscatter_radiance))
+        throw std::invalid_argument("fog albedo must be in [0, 1] and its radiance not negative");
+    if (!(f.anisotropy_g > -1.0f && f.anisotropy_g < 1.0f))
+        throw std::invalid_argument("fog anisotropy must be between -1 and 1");
 }
 
 template <class... F>
@@ -69,6 +121,13 @@ MaterialDesc make_emitter(Vec3 radiance) {
     return m;
 }
 
+MaterialDesc make_glass(float ior, Vec3 absorption) {
+    MaterialDesc m = make_material(vec3(1.0f), 0.0f, 0.0f, 1.0f, ior);
+    m.transmission = 1.0f;
+    m.absorption = absorption;
+    return m;
+}
+
 Affine identity() { return {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 0}}; }
 Affine translation(Vec3 t) {
     Affine m = identity();
@@ -83,6 +142,10 @@ Affine rotation_x(float a) {
 Affine rotation_y(float a) {
     const float c = std::cos(a), s = std::sin(a);
     return {{c, 0, -s}, {0, 1, 0}, {s, 0, c}, {0, 0, 0}};
+}
+Affine rotation_z(float a) {
+    const float c = std::cos(a), s = std::sin(a);
+    return {{c, s, 0}, {-s, c, 0}, {0, 0, 1}, {0, 0, 0}};
 }
 Affine operator*(const Affine& a, const Affine& b) {
     return {transform_vector(a, b.c0), transform_vector(a, b.c1), transform_vector(a, b.c2),
@@ -140,6 +203,23 @@ SceneDelta& SceneDelta::set_environment(Vec3 radiance) {
     return *this;
 }
 
+SceneDelta& SceneDelta::set_texture(Handle<TextureDesc> h, TextureDesc texture) {
+    ops_.push_back(SetTexture{h, std::make_shared<const TextureDesc>(std::move(texture))});
+    return *this;
+}
+SceneDelta& SceneDelta::set_environment_map(TextureDesc map) {
+    ops_.push_back(SetEnvironmentMap{std::make_shared<const TextureDesc>(std::move(map))});
+    return *this;
+}
+SceneDelta& SceneDelta::remove_environment_map() {
+    ops_.push_back(SetEnvironmentMap{});
+    return *this;
+}
+SceneDelta& SceneDelta::set_fog(FogDesc fog) {
+    ops_.push_back(SetFog{fog});
+    return *this;
+}
+
 std::atomic<std::uint64_t> SceneSession::next_version_{1};
 
 SceneSession::SceneSession() { current_.state = std::make_shared<const SceneState>(); }
@@ -147,6 +227,7 @@ SceneSession::SceneSession() { current_.state = std::make_shared<const SceneStat
 Handle<Mesh> SceneSession::reserve_mesh() { return {reserved_meshes_++, 1}; }
 Handle<MaterialDesc> SceneSession::reserve_material() { return {reserved_materials_++, 1}; }
 Handle<Instance> SceneSession::reserve_instance() { return {reserved_instances_++, 1}; }
+Handle<TextureDesc> SceneSession::reserve_texture() { return {reserved_textures_++, 1}; }
 
 Snapshot SceneSession::commit(const SceneDelta& delta) {
     // Work on a copy (mesh data is shared, not copied) and publish it only if every edit is valid.
@@ -164,6 +245,7 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     dirty |= DirtyBits::Topology | DirtyBits::Points;
                 },
                 [&](const SceneDelta::SetMaterial& e) {
+                    validate(e.value);
                     slot_for(next->materials, e.h.index, e.h.generation, reserved_materials_, "material").value =
                         e.value;
                     dirty |= DirtyBits::Material;
@@ -209,6 +291,21 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                 },
                 [&](const SceneDelta::SetCamera& e) { next->camera = e.value; },
                 [&](const SceneDelta::SetEnvironment& e) { next->environment = e.value; },
+                [&](const SceneDelta::SetTexture& e) {
+                    validate(*e.value);
+                    slot_for(next->textures, e.h.index, e.h.generation, reserved_textures_, "texture").value =
+                        TextureState{e.value, translucent(*e.value), mean_luminance(*e.value)};
+                    dirty |= DirtyBits::Texture;
+                },
+                [&](const SceneDelta::SetEnvironmentMap& e) {
+                    if (e.value) validate(*e.value);
+                    next->environment_map = e.value;
+                    dirty |= DirtyBits::Texture;
+                },
+                [&](const SceneDelta::SetFog& e) {
+                    validate(e.value);
+                    next->fog = e.value;
+                },
             },
             op);
     }
@@ -219,13 +316,45 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                 "material used by an instance");
     }
 
+    for (const auto& slot : next->materials) {
+        if (!slot.value) continue;
+        for (std::uint32_t texture : {slot.value->base_color_tex, slot.value->roughness_tex, slot.value->emission_tex})
+            if (texture != kNoTexture && (texture >= next->textures.size() || !next->textures[texture].value))
+                throw std::invalid_argument("a material uses a texture that does not exist");
+    }
+
     current_ = {std::move(next), current_.revision + 1, dirty, current_.state};
     return current_;
 }
 
 bool same_world(const SceneState& a, const SceneState& b) {
     return &a == &b || (a.environment == b.environment && a.meshes == b.meshes && a.materials == b.materials &&
-                        a.instances == b.instances);
+                        a.instances == b.instances && a.textures == b.textures &&
+                        a.environment_map == b.environment_map && a.fog == b.fog);
+}
+
+std::uint32_t features(const SceneState& state) {
+    std::uint32_t bits = 0;
+    if (state.fog.density > 0.0f) bits |= kFeatureFog;
+    if (state.environment_map) bits |= kFeatureEnvironmentMap;
+    for (const auto& slot : state.instances) {
+        if (!slot.value || !slot.value->visible) continue;
+        const MaterialDesc& m = *state.materials[slot.value->material.index].value;
+        if (m.transmission > 0.0f) bits |= kFeatureGlass;
+        if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
+        for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.emission_tex})
+            if (texture != kNoTexture) bits |= kFeatureTextures;
+        if (m.base_color_tex != kNoTexture && state.textures[m.base_color_tex].value->translucent)
+            bits |= kFeatureCutouts;
+    }
+    return bits;
+}
+
+std::vector<std::shared_ptr<const TextureDesc>> all_textures(const SceneState& state) {
+    std::vector<std::shared_ptr<const TextureDesc>> list;
+    for (const auto& slot : state.textures) list.push_back(slot.value ? slot.value->data : nullptr);
+    if (state.environment_map) list.push_back(state.environment_map);
+    return list;
 }
 
 bool same_lighting(const SceneState& a, const SceneState& b) {
@@ -270,8 +399,13 @@ DrawList build_draw_list(const SceneState& state) {
         if (!slot.value || !slot.value->visible) continue;
         const Instance& in = *slot.value;
         DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index};
-        const Vec3 emission = state.materials[in.material.index].value->emission;
+        const MaterialDesc& material = *state.materials[in.material.index].value;
+        const Vec3 emission = material.emission;
         if (!is_black(emission)) {
+            // A texture counts with its mean. Any part of it may be brighter, so its light always keeps some chance.
+            double power = luminance(emission);
+            if (material.emission_tex != kNoTexture)
+                power *= std::max(state.textures[material.emission_tex].value->mean, 1e-3f);
             const Mesh& mesh = *state.meshes[in.mesh.index].value->data;
             // Picking probabilities use the mid-shutter area. The area density itself is computed
             // at each path's own time, so moving lights stay unbiased.
@@ -283,7 +417,7 @@ DrawList build_draw_list(const SceneState& state) {
                 const Vec3 c = transform_point(mid, mesh.positions[mesh.indices[p * 3 + 2]]);
                 const double area = 0.5 * length(cross(b - a, c - a));
                 list.lights.push_back({static_cast<std::uint32_t>(list.instances.size()), p, 0.0f, 0.0f});
-                weights.push_back(std::max(area, 1e-12) * luminance(emission));
+                weights.push_back(std::max(area, 1e-12) * power);
             }
         }
         list.instances.push_back(d);

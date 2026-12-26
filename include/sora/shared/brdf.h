@@ -1,5 +1,6 @@
 // Opaque PBR surface: Lambert diffuse under a GGX specular lobe. Definition and conventions:
 // docs/RENDERING_CONTRACT.md section 3. Directions are local, with the shading normal at +z.
+// What textures, holes and glass add to it: surface.h.
 #ifndef SORA_SHARED_BRDF_H
 #define SORA_SHARED_BRDF_H
 
@@ -7,6 +8,9 @@
 
 namespace sora {
 
+SORA_CONSTANT u32 kNoTexture = 0xffffffffu;
+
+// The defaults are neutral: an opaque, untextured surface.
 struct Material {
     Vec3 base_color;
     float roughness;
@@ -14,12 +18,22 @@ struct Material {
     float metallic;
     float specular;
     float ior;
-    float pad0, pad1;
+    float transmission;      // share of the surface that is smooth glass
+    float opacity = 1.0f;    // share of the surface that is there at all, times the alpha of base_color_tex
+    Vec3 absorption;         // inside of glass, per unit of length
+    float alpha_cutoff;      // above zero: whatever is less opaque than this is a hole, the rest is solid
+    u32 base_color_tex = kNoTexture;  // each multiplies its value: RGB,
+    u32 roughness_tex = kNoTexture;   // green channel,
+    u32 emission_tex = kNoTexture;    // RGB
+    u32 pad0;
 };
-static_assert(sizeof(Material) == 48, "Material layout");
+static_assert(sizeof(Material) == 80, "Material layout");
 SORA_HD bool operator==(Material a, Material b) {
     return a.base_color == b.base_color && a.roughness == b.roughness && a.emission == b.emission &&
-           a.metallic == b.metallic && a.specular == b.specular && a.ior == b.ior;
+           a.metallic == b.metallic && a.specular == b.specular && a.ior == b.ior &&
+           a.transmission == b.transmission && a.opacity == b.opacity && a.absorption == b.absorption &&
+           a.alpha_cutoff == b.alpha_cutoff && a.base_color_tex == b.base_color_tex &&
+           a.roughness_tex == b.roughness_tex && a.emission_tex == b.emission_tex;
 }
 
 struct BrdfEval {

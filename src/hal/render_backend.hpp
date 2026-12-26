@@ -55,7 +55,7 @@ struct UploadStats {
 
 // Stages of the wavefront path tracer.
 struct StageTimes {
-    double raygen = 0, trace = 0, shade = 0, shadow = 0, accumulate = 0, tonemap = 0;
+    double raygen = 0, trace = 0, medium = 0, shade = 0, shadow = 0, accumulate = 0, tonemap = 0;
 };
 
 // GPU time of one kernel of the fast mode, summed over its dispatches.

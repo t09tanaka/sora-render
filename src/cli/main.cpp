@@ -22,8 +22,9 @@
 
 namespace {
 
-constexpr const char* kUsage = R"(usage: sora-cli --scene <name> [options]
-  --scene <furnace|cornell|multilight|moving_shadow>
+constexpr const char* kUsage = R"(usage: sora-cli --scene <name> | --scene-file <file.json> [options]
+  --scene <furnace|cornell|multilight|moving_shadow|cinema_rain>
+  --scene-file <file.json>     a scene of your own instead, see docs/SCENE_FILE.md
   --backend <metal|cpu>        default: metal
   --mode <pt|fast>             pt: unbiased path tracing, the default. fast: light samples reused
                                across frames and pixels, adaptive sampling and a denoiser; meant
@@ -62,7 +63,7 @@ struct FrameRange {
 };
 
 struct Options {
-    std::string scene, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
+    std::string scene, scene_file, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
@@ -117,6 +118,7 @@ Options parse(int argc, char** argv) {
         if (i + 1 >= argc) throw UsageError{"missing value or unknown option: " + std::string(flag)};
         const char* value = argv[++i];
         if (flag == "--scene") o.scene = value;
+        else if (flag == "--scene-file") o.scene_file = value;
         else if (flag == "--backend") o.backend = value;
         else if (flag == "--width") o.config.width = parse_count(flag, value);
         else if (flag == "--height") o.config.height = parse_count(flag, value);
@@ -141,7 +143,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--denoise") o.denoise = parse_switch(flag, value);
         else throw UsageError{"unknown option: " + std::string(flag)};
     }
-    if (o.scene.empty()) throw UsageError{"--scene is required"};
+    if (o.scene.empty() == o.scene_file.empty()) throw UsageError{"one of --scene and --scene-file is required"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
@@ -177,6 +179,14 @@ sora::io::FrameWriter::Files output_files(const Options& o, std::uint32_t frame)
     return files;
 }
 
+// The name of a file without its directory and extension, in characters that need no escaping.
+std::string identifier(const std::string& path) {
+    std::string name = std::filesystem::path(path).stem().string();
+    for (char& c : name)
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-')) c = '_';
+    return name;
+}
+
 std::uint64_t invalid_samples(const sora::hal::RenderStats& s) {
     return s.nan_count + s.inf_count + s.time_mismatch_count;
 }
@@ -202,7 +212,11 @@ int run(Options o) {
     sora::hal::validate(o.config);
     output_files(o, 0);  // reports conflicting names before anything is rendered
 
-    auto program = sora::scene::make_builtin_scene(o.scene);
+    const auto make_scene = [&] {
+        return o.scene_file.empty() ? sora::scene::make_builtin_scene(o.scene) : sora::io::load_scene(o.scene_file);
+    };
+    const std::string scene_name = o.scene_file.empty() ? o.scene : identifier(o.scene_file);
+    auto program = make_scene();
     sora::scene::SceneDelta delta = program.evaluate(shot.time.value_or(0.0f));
     sora::scene::Camera base = program.session.current().state->camera;
     if (shot.camera_position) base.position = *shot.camera_position;
@@ -215,9 +229,9 @@ int run(Options o) {
         for (std::uint32_t k = 0; k < sora::scene::kTrackFrames; ++k)
             cameras.push_back(sora::scene::track_camera(base, k));
         // Export the state at the shot time without disturbing the session that renders.
-        auto exported = sora::scene::make_builtin_scene(o.scene);
+        auto exported = make_scene();
         const auto snapshot = exported.session.commit(exported.evaluate(shot.time.value_or(0.0f)));
-        sora::io::write_text(o.export_scene, sora::io::scene_json(o.scene, *snapshot.state, o.config, cameras));
+        sora::io::write_text(o.export_scene, sora::io::scene_json(scene_name, *snapshot.state, o.config, cameras));
         if (o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.diagnostics.empty()) return 0;
     }
 
@@ -229,7 +243,7 @@ int run(Options o) {
     std::vector<double> frame_ms;
     std::uint64_t hidden_invalid = 0;
     sora::io::RunInfo info;
-    info.scene = o.scene;
+    info.scene = scene_name;
 
     const auto start = Clock::now();
     auto backend = sora::hal::make_backend(o.backend);

@@ -1,4 +1,4 @@
-// File formats at the edge of the program: PNG out, shot JSON in, diagnostics JSON out.
+// File formats at the edge of the program: images, scenes and shots in, images and diagnostics out.
 #pragma once
 
 #include <cstdint>
@@ -16,6 +16,12 @@ namespace sora::io {
 // qoi.hpp.
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
                std::span<const std::uint8_t> rgba8);
+// PNG, QOI, Radiance HDR and whatever else the system reads. `srgb` says what 8-bit values are: colours, or plain numbers
+// such as roughness. Throws std::runtime_error.
+scene::TextureDesc load_image(const std::string& path, bool srgb);
+// A scene file, described in docs/SCENE_FILE.md. Throws std::runtime_error naming the offending key or line, or
+// std::invalid_argument for values that no scene may have.
+scene::Program load_scene(const std::string& path);
 void write_text(const std::string& path, const std::string& text);
 // Scene-referred linear RGB as raw little-endian float32, width * height * 3 values, row 0 at the
 // top: numpy.fromfile(path, "<f4").reshape(height, width, 3). Creates missing parent directories.

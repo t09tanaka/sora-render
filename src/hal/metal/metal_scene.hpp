@@ -32,12 +32,18 @@ public:
     id<MTLBuffer> instances, materials, lights;  // GpuInstance, Material, LightItem
     id<MTLBuffer> light_triangles, light_table;  // LightTriangle, AliasEntry
     id<MTLBuffer> light_motion;                  // LightMotion
+    id<MTLBuffer> textures;                      // GpuTexture; the last one is the environment map, if there is one
 
 private:
     struct Mesh {
         std::uint64_t topology_version = 0, points_version = 0;
-        id<MTLBuffer> positions, normals, indices;
+        id<MTLBuffer> positions, normals, uvs, indices;
         id<MTLAccelerationStructure> blas;
+    };
+
+    struct Texture {
+        std::shared_ptr<const scene::TextureDesc> source;
+        id<MTLBuffer> texels;
     };
 
     // What a light is, whatever else is drawn before it.
@@ -50,6 +56,7 @@ private:
 
     void replace(const scene::Snapshot& snapshot, UploadStats& stats);
     void sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& mesh, UploadStats& stats);
+    void sync_textures(const scene::SceneState& state);
     void build_instances(const scene::DrawList& list);
     void build_tlas(const scene::DrawList& list);
     void build_lights(const scene::SceneState& state, const scene::DrawList& list);
@@ -58,6 +65,7 @@ private:
     MetalContext* context_;
     std::shared_ptr<const scene::SceneState> state_;
     std::vector<Mesh> meshes_;
+    std::vector<Texture> textures_;
     std::vector<id<MTLResource>> resident_;
     id<MTLAccelerationStructure> tlas_;
     std::uint32_t light_count_ = 0;

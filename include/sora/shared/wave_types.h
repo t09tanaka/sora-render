@@ -4,7 +4,8 @@
 #ifndef SORA_SHARED_WAVE_TYPES_H
 #define SORA_SHARED_WAVE_TYPES_H
 
-#include "sora/shared/brdf.h"
+#include "sora/shared/surface.h"
+#include "sora/shared/volume.h"
 
 namespace sora {
 
@@ -21,7 +22,25 @@ SORA_CONSTANT u32 kDimBsdf = 0u;
 SORA_CONSTANT u32 kDimLobeAndRoulette = 1u;
 SORA_CONSTANT u32 kDimLight = 2u;
 
+// The medium stage has its own dimensions, beyond those of the deepest bounce.
+SORA_CONSTANT u32 kDimMedium = 256u;
+SORA_CONSTANT u32 kDimsPerSegment = 2u;
+SORA_CONSTANT u32 kDimMediumLight = 0u;
+SORA_CONSTANT u32 kDimMediumDistance = 1u;
+// Light samples in the fog along the ray from the camera, whose noise shows most, and along all others.
+SORA_CONSTANT u32 kFogSamplesFirst = 4u;
+SORA_HD u32 fog_samples(u32 depth) { return depth == 0u ? kFogSamplesFirst : 1u; }
+
 SORA_CONSTANT u32 kRouletteStart = 3u;
+
+// What a scene uses beyond opaque, untextured surfaces in clear air. Backends skip the rest.
+SORA_CONSTANT u32 kFeatureTextures = 1u;
+SORA_CONSTANT u32 kFeatureCutouts = 2u;
+SORA_CONSTANT u32 kFeatureGlass = 4u;
+SORA_CONSTANT u32 kFeatureEnvironmentMap = 8u;
+SORA_CONSTANT u32 kFeatureFog = 16u;
+
+SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass
 
 struct RayItem {
     Vec3 origin;
@@ -75,7 +94,7 @@ struct FrameParams {
     u32 max_bounces;
     u32 light_count;
     u32 total_spp;
-    u32 pad0;
+    u32 environment_tex;  // or kNoTexture
 };
 static_assert(sizeof(FrameParams) == 96, "FrameParams layout");
 

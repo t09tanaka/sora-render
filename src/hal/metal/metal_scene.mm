@@ -26,6 +26,7 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::DrawList list = scene::build_draw_list(state);
     meshes_.resize(state.meshes.size());
     for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);
+    sync_textures(state);
     std::vector<Material> values(state.materials.size());
     for (std::size_t i = 0; i < values.size(); ++i)
         if (state.materials[i].value) values[i] = *state.materials[i].value;
@@ -78,6 +79,8 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
     dst.normals = mesh.normals.empty() ? nil : context_->shared_buffer(mesh.normals);
     vertex_bytes += mesh.normals.size() * sizeof(Vec3);
     if (new_topology) {
+        dst.uvs = mesh.uvs.empty() ? nil : context_->shared_buffer(mesh.uvs);
+        stats.vertex_upload_bytes += mesh.uvs.size() * sizeof(Vec2);
         dst.indices = context_->shared_buffer(mesh.indices);
         stats.index_bytes += mesh.indices.size() * sizeof(std::uint32_t);
     }
@@ -99,12 +102,25 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
     dst.points_version = src.points_version;
 }
 
+void MetalScene::sync_textures(const scene::SceneState& state) {
+    const auto images = scene::all_textures(state);
+    textures_.resize(images.size());
+    std::vector<GpuTexture> data(images.size());
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        if (textures_[i].source != images[i])
+            textures_[i] = {images[i], images[i] ? context_->shared_buffer(scene::texels(*images[i])) : nil};
+        if (images[i]) data[i] = {textures_[i].texels.gpuAddress, images[i]->width, images[i]->height};
+    }
+    textures = context_->shared_buffer(data);
+}
+
 void MetalScene::build_instances(const scene::DrawList& list) {
     std::vector<GpuInstance> data;
     for (const scene::DrawInstance& in : list.instances) {
         const Mesh& m = meshes_[in.mesh];
         data.push_back({in.transform.open, in.transform.close, m.positions.gpuAddress,
-                        m.normals ? m.normals.gpuAddress : 0, m.indices.gpuAddress, in.material, in.first_light});
+                        m.normals ? m.normals.gpuAddress : 0, m.indices.gpuAddress,
+                        m.uvs ? m.uvs.gpuAddress : 0, in.material, in.first_light});
     }
     instances = context_->shared_buffer(data);
 }
@@ -120,7 +136,10 @@ void MetalScene::build_tlas(const scene::DrawList& list) {
         [blases addObject:m.blas];
         resident_.insert(resident_.end(), {m.blas, m.positions, m.indices});
         if (m.normals) resident_.push_back(m.normals);
+        if (m.uvs) resident_.push_back(m.uvs);
     }
+    for (const Texture& t : textures_)
+        if (t.texels) resident_.push_back(t.texels);
 
     static_assert(sizeof(MTLPackedFloat4x3) == sizeof(Affine));
     MTLInstanceAccelerationStructureDescriptor* descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];

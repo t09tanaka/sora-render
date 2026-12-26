@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-foreach(name shared restir filter film qoi frame_writer furnace statistics parity scene_sync scene_export time fast fast_changes)
+foreach(name shared restir filter film qoi frame_writer furnace statistics parity scene_sync scene_export time fast fast_changes cinema scene_file)
   add_executable(test_${name} test_${name}.cpp)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_${name} PRIVATE sora sora-oracle)
@@ -9,6 +9,8 @@ foreach(name shared restir filter film qoi frame_writer furnace statistics parit
   # Each test already uses every core and the GPU.
   set_tests_properties(${name} PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
 endforeach()
+
+target_compile_definitions(test_scene_file PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
 
 add_test(NAME oracle_independence
   COMMAND ${CMAKE_COMMAND} -DORACLE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/oracle
@@ -21,6 +23,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             ${CMAKE_CURRENT_SOURCE_DIR}/shared_headers.cu)
 endif()
 
+add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
+  --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
 add_test(NAME cli_usage_error COMMAND sora-cli --scene no_such_scene)
 set_tests_properties(cli_usage_error PROPERTIES WILL_FAIL ON)
 

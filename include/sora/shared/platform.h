@@ -67,6 +67,10 @@ SORA_HD float f_cos(float x) { return SORA_MATH(cos)(x); }
 SORA_HD float f_log2(float x) { return SORA_MATH(log2)(x); }
 SORA_HD float f_exp(float x) { return SORA_MATH(exp)(x); }
 SORA_HD float f_pow(float x, float y) { return SORA_MATH(pow)(x, y); }
+SORA_HD float f_atan(float x) { return SORA_MATH(atan)(x); }
+SORA_HD float f_atan2(float y, float x) { return SORA_MATH(atan2)(y, x); }
+SORA_HD float f_acos(float x) { return SORA_MATH(acos)(x); }
+SORA_HD float f_tan(float x) { return SORA_MATH(tan)(x); }
 SORA_HD float f_floor(float x) { return SORA_MATH(floor)(x); }
 SORA_HD float f_abs(float x) { return SORA_MATH(fabs)(x); }
 SORA_HD float f_min(float a, float b) { return a < b ? a : b; }

@@ -1,9 +1,10 @@
-# Rendering contract (v0.3)
+# Rendering contract (v0.4)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
-text, never against each other. All quantities are linear, scene-referred RGB. Sections 1 to 7
-define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
+text, never against each other. The oracle covers opaque, untextured scenes in clear air; everything
+else (sections 3.1 to 3.3, 9 and environment maps) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
+and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
 
 ## 1. Geometry
 
@@ -31,7 +32,10 @@ define the reference mode (`--mode pt`); section 8 says what the fast mode may d
 - A material with non-zero `emission` radiates that constant radiance from its **front side
   only** (decided with the original, unflipped `ng`: visible iff `dot(ng, wo) > 0`).
 - Emitters also scatter light according to their BRDF.
-- A ray that leaves the scene receives the constant `environment` radiance.
+- A ray that leaves the scene receives the constant `environment` radiance plus, if there is one, that of the
+  environment map in its direction `d`. The map is equirectangular, with its upper edge at `+y`:
+  `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - acos(d.y) / pi`. It is found by scattered rays only, so small bright
+  spots in it are noisy; use an emitter for the sun.
 
 ## 3. BRDF
 
@@ -48,8 +52,35 @@ Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`.
   `G2 = 1 / (1 + Lambda(wo) + Lambda(wi))`.
 - `f = f_d + f_s`. With `specular = 0, metallic = 0` this is exactly Lambert.
 
-Single scattering only: no multiple-scattering compensation. The surface is opaque; there is
-no transmission.
+Single scattering only: no multiple-scattering compensation.
+
+### 3.1 Textures
+
+Meshes may carry texture coordinates `(u, v)`, interpolated like positions; without them they are `(0, 0)`. `(0, 0)` is
+the lower left corner of the image and `(1, 1)` the upper right one. Images repeat. Values are interpolated bilinearly
+between texel centres, after sRGB data have been decoded. There is no other filter: samples within the pixel do that.
+The base colour is multiplied by the RGB of its texture, the roughness by green, the emission by RGB.
+
+### 3.2 Holes
+
+`a = opacity * alpha`, with the alpha of the base colour texture. With `alpha_cutoff = 0`, a ray meets the surface with
+the probability `a` and otherwise passes as if there was none. With a cutoff above zero it meets the surface if and only
+if `a >= alpha_cutoff`. Passing is not a scattering event. This holds for every ray, shadow rays included.
+
+### 3.3 Glass
+
+The part `transmission` of a surface is perfectly smooth glass, the rest is the BRDF above. `roughness`, `metallic` and
+`specular` do not apply to the glass.
+
+- Meshes of glass are closed. The front side borders on air, the back side on the inside with the index `ior`. Glass
+  within glass is not supported.
+- Light is reflected with the exact unpolarised Fresnel reflectance (one under total internal reflection) and refracted
+  by Snell's law otherwise. Refracted light is multiplied by `base_color` at every crossing.
+- Normals are the shading normals; where these would send light to the wrong side, the geometric one.
+- Light loses `1 - exp(-absorption * distance)` on its way inside.
+- Radiance inside is given divided by `ior^2`, which leaves it unchanged by refraction. It makes no difference unless
+  a camera or an emitter is inside.
+- Glass blocks shadow rays. Light through it is found by scattered rays, and small bright lamps behind it are noisy.
 
 ## 4. Camera and film
 
@@ -85,7 +116,8 @@ stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
 
 ## 8. Fast mode
 
-`--mode fast` estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
+`--mode fast` does not support textures, holes, glass, environment maps and fog yet, and refuses scenes that use them.
+It estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
 
 - **Pixels.** Light is computed for the surface at the pixel centre only. Pixels that show several surfaces
@@ -127,3 +159,15 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
 - **Samples.** `spp`, at most 1024, is a lower limit. Noisy pixels get up to 8 more, the first frame of a sequence
   64 in total and surfaces that have just come into view 4. A hidden frame (`--warmup`) starts a sequence
   with 4 instead.
+
+## 9. Fog
+
+- The extinction at height `y` is `density * exp(-height_falloff * (y - base_height))` per unit of length. `density = 0`
+  means no fog, down to the last bit of the image. Fog fills everything but the inside of glass.
+- Any segment of a path, shadow rays included, is dimmed by `T = exp(-integral of the extinction)`, in closed form.
+- The part `scatter_albedo` of what is lost is scattered, once. It comes
+  - from emitters, by the Henyey-Greenstein phase function with the mean cosine `anisotropy_g` (positive: forward), and
+  - from `inscatter_radiance`, the same from all directions, which stands for all other light, such as the sky and light
+    scattered more than once.
+- Scattering in the fog counts as an event of section 6, after which the path ends. Light that reaches the fog through
+  glass is missing.

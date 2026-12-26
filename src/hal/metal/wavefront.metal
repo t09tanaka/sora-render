@@ -1,10 +1,25 @@
-// Wavefront path tracing kernels: RayGen -> Intersect -> Shade -> Shadow -> Accumulate.
+// Wavefront path tracing kernels: RayGen -> Intersect -> Medium -> Shade -> Shadow -> Accumulate.
 //
 // All arithmetic lives in include/sora/shared; this file only moves records between buffers and
 // drives the Metal intersector. Every ray is traced at time[path_id].
 //
 // Compiled at run time from an embedded, include-flattened copy (see cmake/EmbedShader.cmake), once
-// for each value of SORA_MOTION.
+// for each value of SORA_MOTION. What a scene does not use is left out of its kernels.
+
+constant u32 kFeatures [[function_constant(kConstantFeatures)]];
+constant bool kTextures = (kFeatures & kFeatureTextures) != 0;
+constant bool kCutouts = (kFeatures & kFeatureCutouts) != 0;
+constant bool kGlass = (kFeatures & kFeatureGlass) != 0;
+constant bool kEnvironmentMap = (kFeatures & kFeatureEnvironmentMap) != 0;
+constant bool kFog = (kFeatures & kFeatureFog) != 0;
+
+// What kernels know about the scene.
+struct World {
+    device const GpuInstance* instances;
+    device const Material* materials;
+    device const LightItem* lights;
+    device const GpuTexture* textures;
+};
 
 static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
     Vec3 current = radiance[path];
@@ -27,12 +42,114 @@ static Triangle world_triangle(device const GpuInstance& in, u32 primitive, Affi
     return t;
 }
 
+static Texel sample_texture(World world, u32 index, Vec2 uv, bool clamp_rows) {
+    const GpuTexture texture = world.textures[index];
+    const BilinearTap t = bilinear_tap(uv, texture.width, texture.height, clamp_rows);
+    return mix_texels(t, texture.texels[t.i00], texture.texels[t.i10], texture.texels[t.i01], texture.texels[t.i11]);
+}
+
+static Vec2 surface_uv(device const GpuInstance& in, u32 primitive, float b1, float b2) {
+    if (!in.uvs) return vec2(0.0f, 0.0f);
+    return Vec2(in.uvs[in.indices[primitive * 3]]) * (1.0f - b1 - b2) +
+           Vec2(in.uvs[in.indices[primitive * 3 + 1]]) * b1 + Vec2(in.uvs[in.indices[primitive * 3 + 2]]) * b2;
+}
+
+static float surface_coverage(World world, device const GpuInstance& in, u32 primitive, float b1, float b2) {
+    const Material m = world.materials[in.material];
+    float alpha = 1.0f;
+    if (m.base_color_tex != kNoTexture)
+        alpha = sample_texture(world, m.base_color_tex, surface_uv(in, primitive, b1, b2), false).alpha;
+    return coverage(m, alpha);
+}
+
+static Material textured(World world, Material m, Vec2 uv) {
+    if (m.base_color_tex != kNoTexture)
+        m.base_color = m.base_color * sample_texture(world, m.base_color_tex, uv, false).color;
+    if (m.roughness_tex != kNoTexture)
+        m.roughness = m.roughness * sample_texture(world, m.roughness_tex, uv, false).color.y;
+    if (m.emission_tex != kNoTexture)
+        m.emission = m.emission * sample_texture(world, m.emission_tex, uv, false).color;
+    return m;
+}
+
+// Closest hit, or with `any` any hit, at shutter time t. A ray that finds a hole starts over behind it. The closest
+// hit is needed for that in any case, so that nothing in front of the hole is missed.
+static HitItem trace(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, bool any, u32 seed,
+                     u32 pixel, u32 sample, u32 segment) {
+    metal::raytracing::ray r = make_ray(origin, direction, t_max);
+    HitItem hit;
+    hit.b1 = 0.0f;
+    hit.b2 = 0.0f;
+    for (;;) {
+        const auto found = make_intersector(any && !kCutouts).intersect(r, tlas, 0xffu SORA_AT_TIME(t));
+        hit.distance = found.distance;
+        hit.instance = kNoHit;
+        hit.primitive = 0;
+        if (found.type != metal::raytracing::intersection_type::triangle) return hit;
+        hit.instance = found.instance_id;
+        hit.primitive = found.primitive_id;
+        hit.b1 = found.triangle_barycentric_coord.x;
+        hit.b2 = found.triangle_barycentric_coord.y;
+        if (!kCutouts || hole_random(seed, pixel, sample, segment, hit.instance, hit.primitive) <
+                             surface_coverage(world, world.instances[hit.instance], hit.primitive, hit.b1, hit.b2))
+            return hit;
+        r.min_distance = behind_hole(hit.distance);
+    }
+}
+
+// A point chosen on one of the lights, at shutter time t.
+struct LightPoint {
+    LightItem item;
+    Vec3 position, normal;
+    float double_area;
+    Sample2 barycentrics;
+};
+static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t) {
+    u32 light = 0;
+    for (u32 count = light_count - 1; count > 0;) {  // first entry with u < cdf
+        const u32 half_count = count / 2;
+        if (u.x < world.lights[light + half_count].cdf) {
+            count = half_count;
+        } else {
+            light += half_count + 1;
+            count -= half_count + 1;
+        }
+    }
+    LightPoint p;
+    p.item = world.lights[light];
+    device const GpuInstance& in = world.instances[p.item.instance];
+    const Triangle tri = world_triangle(in, p.item.primitive, lerp(Affine(in.open), Affine(in.close), t));
+    const Sample2 b = sample_triangle(reuse_after_pick(u, p.item.cdf, p.item.pick_pdf));
+    const Vec3 point = tri.v0 * (1.0f - b.x - b.y) + tri.v1 * b.x + tri.v2 * b.y;
+    const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+    p.double_area = length(area_normal);
+    p.normal = area_normal / p.double_area;
+    p.position = offset_origin(point, p.normal);
+    p.barycentrics = b;
+    return p;
+}
+
+// Light from a point of an emitter, on average over the rays that find a hole there.
+static Vec3 light_emission(World world, LightPoint p) {
+    device const GpuInstance& in = world.instances[p.item.instance];
+    Vec3 emission = world.materials[in.material].emission;
+    if (kTextures) {
+        const u32 texture = world.materials[in.material].emission_tex;
+        const Vec2 uv = surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
+        if (texture != kNoTexture) emission = emission * sample_texture(world, texture, uv, false).color;
+    }
+    if (kCutouts)
+        emission = emission * surface_coverage(world, in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
+    return emission;
+}
+
 kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
                    device float* time [[buffer(kBufTime)]],
                    device Vec3* throughput [[buffer(kBufThroughput)]],
                    device Vec3* radiance [[buffer(kBufRadiance)]],
                    device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
+                   device u32* medium [[buffer(kBufMedium)]],
                    device RayItem* rays [[buffer(kBufRaysOut)]],
                    device QueueState& queues [[buffer(kBufQueues)]],
                    u32 path [[thread_position_in_grid]]) {
@@ -44,6 +161,7 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     throughput[path] = vec3(1.0f);
     radiance[path] = vec3(0.0f);
     bsdf_pdf[path] = 0.0f;
+    if (kGlass || kFog) medium[path] = kNoMedium;
     RayItem ray;
     ray.origin = frame.camera.position;
     ray.t_max = 1e30f;
@@ -71,30 +189,99 @@ kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
     stats.shadow_rays += shadows;
 }
 
-kernel void intersect(constant StageParams& stage [[buffer(kBufStage)]],
+kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
+                      constant WaveParams& wave [[buffer(kBufWave)]],
+                      constant StageParams& stage [[buffer(kBufStage)]],
                       device const float* time [[buffer(kBufTime)]],
                       device const RayItem* rays [[buffer(kBufRaysIn)]],
                       device HitItem* hits [[buffer(kBufHits)]],
                       device const QueueState& queues [[buffer(kBufQueues)]],
+                      device const GpuInstance* instances [[buffer(kBufInstances)]],
+                      device const Material* materials [[buffer(kBufMaterials)]],
+                      device const LightItem* lights [[buffer(kBufLights)]],
+                      device const GpuTexture* textures [[buffer(kBufTextures)]],
                       Tlas tlas [[buffer(kBufTlas)]],
                       u32 i [[thread_position_in_grid]]) {
     if (i >= queues.ray_count[stage.in_queue]) return;
     const RayItem ray = rays[i];
-    const auto r = make_intersector(false).intersect(make_ray(ray.origin, ray.direction, ray.t_max), tlas,
-                                                     0xffu SORA_AT_TIME(time[ray.path_id]));
-    HitItem hit;
-    hit.distance = r.distance;
-    hit.instance = kNoHit;
-    hit.primitive = 0;
-    hit.b1 = 0.0f;
-    hit.b2 = 0.0f;
-    if (r.type == metal::raytracing::intersection_type::triangle) {
-        hit.instance = r.instance_id;
-        hit.primitive = r.primitive_id;
-        hit.b1 = r.triangle_barycentric_coord.x;
-        hit.b2 = r.triangle_barycentric_coord.y;
-    }
-    hits[i] = hit;
+    hits[i] = trace(tlas, {instances, materials, lights, textures}, ray.origin, ray.direction, ray.t_max,
+                    time[ray.path_id], false, frame.seed, wave_pixel(wave, ray.path_id),
+                    wave_sample(wave, ray.path_id), path_segment(stage.depth));
+}
+
+// One estimate of the light that a segment of length `end` scatters from lights towards its start.
+static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, u32 k,
+                      u32 count, RayItem ray, float end, float t, thread u32& shadow_rays) {
+    const u32 pixel = wave_pixel(wave, ray.path_id), sample = wave_sample(wave, ray.path_id);
+    const u32 dim = kDimMedium + depth * kDimsPerSegment;
+    const LightPoint light = sample_light(
+        world, frame.light_count,
+        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumLight), t);
+    const DistanceSample s = sample_equiangular(
+        ray.origin, ray.direction, end, light.position,
+        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumDistance).x);
+    if (!(s.pdf > 0.0f)) return vec3(0.0f);
+    const Vec3 point = ray.origin + ray.direction * s.distance;
+    const Vec3 to_light = light.position - point;
+    const float distance = length(to_light);
+    const Vec3 wi = to_light / distance;
+    const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
+                                                -dot(light.normal, wi));
+    if (!(light_pdf > 0.0f)) return vec3(0.0f);
+    const float weight = fog_density(fog, point.y) * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
+                         fog_transmittance(fog, ray.origin, ray.direction, s.distance) *
+                         fog_transmittance(fog, point, wi, distance) / (light_pdf * s.pdf * float(count));
+    const Vec3 light_in = light_emission(world, light) * weight;
+    if (is_black(light_in)) return vec3(0.0f);
+    ++shadow_rays;
+    const HitItem hit = trace(tlas, world, point, wi, distance, t, true, frame.seed, pixel, sample, fog_segment(depth, k));
+    return hit.instance == kNoHit ? light_in : vec3(0.0f);
+}
+
+// What the fog does to a segment of a path: it dims whatever lies at the end of it and adds the light that it scatters
+// once towards the start. The shadow rays for that are traced here, before any other stage touches the path. Exists only
+// for scenes with fog.
+kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
+                   constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant StageParams& stage [[buffer(kBufStage)]],
+                   constant Fog& fog_params [[buffer(kBufFog)]],
+                   device const float* time [[buffer(kBufTime)]],
+                   device Vec3* throughputs [[buffer(kBufThroughput)]],
+                   device Vec3* radiance [[buffer(kBufRadiance)]],
+                   device const u32* media [[buffer(kBufMedium)]],
+                   device const RayItem* rays [[buffer(kBufRaysIn)]],
+                   device const HitItem* hits [[buffer(kBufHits)]],
+                   device const QueueState& queues [[buffer(kBufQueues)]],
+                   device atomic_uint* stats [[buffer(kBufStats)]],
+                   device const GpuInstance* instances [[buffer(kBufInstances)]],
+                   device const Material* materials [[buffer(kBufMaterials)]],
+                   device const LightItem* lights [[buffer(kBufLights)]],
+                   device const GpuTexture* textures [[buffer(kBufTextures)]],
+                   Tlas tlas [[buffer(kBufTlas)]],
+                   u32 i [[thread_position_in_grid]]) {
+    if (i >= queues.ray_count[stage.in_queue]) return;
+    const RayItem ray = rays[i];
+    const HitItem hit = hits[i];
+    const u32 path = ray.path_id;
+    if (media[path] != kNoMedium) return;
+    const Fog fog = fog_params;
+    const float end = hit.instance == kNoHit ? ray.t_max : hit.distance;
+    const Vec3 throughput = throughputs[path];
+    const float transmittance = fog_transmittance(fog, ray.origin, ray.direction, end);
+    throughputs[path] = throughput * transmittance;
+    if (stage.depth >= frame.max_bounces) return;
+    const Vec3 scattered = throughput * fog.scatter_albedo;
+    add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - transmittance));
+    if (frame.light_count == 0) return;
+
+    const World world = {instances, materials, lights, textures};
+    const u32 count = fog_samples(stage.depth);
+    Vec3 sum = vec3(0.0f);
+    u32 shadow_rays = 0;
+    for (u32 k = 0; k < count; ++k)
+        sum = sum + fog_light(tlas, world, frame, wave, fog, stage.depth, k, count, ray, end, time[path], shadow_rays);
+    add_radiance(radiance, path, sum * scattered);
+    if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }
 
 // What one path adds to the queues.
@@ -106,19 +293,26 @@ struct Scattering {
 
 static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
-                          device Vec3* radiance, device float* bsdf_pdf, device const GpuInstance* instances,
-                          device const Material* materials, device const LightItem* lights) {
+                          device Vec3* radiance, device float* bsdf_pdf, device u32* media, constant Fog& fog,
+                          World world) {
     Scattering out;
     out.continues = out.lit = false;
     const u32 path = ray.path_id;
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
-        add_radiance(radiance, path, throughput * frame.environment);
+        Vec3 environment = frame.environment;
+        if (kEnvironmentMap)
+            environment =
+                environment + sample_texture(world, frame.environment_tex, equirect_uv(ray.direction), true).color;
+        add_radiance(radiance, path, throughput * environment);
         return out;
     }
+    const u32 medium = kGlass ? media[path] : kNoMedium;
+    if (medium != kNoMedium) throughput = throughput * absorb(world.materials[medium].absorption, hit.distance);
     const float t = time[path];
-    device const GpuInstance& in = instances[hit.instance];
-    const Material material = materials[in.material];
+    device const GpuInstance& in = world.instances[hit.instance];
+    Material material = world.materials[in.material];
+    if (kTextures) material = textured(world, material, surface_uv(in, hit.primitive, hit.b1, hit.b2));
     const Affine m = lerp(Affine(in.open), Affine(in.close), t);
     const Triangle tri = world_triangle(in, hit.primitive, m);
     const float b0 = 1.0f - hit.b1 - hit.b2;
@@ -139,7 +333,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     if (normals.front && in.first_light != kNoLight) {
         float weight = 1.0f;
         if (stage.depth > 0) {
-            const float pick = lights[in.first_light + hit.primitive].pick_pdf;
+            const float pick = world.lights[in.first_light + hit.primitive].pick_pdf;
             const float light_pdf =
                 area_to_solid_angle(pick * 2.0f / double_area, hit.distance * hit.distance, dot(ng, wo));
             weight = mis_power(bsdf_pdf[path], light_pdf);
@@ -156,35 +350,24 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     // Next event estimation: the light, like everything else, is evaluated at this path's time.
     if (frame.light_count > 0) {
         const Sample2 u = path_random(frame, wave, path, dim + kDimLight);
-        u32 light = 0;
-        for (u32 count = frame.light_count - 1; count > 0;) {  // first entry with u < cdf
-            const u32 half_count = count / 2;
-            if (u.x < lights[light + half_count].cdf) {
-                count = half_count;
-            } else {
-                light += half_count + 1;
-                count -= half_count + 1;
-            }
-        }
-        const LightItem item = lights[light];
-        device const GpuInstance& lin = instances[item.instance];
-        const Triangle ltri = world_triangle(lin, item.primitive, lerp(Affine(lin.open), Affine(lin.close), t));
-        const Sample2 b = sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf));
-        const Vec3 point = ltri.v0 * (1.0f - b.x - b.y) + ltri.v1 * b.x + ltri.v2 * b.y;
-        const Vec3 lcross = cross(ltri.v1 - ltri.v0, ltri.v2 - ltri.v0);
-        const float ldouble_area = length(lcross);
-        const Vec3 ln = lcross / ldouble_area;
-        const Vec3 to_light = offset_origin(point, ln) - origin;
+        const LightPoint light = sample_light(world, frame.light_count, u, t);
+        const Vec3 to_light = light.position - origin;
         const float distance = length(to_light);
         const Vec3 wi = to_light / distance;
         const Vec3 wi_local = to_local(basis, wi);
         const float light_pdf =
-            area_to_solid_angle(item.pick_pdf * 2.0f / ldouble_area, distance * distance, -dot(ln, wi));
+            area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
+                                -dot(light.normal, wi));
         if (light_pdf > 0.0f && wi_local.z > 0.0f && dot(normals.geometric, wi) > 0.0f) {
-            const BrdfEval e = eval_brdf(material, wo_local, wi_local);
+            BrdfEval e = eval_brdf(material, wo_local, wi_local);
+            if (kGlass) {
+                e.f = e.f * (1.0f - material.transmission);
+                e.pdf *= 1.0f - material.transmission;
+            }
             const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
-            const Vec3 emission = materials[lin.material].emission;
-            const Vec3 contribution = throughput * e.f * emission * weight;
+            Vec3 contribution = throughput * e.f * light_emission(world, light) * weight;
+            if (medium != kNoMedium) contribution = contribution * absorb(world.materials[medium].absorption, distance);
+            else if (kFog) contribution = contribution * fog_transmittance(fog, origin, wi, distance);
             if (!is_black(contribution)) {
                 out.lit = true;
                 out.shadow.origin = origin;
@@ -197,18 +380,35 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         }
     }
 
-    const Sample2 lobe = path_random(frame, wave, path, dim + kDimLobeAndRoulette);
-    const BrdfSample s = sample_brdf(material, wo_local, lobe.x, path_random(frame, wave, path, dim + kDimBsdf));
-    if (s.pdf <= 0.0f) return out;
-    const Vec3 wi = to_world(basis, s.wi);
-    if (dot(normals.geometric, wi) <= 0.0f) return out;
-    throughput = throughput * s.weight;
+    Sample2 lobe = path_random(frame, wave, path, dim + kDimLobeAndRoulette);
+    Vec3 wi, next_origin = origin;
+    float pdf;
+    if (kGlass && lobe.x < material.transmission) {
+        const GlassSample s = sample_glass(normals.geometric, normals.shading, wo,
+                                           normals.front ? 1.0f / material.ior : material.ior,
+                                           lobe.x / material.transmission);
+        wi = s.wi;
+        pdf = kDeltaPdf;
+        if (s.refracted) {
+            throughput = throughput * material.base_color;
+            next_origin = offset_origin(position, -normals.geometric);
+            media[path] = normals.front ? in.material : kNoMedium;
+        }
+    } else {
+        if (kGlass) lobe.x = (lobe.x - material.transmission) / (1.0f - material.transmission);
+        const BrdfSample s = sample_brdf(material, wo_local, lobe.x, path_random(frame, wave, path, dim + kDimBsdf));
+        if (s.pdf <= 0.0f) return out;
+        wi = to_world(basis, s.wi);
+        if (dot(normals.geometric, wi) <= 0.0f) return out;
+        throughput = throughput * s.weight;
+        pdf = kGlass ? s.pdf * (1.0f - material.transmission) : s.pdf;
+    }
     const float survival = roulette_survival(throughput, stage.depth);
     if (is_black(throughput) || lobe.y >= survival) return out;
     throughputs[path] = throughput / survival;
-    bsdf_pdf[path] = s.pdf;
+    bsdf_pdf[path] = pdf;
     out.continues = true;
-    out.ray.origin = origin;
+    out.ray.origin = next_origin;
     out.ray.t_max = 1e30f;
     out.ray.direction = wi;
     out.ray.path_id = path;
@@ -218,10 +418,12 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
 kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   constant WaveParams& wave [[buffer(kBufWave)]],
                   constant StageParams& stage [[buffer(kBufStage)]],
+                  constant Fog& fog [[buffer(kBufFog)]],
                   device const float* time [[buffer(kBufTime)]],
                   device Vec3* throughputs [[buffer(kBufThroughput)]],
                   device Vec3* radiance [[buffer(kBufRadiance)]],
                   device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
+                  device u32* media [[buffer(kBufMedium)]],
                   device const RayItem* rays [[buffer(kBufRaysIn)]],
                   device RayItem* next_rays [[buffer(kBufRaysOut)]],
                   device const HitItem* hits [[buffer(kBufHits)]],
@@ -230,6 +432,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device const GpuInstance* instances [[buffer(kBufInstances)]],
                   device const Material* materials [[buffer(kBufMaterials)]],
                   device const LightItem* lights [[buffer(kBufLights)]],
+                  device const GpuTexture* textures [[buffer(kBufTextures)]],
                   threadgroup atomic_uint* group_totals [[threadgroup(0)]],
                   threadgroup u32* group_bases [[threadgroup(1)]],
                   u32 lane [[thread_index_in_threadgroup]],
@@ -238,8 +441,8 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     s.continues = s.lit = false;
     // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
-        s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, instances, materials,
-                    lights);
+        s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, fog,
+                    {instances, materials, lights, textures});
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
     if (s.continues) next_rays[ray] = s.ray;
@@ -248,19 +451,27 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
 }
 
 // A path has at most one shadow ray per bounce, so radiance[path_id] has a single writer.
-kernel void shadow(device const float* time [[buffer(kBufTime)]],
+kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
+                   constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant StageParams& stage [[buffer(kBufStage)]],  // of the bounce after the one that left the rays
+                   device const float* time [[buffer(kBufTime)]],
                    device Vec3* radiance [[buffer(kBufRadiance)]],
                    device const ShadowRayItem* shadows [[buffer(kBufShadows)]],
                    device const QueueState& queues [[buffer(kBufQueues)]],
                    device atomic_uint* stats [[buffer(kBufStats)]],
+                   device const GpuInstance* instances [[buffer(kBufInstances)]],
+                   device const Material* materials [[buffer(kBufMaterials)]],
+                   device const LightItem* lights [[buffer(kBufLights)]],
+                   device const GpuTexture* textures [[buffer(kBufTextures)]],
                    Tlas tlas [[buffer(kBufTlas)]],
                    u32 i [[thread_position_in_grid]]) {
     if (i >= queues.shadow_pending) return;
     const ShadowRayItem s = shadows[i];
     if (s.shutter_t != time[s.path_id]) atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed);
-    const auto r = make_intersector(true).intersect(make_ray(s.origin, s.direction, s.t_max), tlas,
-                                                    0xffu SORA_AT_TIME(s.shutter_t));
-    if (r.type == metal::raytracing::intersection_type::none) add_radiance(radiance, s.path_id, s.radiance);
+    if (trace(tlas, {instances, materials, lights, textures}, s.origin, s.direction, s.t_max, s.shutter_t, true,
+              frame.seed, wave_pixel(wave, s.path_id), wave_sample(wave, s.path_id), light_segment(stage.depth - 1))
+            .instance == kNoHit)
+        add_radiance(radiance, s.path_id, s.radiance);
 }
 
 kernel void accumulate(constant WaveParams& wave [[buffer(kBufWave)]],

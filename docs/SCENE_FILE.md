@@ -1,0 +1,47 @@
+# Scene files
+
+`sora-cli --scene-file scene.json` renders a scene of your own. [examples/still_life.json](../examples/still_life.json)
+is a small one to start from. What the parameters mean exactly is in the
+[rendering contract](RENDERING_CONTRACT.md).
+
+Every key is optional unless stated otherwise, and unknown keys are errors. File names are relative to the scene file.
+Where a colour is expected, a single number stands for three equal ones, except in `environment` and `sky`.
+
+| Key | Content |
+|---|---|
+| `camera` | `position`, `target`, `up`, `vfov_deg` |
+| `environment` | uniform radiance `[r, g, b]` from everywhere |
+| `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
+| `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
+| `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
+| `materials` | by name, see below |
+| `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions` |
+| `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
+
+- **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1.
+- **materials**: `base_color`, `roughness`, `metallic`, `specular`, `ior`, `emission`, `transmission`, `absorption`,
+  `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex` and `emission_tex` name textures, which multiply the
+  values.
+- **meshes** with `positions` also need `indices`, three per triangle, and may have `normals` and `uvs`, one per
+  position: `{"positions": [[0,0,0], [1,0,0], [0,1,0]], "uvs": [[0,0], [1,0], [0,1]], "indices": [0,1,2]}`.
+- **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four
+  columns of the matrix. `transform_close` is the transform at the end of the shutter interval, for motion blur.
+
+Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
+
+## OBJ and MTL
+
+Read are `v`, `vt`, `vn`, `f`, `usemtl` and `mtllib`. Faces with more than three corners must be convex. An instance
+without a `material` uses those of the file.
+
+| MTL | Material |
+|---|---|
+| `Kd`, `Ke`, `Ks`, `Ni` | base colour, emission, specular (its largest component), index of refraction |
+| `Pr`, `Pm` | roughness, metallic |
+| `Ns` | roughness `(2 / (Ns + 2))^(1/4)` |
+| `d`, `Tr` | opacity |
+| `illum` 4, 6, 7, 9 | glass, tinted by `Tf`; `d` below one then is the part that is not glass |
+| `map_Kd`, `map_Ke`, `map_Pr` | textures. As the format defines it, they multiply `Kd`, `Ke` and `Pr` |
+| `map_d` | holes, with a cutoff at one half |
+
+Other statements are ignored. Image options such as `-s` are skipped.

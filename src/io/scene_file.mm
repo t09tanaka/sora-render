@@ -1,0 +1,259 @@
+// Scene files: JSON that names meshes, textures and materials and places them. Format: docs/SCENE_FILE.md.
+#include <filesystem>
+#include <map>
+#include <stdexcept>
+
+#include "core/builtin_scenes.hpp"
+#include "core/scene_builder.hpp"
+#include "io/io.hpp"
+#include "io/json_object.hpp"
+#include "io/obj.hpp"
+
+namespace sora::io {
+
+namespace {
+
+using namespace scene;
+
+template <class T>
+void assign(T& target, const std::optional<T>& value) {
+    if (value) target = *value;
+}
+
+class SceneFile {
+public:
+    explicit SceneFile(const std::string& path) : directory_(std::filesystem::path(path).parent_path()) {}
+
+    Program load(JsonObject root) {
+        if (auto camera = root.object("camera")) read_camera(*camera);
+        assign_environment(root);
+        if (auto fog = root.object("fog")) read_fog(*fog);
+        each(root, "textures", [&](const std::string& name, JsonObject& o) { read_texture(name, o); });
+        each(root, "materials", [&](const std::string& name, JsonObject& o) { read_material(name, o); });
+        each(root, "meshes", [&](const std::string& name, JsonObject& o) { read_mesh(name, o); });
+        for (JsonObject& o : root.objects("instances")) read_instance(o);
+        root.finish();
+        return builder_.finish();
+    }
+
+private:
+    // Without a name for a part, it is drawn with the default material.
+    struct Part {
+        Handle<Mesh> mesh;
+        std::optional<Handle<MaterialDesc>> material;
+    };
+
+    template <class Read>
+    static void each(JsonObject& root, const std::string& key, Read read) {
+        auto group = root.object(key);
+        if (!group) return;
+        for (const std::string& name : group->keys()) {
+            JsonObject item = *group->object(name);
+            read(name, item);
+            item.finish();
+        }
+    }
+
+    std::string resolve(const std::string& file) const { return (directory_ / file).string(); }
+
+    std::uint32_t texture(const std::string& path, bool srgb) {
+        const auto [it, inserted] = images_.try_emplace({path, srgb}, 0u);
+        if (inserted) it->second = builder_.texture(load_image(path, srgb));
+        return it->second;
+    }
+
+    void read_camera(JsonObject& o) {
+        Camera c;
+        assign(c.position, o.triple("position"));
+        assign(c.target, o.triple("target"));
+        assign(c.up, o.triple("up"));
+        assign(c.vfov_deg, o.number("vfov_deg"));
+        if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f)) o.fail("vfov_deg", "must be between 0 and 180");
+        o.finish();
+        builder_.delta.set_camera(c);
+    }
+
+    void assign_environment(JsonObject& root) {
+        if (const auto radiance = root.triple("environment")) builder_.delta.set_environment(*radiance);
+        auto o = root.object("environment_map");
+        if (!o) return;
+        const auto image = o->string("image");
+        auto sky = o->object("sky");
+        if (image.has_value() == sky.has_value()) o->fail("image", "or \"sky\" is needed, and not both");
+        TextureDesc map;
+        if (image) {
+            map = load_image(resolve(*image), true);
+        } else {
+            SkyDesc d;
+            assign(d.zenith, sky->triple("zenith"));
+            assign(d.horizon, sky->triple("horizon"));
+            assign(d.ground, sky->triple("ground"));
+            assign(d.sun_direction, sky->triple("sun_direction"));
+            assign(d.sun_glow, sky->triple("sun_glow"));
+            assign(d.overcast, sky->number("overcast"));
+            sky->finish();
+            map = make_sky(d);
+        }
+        if (const auto scale = o->scale("scale")) {
+            TextureDesc scaled{map.width, map.height, {}, {}};
+            for (const Texel& t : texels(map)) {
+                const Vec3 c = t.color * *scale;
+                scaled.linear.insert(scaled.linear.end(), {c.x, c.y, c.z, t.alpha});
+            }
+            map = std::move(scaled);
+        }
+        o->finish();
+        builder_.delta.set_environment_map(std::move(map));
+    }
+
+    void read_fog(JsonObject& o) {
+        FogDesc f{};
+        f.scatter_albedo = vec3(1.0f);
+        assign(f.density, o.number("density"));
+        assign(f.height_falloff, o.number("height_falloff"));
+        assign(f.base_height, o.number("base_height"));
+        assign(f.scatter_albedo, o.scale("scatter_albedo"));
+        assign(f.inscatter_radiance, o.scale("inscatter_radiance"));
+        assign(f.anisotropy_g, o.number("anisotropy_g"));
+        o.finish();
+        builder_.delta.set_fog(f);
+    }
+
+    void read_texture(const std::string& name, JsonObject& o) {
+        const auto image = o.string("image");
+        if (!image) o.fail("image", "is missing");
+        const std::string space = o.string("color_space").value_or("srgb");
+        if (space != "srgb" && space != "linear") o.fail("color_space", "must be \"srgb\" or \"linear\"");
+        textures_[name] = texture(resolve(*image), space == "srgb");
+    }
+
+    void read_material(const std::string& name, JsonObject& o) {
+        MaterialDesc m = make_material(vec3(0.8f));
+        assign(m.base_color, o.scale("base_color"));
+        assign(m.roughness, o.number("roughness"));
+        assign(m.metallic, o.number("metallic"));
+        assign(m.specular, o.number("specular"));
+        assign(m.ior, o.number("ior"));
+        assign(m.emission, o.scale("emission"));
+        assign(m.transmission, o.number("transmission"));
+        assign(m.absorption, o.scale("absorption"));
+        assign(m.opacity, o.number("opacity"));
+        assign(m.alpha_cutoff, o.number("alpha_cutoff"));
+        const auto reference = [&](const std::string& key, std::uint32_t& target) {
+            const auto texture_name = o.string(key);
+            if (!texture_name) return;
+            const auto it = textures_.find(*texture_name);
+            if (it == textures_.end()) o.fail(key, "names no texture: " + *texture_name);
+            target = it->second;
+        };
+        reference("base_color_tex", m.base_color_tex);
+        reference("roughness_tex", m.roughness_tex);
+        reference("emission_tex", m.emission_tex);
+        materials_.insert({name, builder_.material(m)});
+    }
+
+    Handle<MaterialDesc> obj_material(const ObjMaterial& source) {
+        MaterialDesc m = source.values;
+        if (!source.roughness_map.empty()) m.roughness_tex = texture(source.roughness_map, false);
+        if (!source.emission_map.empty()) m.emission_tex = texture(source.emission_map, true);
+        if (!source.opacity_map.empty()) m.alpha_cutoff = 0.5f;
+        if (source.opacity_map.empty() || source.opacity_map == source.base_color_map) {
+            if (!source.base_color_map.empty()) m.base_color_tex = texture(source.base_color_map, true);
+            return builder_.material(m);
+        }
+        // Holes in an image of their own become the alpha of the colours.
+        const TextureDesc mask = load_image(source.opacity_map, false);
+        TextureDesc colors{mask.width, mask.height, {}, {}};
+        if (source.base_color_map.empty()) colors.linear.assign(mask.linear.size(), 1.0f);
+        else colors = load_image(source.base_color_map, true);
+        if (colors.width != mask.width || colors.height != mask.height)
+            throw std::runtime_error(source.opacity_map + ": must have the size of " + source.base_color_map);
+        TextureDesc both{mask.width, mask.height, {}, {}};
+        const std::vector<Texel> color_texels = texels(colors), mask_texels = texels(mask);
+        for (std::size_t i = 0; i < color_texels.size(); ++i) {
+            const Vec3 c = color_texels[i].color;
+            both.linear.insert(both.linear.end(), {c.x, c.y, c.z, mask_texels[i].color.x});
+        }
+        m.base_color_tex = builder_.texture(std::move(both));
+        return builder_.material(m);
+    }
+
+    void read_mesh(const std::string& name, JsonObject& o) {
+        std::vector<Part>& parts = meshes_[name];
+        const auto obj = o.string("obj");
+        const auto primitive = o.string("primitive");
+        Mesh mesh{o.triples("positions"), o.triples("normals"), o.integers("indices"), o.pairs("uvs")};
+        if (obj.has_value() + primitive.has_value() + !mesh.positions.empty() != 1)
+            throw std::runtime_error("scene JSON: mesh \"" + name + "\" needs one of obj, primitive and positions");
+        if (obj) {
+            ObjFile file = load_obj(resolve(*obj));
+            for (ObjFile::Part& part : file.parts) {
+                std::optional<Handle<MaterialDesc>> material;
+                if (const auto it = file.materials.find(part.material); it != file.materials.end())
+                    material = obj_material(it->second);
+                else if (!part.material.empty())
+                    throw std::runtime_error(resolve(*obj) + ": unknown material " + part.material);
+                parts.push_back({builder_.mesh(std::move(part.mesh)), material});
+            }
+            return;
+        }
+        if (primitive) {
+            if (*primitive == "quad") mesh = box_mapped(make_quad());
+            else if (*primitive == "box") mesh = box_mapped(make_box());
+            else if (*primitive == "sphere") mesh = make_sphere(5);
+            else o.fail("primitive", "must be \"quad\", \"box\" or \"sphere\"");
+        }
+        parts.push_back({builder_.mesh(std::move(mesh)), {}});
+    }
+
+    static Affine read_transform(JsonObject& o) {
+        const std::vector<Vec3> columns = o.triples("columns");
+        const auto translate = o.triple("translate"), rotate = o.triple("rotate_deg"), scale = o.scale("scale");
+        o.finish();
+        if (columns.empty()) {
+            const Vec3 r = rotate.value_or(vec3(0.0f)) * (kPi / 180.0f);
+            return translation(translate.value_or(vec3(0.0f))) * rotation_z(r.z) * rotation_y(r.y) * rotation_x(r.x) *
+                   scaling(scale.value_or(vec3(1.0f)));
+        }
+        if (columns.size() != 4 || translate || rotate || scale)
+            o.fail("columns", "must be four triples and stand alone");
+        return {columns[0], columns[1], columns[2], columns[3]};
+    }
+
+    void read_instance(JsonObject& o) {
+        const auto mesh_name = o.string("mesh"), material_name = o.string("material");
+        const auto mesh = meshes_.find(mesh_name.value_or(""));
+        if (!mesh_name || mesh == meshes_.end()) o.fail("mesh", "must name a mesh");
+        const auto material = materials_.find(material_name.value_or(""));
+        if (material_name && material == materials_.end()) o.fail("material", "names no material: " + *material_name);
+        MotionTransform transform = still(identity());
+        if (auto open = o.object("transform")) transform = still(read_transform(*open));
+        if (auto close = o.object("transform_close")) transform.close = read_transform(*close);
+        o.finish();
+        for (const Part& part : mesh->second) {
+            if (!material_name && !part.material && !default_material_)
+                default_material_ = builder_.material(make_material(vec3(0.8f)));
+            builder_.instance(part.mesh,
+                              material_name ? material->second : part.material ? *part.material : *default_material_,
+                              transform);
+        }
+    }
+
+    std::filesystem::path directory_;
+    Builder builder_;
+    std::map<std::pair<std::string, bool>, std::uint32_t> images_;  // by path and whether it is sRGB
+    std::map<std::string, std::uint32_t> textures_;
+    std::map<std::string, Handle<MaterialDesc>> materials_;
+    std::map<std::string, std::vector<Part>> meshes_;
+    std::optional<Handle<MaterialDesc>> default_material_;
+};
+
+}  // namespace
+
+scene::Program load_scene(const std::string& path) {
+    @autoreleasepool {
+        return SceneFile(path).load(JsonObject::load(path, "scene JSON"));
+    }
+}
+
+}  // namespace sora::io

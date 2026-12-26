@@ -63,6 +63,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s) {
     if (s.stage_ms)
         stages.add("raygen", s.stage_ms->raygen)
             .add("trace", s.stage_ms->trace)
+            .add("medium", s.stage_ms->medium)
             .add("shade", s.stage_ms->shade)
             .add("shadow", s.stage_ms->shadow)
             .add("accumulate", s.stage_ms->accumulate)
