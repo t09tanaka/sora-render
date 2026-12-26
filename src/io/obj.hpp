@@ -13,6 +13,7 @@ struct ObjMaterial {
     scene::MaterialDesc values;  // without textures
     // Paths of images, empty for none.
     std::string base_color_map, opacity_map, roughness_map, emission_map;
+    std::string normal_map, bump_map;  // the latter may hold heights instead of directions
 };
 
 struct ObjFile {

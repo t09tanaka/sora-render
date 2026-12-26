@@ -41,7 +41,8 @@ void test_obj() {
           "# materials\n"
           "newmtl red paint\nKd 0.8 0.1 0.05\nKs 0.5 0.5 0.5\nNs 30\nd 0.25\nmap_Kd -s 1 1 1 color.png\n"
           "newmtl pane\nKd 0.2 0.2 0.2\nillum 7\nNi 1.45\nTf 0.9 1 0.9\n"
-          "newmtl glow\nKe 3 2 1\nTr 0.0\nPr 0.35\nPm 1\nmap_Kd my color.png\nmap_d mask.png\r\n");
+          "newmtl glow\nKe 3 2 1\nTr 0.0\nPr 0.35\nPm 1\nmap_Kd my color.png\nmap_d mask.png\r\n"
+          "newmtl bumpy\nmap_Bump -bm 0.5 my_bumps.png\nnorm directions.png\n");
     const auto file = io::load_obj(write("shapes.obj",
                                          "mtllib lib one.mtl\n"
                                          "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0.5 1.5 0 1.0\n"
@@ -81,6 +82,9 @@ void test_obj() {
     CHECK((glow.values.emission == Vec3{3, 2, 1}) && glow.values.metallic == 1.0f && glow.values.roughness == 0.35f);
     CHECK(fs::path(glow.base_color_map) == directory / "my color.png");
     CHECK(fs::path(glow.opacity_map) == directory / "mask.png");
+    const auto& bumpy = file.materials.at("bumpy");
+    CHECK(fs::path(bumpy.bump_map) == directory / "my_bumps.png" && fs::path(bumpy.normal_map) == directory / "directions.png");
+    CHECK(bumpy.values.normal_strength == 0.5f && glow.values.normal_strength == 1.0f);
 
     int n = 0;
     for (const char* bad : {"f 1 2 3\n", "v 0 0 0\nf 1 1 0\n", "v 0 0 0\nf 1 1\n", "v 0 x 0\n", "v 0 0\n", "v 0 0 nan\n",
@@ -155,6 +159,47 @@ hal::RenderOutput render(hal::RenderBackend& backend, const Snapshot& snapshot) 
     backend.render(config, out);
     CHECK(out.stats.nan_count + out.stats.inf_count == 0 && out.stats.mean_luminance > 0);
     return out;
+}
+
+// Every parameter of layers.h by its name, and bump maps that hold heights or directions.
+void test_layered_materials() {
+    io::write_png((directory / "grey.png").string(), 4, 1, std::vector<std::uint8_t>{0, 0, 0, 255, 50, 50, 50, 255, 100, 100, 100, 255, 50, 50, 50, 255});
+    write("bump.mtl", "newmtl heights\nmap_Bump -bm 2 grey.png\nnewmtl directions\nbump color.png\n");
+    write("bump.obj", "mtllib bump.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl heights\nf 1 2 3\nusemtl directions\nf 1 2 3\n");
+    const auto load = [](const std::string& material) {
+        return io::load_scene(write("layers.json", R"({"textures": {"n": {"image": "color.png", "color_space": "linear"}},
+            "materials": {"m": )" + material + R"(}, "meshes": {"b": {"obj": "bump.obj"}, "q": {"primitive": "quad"}},
+            "instances": [{"mesh": "q", "material": "m"}, {"mesh": "b"}]})"));
+    };
+    const auto program = load(R"({"normal_texture": "n", "normal_strength": 0.7, "clearcoat": 0.1,
+        "clearcoat_roughness": 0.2, "subsurface": 0.3, "subsurface_color": [0.4, 0.5, 0.6], "sheen": 0.7,
+        "anisotropy": 0.8, "multiscatter": 0.9, "transmission_roughness": 0.25, "thin": 1})");
+    const SceneState& state = *program.session.current().state;
+    MaterialDesc m = make_material(vec3(0.8f));
+    m.normal_tex = 0;
+    m.normal_strength = 0.7f;
+    m.clearcoat = 0.1f;
+    m.clearcoat_roughness = 0.2f;
+    m.subsurface = 0.3f;
+    m.subsurface_color = {0.4f, 0.5f, 0.6f};
+    m.sheen = 0.7f;
+    m.anisotropy = 0.8f;
+    m.multiscatter = 0.9f;
+    m.transmission_roughness = 0.25f;
+    m.thin = 1;
+    int found = 0;
+    for (const auto& slot : state.materials) {
+        if (*slot.value == m) ++found;
+        const auto n = slot.value->normal_tex;
+        if (slot.value->normal_strength != 2.0f) continue;
+        ++found;  // from heights: flat at the lowest point, and rising towards the right behind it
+        const auto t = texels(*state.textures[n].value->data);
+        CHECK(t[0].color == vec3(0.5f, 0.5f, 1.0f) && t[1].color.x < 0.5f && t[3].color.x > 0.5f);
+    }
+    CHECK(found == 2 && state.materials.size() == 3);
+    CHECK(features(state) == (kFeatureTextures | kFeatureNormalMaps | kFeatureLayers));
+    CHECK(contains(complaint([&] { load(R"({"clearcoat": 2})"); }), "clearcoat"));
+    CHECK(contains(complaint([&] { load(R"({"thin": 2})"); }), "thin"));
 }
 
 // A file with everything in it gives the same image as the same scene in code.
@@ -312,6 +357,7 @@ int main() {
     test_obj();
     test_images();
     test_scene();
+    test_layered_materials();
     test_example_and_show_scene();
     fs::remove_all(directory);
     return test::finish();
