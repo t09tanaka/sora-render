@@ -88,11 +88,13 @@ add_library(sora STATIC
   src/core/texture.cpp
   src/core/builtin_scenes.cpp
   src/core/cinema_rain.cpp
+  src/core/skinning.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp
   src/hal/cpu_ref/cpu_backend.cpp
   src/io/diagnostics.cpp
   src/io/scene_export.cpp
+  src/io/gltf_loader.cpp
   src/io/qoi.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp

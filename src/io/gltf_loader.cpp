@@ -1,0 +1,779 @@
+#include "io/gltf_loader.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+#include <utility>
+
+namespace sora::io {
+
+using scene::operator*;
+
+namespace {
+
+[[noreturn]] void fail(const std::string& what) { throw std::runtime_error("glTF: " + what); }
+
+// ---- JSON -------------------------------------------------------------------------------------
+
+struct Json {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool boolean = false;
+    double number = 0;
+    std::string string;
+    std::vector<Json> items;        // of an array, or the values of an object
+    std::vector<std::string> keys;  // of an object, one per value
+
+    const Json* find(std::string_view key) const {
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            if (keys[i] == key) return &items[i];
+        return nullptr;
+    }
+    // The array under `key`, empty if there is none.
+    const std::vector<Json>& list(std::string_view key) const {
+        static const std::vector<Json> none;
+        const Json* v = find(key);
+        if (!v) return none;
+        if (v->type != Type::Array) fail(std::string(key) + " must be an array");
+        return v->items;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(std::string_view text) : p_(text.data()), end_(text.data() + text.size()) {}
+
+    Json document() {
+        Json root = value(0);
+        space();
+        if (p_ != end_) fail("data after the JSON document");
+        return root;
+    }
+
+private:
+    void space() {
+        while (p_ != end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\n' || *p_ == '\r')) ++p_;
+    }
+    bool take(char c) {
+        space();
+        if (p_ == end_ || *p_ != c) return false;
+        ++p_;
+        return true;
+    }
+    void expect(char c) {
+        if (!take(c)) fail(std::string("malformed JSON, expected '") + c + "'");
+    }
+    bool word(std::string_view w) {
+        if (static_cast<std::size_t>(end_ - p_) < w.size() || std::string_view(p_, w.size()) != w) return false;
+        p_ += w.size();
+        return true;
+    }
+
+    Json value(int depth) {
+        if (depth > 64) fail("JSON nested too deeply");
+        space();
+        if (p_ == end_) fail("JSON ends early");
+        Json v;
+        if (take('{')) {
+            v.type = Json::Type::Object;
+            if (take('}')) return v;
+            do {
+                v.keys.push_back(string());
+                expect(':');
+                v.items.push_back(value(depth + 1));
+            } while (take(','));
+            expect('}');
+        } else if (take('[')) {
+            v.type = Json::Type::Array;
+            if (take(']')) return v;
+            do v.items.push_back(value(depth + 1));
+            while (take(','));
+            expect(']');
+        } else if (*p_ == '"') {
+            v.type = Json::Type::String;
+            v.string = string();
+        } else if (word("true")) {
+            v.type = Json::Type::Bool;
+            v.boolean = true;
+        } else if (word("false")) {
+            v.type = Json::Type::Bool;
+        } else if (!word("null")) {
+            v.type = Json::Type::Number;
+            const auto [next, error] = std::from_chars(p_, end_, v.number);
+            if (error != std::errc{} || !std::isfinite(v.number)) fail("malformed JSON number");
+            p_ = next;
+        }
+        return v;
+    }
+
+    unsigned hex4() {
+        unsigned code = 0;
+        if (end_ - p_ < 4 || std::from_chars(p_, p_ + 4, code, 16).ptr != p_ + 4) fail("malformed \\u escape");
+        p_ += 4;
+        return code;
+    }
+    static void utf8(std::string& out, unsigned c) {
+        const auto put = [&](unsigned byte) { out += static_cast<char>(byte); };
+        if (c < 0x80) {
+            put(c);
+        } else if (c < 0x800) {
+            put(0xc0 | c >> 6);
+            put(0x80 | (c & 0x3f));
+        } else if (c < 0x10000) {
+            put(0xe0 | c >> 12);
+            put(0x80 | (c >> 6 & 0x3f));
+            put(0x80 | (c & 0x3f));
+        } else {
+            put(0xf0 | c >> 18);
+            put(0x80 | (c >> 12 & 0x3f));
+            put(0x80 | (c >> 6 & 0x3f));
+            put(0x80 | (c & 0x3f));
+        }
+    }
+    std::string string() {
+        expect('"');
+        std::string out;
+        while (p_ != end_ && *p_ != '"') {
+            char c = *p_++;
+            if (c != '\\') {
+                out += c;
+                continue;
+            }
+            if (p_ == end_) break;
+            c = *p_++;
+            if (c == 'n') out += '\n';
+            else if (c == 't') out += '\t';
+            else if (c == 'r') out += '\r';
+            else if (c == 'b') out += '\b';
+            else if (c == 'f') out += '\f';
+            else if (c == '"' || c == '\\' || c == '/') out += c;
+            else if (c == 'u') {
+                unsigned code = hex4();
+                if (code >= 0xd800 && code < 0xdc00 && word("\\u")) code = 0x10000 + ((code - 0xd800) << 10) + (hex4() - 0xdc00);
+                utf8(out, code);
+            } else fail("unknown JSON escape");
+        }
+        if (p_ == end_) fail("unterminated JSON string");
+        ++p_;
+        return out;
+    }
+
+    const char* p_;
+    const char* end_;
+};
+
+double number_or(const Json& object, std::string_view key, double fallback) {
+    const Json* v = object.find(key);
+    if (!v) return fallback;
+    if (v->type != Json::Type::Number) fail(std::string(key) + " must be a number");
+    return v->number;
+}
+
+std::uint64_t to_index(const Json& v, const char* what) {
+    if (v.type != Json::Type::Number || v.number < 0 || v.number > 4294967295.0 || v.number != std::floor(v.number))
+        fail(std::string(what) + " must be a non-negative integer");
+    return static_cast<std::uint64_t>(v.number);
+}
+
+std::uint64_t integer_or(const Json& object, std::string_view key, std::uint64_t fallback) {
+    const Json* v = object.find(key);
+    return v ? to_index(*v, std::string(key).c_str()) : fallback;
+}
+
+// An index into a table of `size` entries, if `key` is present.
+std::optional<std::size_t> reference(const Json& object, std::string_view key, std::size_t size) {
+    const Json* v = object.find(key);
+    if (!v) return std::nullopt;
+    const std::uint64_t i = to_index(*v, std::string(key).c_str());
+    if (i >= size) fail(std::string(key) + " is out of range");
+    return static_cast<std::size_t>(i);
+}
+
+std::vector<float> floats(const Json& object, std::string_view key, std::size_t count, std::vector<float> fallback) {
+    if (!object.find(key)) return fallback;
+    const auto& items = object.list(key);
+    if (items.size() != count) fail(std::string(key) + " has the wrong length");
+    std::vector<float> out;
+    for (const Json& v : items) {
+        if (v.type != Json::Type::Number) fail(std::string(key) + " must hold numbers");
+        out.push_back(static_cast<float>(v.number));
+    }
+    return out;
+}
+
+// ---- Buffers and accessors --------------------------------------------------------------------
+
+using Bytes = std::vector<std::uint8_t>;
+
+Bytes read_file(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) fail("cannot read " + path.string());
+    const std::streamoff size = file.tellg();
+    if (size < 0) fail("cannot read " + path.string());
+    Bytes data(static_cast<std::size_t>(size));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(data.data()), size);
+    if (!file) fail("cannot read " + path.string());
+    return data;
+}
+
+Bytes base64(std::string_view text) {
+    Bytes out;
+    std::uint32_t bits = 0;
+    int count = 0;
+    for (char c : text) {
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else if (c == '=') break;
+        else fail("invalid base64");
+        bits = bits << 6 | static_cast<std::uint32_t>(v);
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out.push_back(static_cast<std::uint8_t>(bits >> count));
+        }
+    }
+    return out;
+}
+
+std::string percent_decode(std::string_view uri) {
+    std::string out;
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        unsigned code = 0;
+        if (uri[i] == '%' && i + 2 < uri.size() &&
+            std::from_chars(uri.data() + i + 1, uri.data() + i + 3, code, 16).ptr == uri.data() + i + 3) {
+            out += static_cast<char>(code);
+            i += 2;
+        } else {
+            out += uri[i];
+        }
+    }
+    return out;
+}
+
+std::vector<Bytes> load_buffers(const Json& root, const std::filesystem::path& directory, std::optional<Bytes> bin) {
+    std::vector<Bytes> buffers;
+    for (const Json& b : root.list("buffers")) {
+        const Json* uri = b.find("uri");
+        Bytes data;
+        if (!uri) {
+            if (!buffers.empty() || !bin) fail("a buffer without uri needs the binary chunk of a .glb");
+            data = std::move(*bin);
+        } else if (uri->string.starts_with("data:")) {
+            const auto comma = uri->string.find(',');
+            if (comma == std::string::npos || uri->string.substr(0, comma).find(";base64") == std::string::npos)
+                fail("only base64 data URIs are supported");
+            data = base64(std::string_view(uri->string).substr(comma + 1));
+        } else {
+            // A model file must not make the renderer read files elsewhere.
+            const std::filesystem::path relative = percent_decode(uri->string);
+            if (relative.is_absolute() || std::find(relative.begin(), relative.end(), "..") != relative.end())
+                fail("buffer uri must stay below the directory of the file: " + uri->string);
+            data = read_file(directory / relative);
+        }
+        if (data.size() < integer_or(b, "byteLength", 0)) fail("buffer is shorter than its byteLength");
+        buffers.push_back(std::move(data));
+    }
+    return buffers;
+}
+
+struct Accessor {
+    const std::uint8_t* data = nullptr;  // null: all zeros
+    std::size_t count = 0, components = 0, stride = 0;
+    std::uint32_t type = 0;  // componentType
+    bool normalized = false;
+
+    static std::size_t size_of(std::uint32_t type) {
+        if (type == 5120 || type == 5121) return 1;
+        if (type == 5122 || type == 5123) return 2;
+        if (type == 5125 || type == 5126) return 4;
+        fail("unknown componentType " + std::to_string(type));
+    }
+    template <class T>
+    static T load(const std::uint8_t* p) {
+        T v;
+        std::memcpy(&v, p, sizeof v);  // glTF is little-endian, as is every host of this program
+        return v;
+    }
+    double at(std::size_t element, std::size_t component) const {
+        if (!data) return 0;
+        const std::uint8_t* p = data + element * stride + component * size_of(type);
+        const auto scaled = [&](double v, double max) { return normalized ? std::max(v / max, -1.0) : v; };
+        switch (type) {
+            case 5120: return scaled(load<std::int8_t>(p), 127);
+            case 5121: return scaled(load<std::uint8_t>(p), 255);
+            case 5122: return scaled(load<std::int16_t>(p), 32767);
+            case 5123: return scaled(load<std::uint16_t>(p), 65535);
+            case 5125: return load<std::uint32_t>(p);
+            default: return static_cast<double>(load<float>(p));
+        }
+    }
+    std::vector<float> to_floats() const {
+        std::vector<float> out(count * components);
+        for (std::size_t i = 0; i < count; ++i)
+            for (std::size_t k = 0; k < components; ++k) {
+                const float v = static_cast<float>(at(i, k));
+                if (!std::isfinite(v)) fail("non-finite value in an accessor");
+                out[i * components + k] = v;
+            }
+        return out;
+    }
+};
+
+class Document {
+public:
+    Json root;
+    std::vector<Bytes> buffers;
+
+    // The accessor named by object[key], which must have `components` per element.
+    Accessor accessor(const Json& object, std::string_view key, std::size_t components) const {
+        const auto& accessors = root.list("accessors");
+        const auto index = reference(object, key, accessors.size());
+        if (!index) fail(std::string(key) + " is missing");
+        const Json& a = accessors[*index];
+        if (a.find("sparse")) fail("sparse accessors are not supported");
+        static constexpr std::pair<std::string_view, std::size_t> kTypes[] = {
+            {"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}, {"MAT4", 16}};
+        Accessor out;
+        const Json* type = a.find("type");
+        for (const auto& [name, n] : kTypes)
+            if (type && type->string == name) out.components = n;
+        if (out.components != components) fail(std::string(key) + " has the wrong accessor type");
+        out.type = static_cast<std::uint32_t>(integer_or(a, "componentType", 0));
+        out.count = static_cast<std::size_t>(integer_or(a, "count", 0));
+        const Json* normalized = a.find("normalized");
+        out.normalized = normalized && normalized->boolean;
+        const std::size_t element = components * Accessor::size_of(out.type);
+        out.stride = element;
+        const auto& views = root.list("bufferViews");
+        const auto view_index = reference(a, "bufferView", views.size());
+        if (!view_index) {
+            if (out.count > (1u << 24)) fail("accessor without bufferView is too large");
+            return out;
+        }
+        const Json& view = views[*view_index];
+        const auto buffer = reference(view, "buffer", buffers.size());
+        if (!buffer) fail("bufferView without buffer");
+        const std::uint64_t view_offset = integer_or(view, "byteOffset", 0);
+        const std::uint64_t view_length = integer_or(view, "byteLength", 0);
+        const std::uint64_t offset = integer_or(a, "byteOffset", 0);
+        out.stride = static_cast<std::size_t>(integer_or(view, "byteStride", element));
+        if (out.stride < element || out.stride > 4096) fail("invalid byteStride");
+        // All factors are below 2^32 (stride below 2^13), so none of these sums can wrap.
+        if (view_offset + view_length > buffers[*buffer].size()) fail("bufferView out of bounds");
+        if (out.count > 0 && offset + std::uint64_t{out.stride} * (out.count - 1) + element > view_length)
+            fail("accessor out of bounds");
+        out.data = buffers[*buffer].data() + view_offset + offset;
+        return out;
+    }
+};
+
+Document open_document(const std::string& path) {
+    Bytes file = read_file(path);
+    Document doc;
+    std::optional<Bytes> bin;
+    std::string_view json(reinterpret_cast<const char*>(file.data()), file.size());
+    if (json.starts_with("glTF")) {
+        const auto u32 = [&](std::size_t at) {
+            if (at + 4 > file.size()) fail("truncated .glb");
+            return Accessor::load<std::uint32_t>(file.data() + at);
+        };
+        if (u32(4) != 2) fail("only version 2 is supported");
+        std::string_view text;
+        for (std::size_t at = 12; at + 8 <= file.size();) {
+            const std::size_t length = u32(at), type = u32(at + 4);
+            if (length > file.size() - at - 8) fail("truncated .glb chunk");
+            if (type == 0x4e4f534au) text = json.substr(at + 8, length);
+            else if (type == 0x004e4942u && !bin)
+                bin.emplace(file.begin() + static_cast<std::ptrdiff_t>(at + 8),
+                            file.begin() + static_cast<std::ptrdiff_t>(at + 8 + length));
+            at += 8 + length;
+        }
+        if (text.empty()) fail(".glb without a JSON chunk");
+        json = text;
+    }
+    doc.root = JsonParser(json).document();
+    const Json* asset = doc.root.find("asset");
+    const Json* version = asset ? asset->find("version") : nullptr;
+    if (!version || !version->string.starts_with("2.")) fail("asset.version 2.x expected");
+    for (const Json& e : doc.root.list("extensionsRequired")) {
+        static constexpr std::string_view kKnown[] = {"KHR_materials_emissive_strength", "KHR_materials_ior",
+                                                      "KHR_materials_specular", "KHR_materials_unlit",
+                                                      "KHR_texture_transform", "KHR_lights_punctual"};
+        if (std::find(std::begin(kKnown), std::end(kKnown), e.string) == std::end(kKnown))
+            fail("required extension is not supported: " + e.string);
+    }
+    doc.buffers = load_buffers(doc.root, std::filesystem::path(path).parent_path(), std::move(bin));
+    return doc;
+}
+
+// ---- Scene ------------------------------------------------------------------------------------
+
+std::vector<Vec3> to_vec3(const std::vector<float>& f) {
+    std::vector<Vec3> out(f.size() / 3);
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = vec3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
+    return out;
+}
+
+// A column-major 4 x 4 matrix; the last row of an affine one is not stored.
+Affine to_matrix(const float* m) {
+    return {vec3(m[0], m[1], m[2]), vec3(m[4], m[5], m[6]), vec3(m[8], m[9], m[10]), vec3(m[12], m[13], m[14])};
+}
+
+void load_nodes(const Json& root, anim::Skeleton& skeleton) {
+    const auto& nodes = root.list("nodes");
+    skeleton.joints.resize(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const Json& n = nodes[i];
+        anim::Joint& joint = skeleton.joints[i];
+        if (n.find("matrix")) {
+            joint.rest_matrix = to_matrix(floats(n, "matrix", 16, {}).data());
+            joint.has_matrix = true;
+        }
+        const auto t = floats(n, "translation", 3, {0, 0, 0});
+        const auto r = floats(n, "rotation", 4, {0, 0, 0, 1});
+        const auto s = floats(n, "scale", 3, {1, 1, 1});
+        joint.rest = {vec3(t[0], t[1], t[2]), {r[0], r[1], r[2], r[3]}, vec3(s[0], s[1], s[2])};
+        for (const Json& child : n.list("children")) {
+            const std::uint64_t c = to_index(child, "children");
+            if (c >= nodes.size() || skeleton.joints[c].parent >= 0) fail("invalid node hierarchy");
+            skeleton.joints[c].parent = static_cast<std::int32_t>(i);
+        }
+    }
+}
+
+void load_animation(const Document& doc, anim::Skeleton& skeleton, std::vector<std::string>& warnings) {
+    const auto& animations = doc.root.list("animations");
+    if (animations.empty()) return;
+    if (animations.size() > 1) warnings.push_back("only the first of " + std::to_string(animations.size()) +
+                                                  " animations is played");
+    const Json& animation = animations.front();
+    const auto& samplers = animation.list("samplers");
+    bool morph = false;
+    for (const Json& channel : animation.list("channels")) {
+        const Json* target = channel.find("target");
+        const auto sampler = reference(channel, "sampler", samplers.size());
+        if (!target || !sampler) fail("incomplete animation channel");
+        const auto node = reference(*target, "node", skeleton.joints.size());
+        const Json* path = target->find("path");
+        if (!node || !path) continue;
+        anim::AnimationChannel c;
+        c.joint = static_cast<std::uint32_t>(*node);
+        if (path->string == "translation") c.path = anim::Path::Translation;
+        else if (path->string == "rotation") c.path = anim::Path::Rotation;
+        else if (path->string == "scale") c.path = anim::Path::Scale;
+        else {
+            morph = morph || path->string == "weights";
+            continue;
+        }
+        if (skeleton.joints[*node].has_matrix) fail("a node with a matrix cannot be animated");
+        const Json& s = samplers[*sampler];
+        if (const Json* mode = s.find("interpolation")) {
+            if (mode->string == "STEP") c.interpolation = anim::Interpolation::Step;
+            else if (mode->string == "CUBICSPLINE") c.interpolation = anim::Interpolation::CubicSpline;
+            else if (mode->string != "LINEAR") fail("unknown interpolation " + mode->string);
+        }
+        c.times = doc.accessor(s, "input", 1).to_floats();
+        c.values = doc.accessor(s, "output", c.path == anim::Path::Rotation ? 4 : 3).to_floats();
+        skeleton.channels.push_back(std::move(c));
+    }
+    if (morph) warnings.push_back("morph target animation is not supported");
+}
+
+scene::MaterialDesc load_material(const Json& m) {
+    static const Json empty;
+    const Json* found = m.find("pbrMetallicRoughness");
+    const Json& pbr = found ? *found : empty;
+    const auto base = floats(pbr, "baseColorFactor", 4, {1, 1, 1, 1});
+    const auto emissive = floats(m, "emissiveFactor", 3, {0, 0, 0});
+    double strength = 1.0, ior = 1.5;
+    if (const Json* extensions = m.find("extensions")) {
+        if (const Json* e = extensions->find("KHR_materials_emissive_strength"))
+            strength = number_or(*e, "emissiveStrength", 1.0);
+        if (const Json* e = extensions->find("KHR_materials_ior")) ior = number_or(*e, "ior", 1.5);
+    }
+    const auto unit = [](double v) { return static_cast<float>(std::clamp(v, 0.0, 1.0)); };
+    scene::MaterialDesc out =
+        scene::make_material(vec3(unit(base[0]), unit(base[1]), unit(base[2])),
+                             unit(number_or(pbr, "roughnessFactor", 1.0)), unit(number_or(pbr, "metallicFactor", 1.0)),
+                             1.0f, static_cast<float>(std::max(ior, 1.0)));
+    out.emission = vec3(std::max(emissive[0], 0.0f), std::max(emissive[1], 0.0f), std::max(emissive[2], 0.0f)) *
+                   static_cast<float>(std::max(strength, 0.0));
+    return out;
+}
+
+// One primitive of a glTF mesh as it is in the file.
+struct Primitive {
+    scene::Mesh mesh;
+    std::vector<std::array<std::uint16_t, 4>> joints;
+    std::vector<std::array<float, 4>> weights;
+    std::optional<std::size_t> material;
+};
+
+Primitive load_primitive(const Document& doc, const Json& p) {
+    if (integer_or(p, "mode", 4) != 4) fail("only triangle primitives (mode 4) are supported");
+    const Json* attributes = p.find("attributes");
+    if (!attributes) fail("primitive without attributes");
+    Primitive out;
+    out.mesh.positions = to_vec3(doc.accessor(*attributes, "POSITION", 3).to_floats());
+    const std::size_t count = out.mesh.positions.size();
+    if (attributes->find("NORMAL")) {
+        out.mesh.normals = to_vec3(doc.accessor(*attributes, "NORMAL", 3).to_floats());
+        if (out.mesh.normals.size() != count) fail("NORMAL and POSITION differ in length");
+        for (Vec3& n : out.mesh.normals) {
+            const float length2 = dot(n, n);
+            n = length2 > 0 && std::isfinite(length2) ? n / std::sqrt(length2) : vec3(0, 1, 0);
+        }
+    }
+    if (p.find("indices")) {
+        const Accessor indices = doc.accessor(p, "indices", 1);
+        if (indices.type != 5121 && indices.type != 5123 && indices.type != 5125) fail("invalid index type");
+        for (std::size_t i = 0; i < indices.count; ++i) {
+            const auto v = static_cast<std::uint32_t>(indices.at(i, 0));
+            if (v >= count) fail("vertex index out of range");
+            out.mesh.indices.push_back(v);
+        }
+    } else {
+        for (std::size_t i = 0; i < count; ++i) out.mesh.indices.push_back(static_cast<std::uint32_t>(i));
+    }
+    if (out.mesh.indices.size() % 3 != 0) fail("triangles need three indices each");
+    if (attributes->find("JOINTS_0") && attributes->find("WEIGHTS_0")) {
+        const Accessor joints = doc.accessor(*attributes, "JOINTS_0", 4);
+        const Accessor weights = doc.accessor(*attributes, "WEIGHTS_0", 4);
+        if (joints.type != 5121 && joints.type != 5123) fail("invalid JOINTS_0 type");
+        if (joints.count != count || weights.count != count) fail("skin attributes differ in length");
+        const std::vector<float> w = weights.to_floats();
+        out.joints.resize(count);
+        out.weights.resize(count);
+        for (std::size_t i = 0; i < count; ++i)
+            for (std::size_t k = 0; k < 4; ++k) {
+                out.joints[i][k] = static_cast<std::uint16_t>(joints.at(i, k));
+                out.weights[i][k] = std::max(w[i * 4 + k], 0.0f);
+            }
+    }
+    return out;
+}
+
+anim::Skin load_skin(const Document& doc, const Json& s, std::size_t node_count) {
+    anim::Skin skin;
+    for (const Json& j : s.list("joints")) {
+        const std::uint64_t node = to_index(j, "joints");
+        if (node >= node_count) fail("skin joint out of range");
+        skin.joints.push_back(static_cast<std::uint32_t>(node));
+    }
+    skin.inverse_bind_matrices.assign(skin.joints.size(), scene::identity());
+    if (s.find("inverseBindMatrices")) {
+        const std::vector<float> m = doc.accessor(s, "inverseBindMatrices", 16).to_floats();
+        if (m.size() < skin.joints.size() * 16) fail("too few inverse bind matrices");
+        for (std::size_t i = 0; i < skin.joints.size(); ++i) skin.inverse_bind_matrices[i] = to_matrix(&m[i * 16]);
+    }
+    return skin;
+}
+
+scene::Camera node_camera(const Affine& world, float vfov_deg) {
+    scene::Camera camera;
+    camera.position = world.t;
+    camera.target = world.t - normalize(world.c2);
+    camera.up = normalize(world.c1);
+    camera.vfov_deg = vfov_deg;
+    return camera;
+}
+
+bool mirrors(const Affine& m) { return dot(m.c0, cross(m.c1, m.c2)) < 0; }
+
+// The changes that bring the scene to `time_sec`.
+scene::SceneDelta pose(const GltfData& data, float time_sec) {
+    scene::SceneDelta delta;
+    const std::vector<Affine> world = anim::evaluate_pose(data.skeleton, time_sec);
+    for (const GltfSkinned& s : data.skinned) {
+        if (!s.animated) continue;
+        anim::SkinnedPoints points = anim::skin_points(s.mesh, s.skin, data.skeleton, world);
+        delta.set_points(s.handle, std::move(points.positions), std::move(points.normals));
+    }
+    for (const GltfNodeInstance& i : data.moving) delta.set_transform(i.handle, scene::still(world[i.node]));
+    if (data.camera_animated) delta.set_camera(node_camera(world[*data.camera_node], data.camera.vfov_deg));
+    return delta;
+}
+
+}  // namespace
+
+scene::Camera GltfScene::camera_at(float time_sec) const {
+    if (!data->camera_animated) return data->camera;
+    const auto world = anim::evaluate_pose(data->skeleton, time_sec);
+    return node_camera(world[*data->camera_node], data->camera.vfov_deg);
+}
+
+GltfScene load_gltf(const std::string& path) {
+    const Document doc = open_document(path);
+    const Json& root = doc.root;
+    auto data = std::make_shared<GltfData>();
+    anim::Skeleton& skeleton = data->skeleton;
+    load_nodes(root, skeleton);
+    load_animation(doc, skeleton, data->warnings);
+    anim::validate(skeleton);
+
+    const auto& nodes = root.list("nodes");
+    const std::size_t node_count = nodes.size();
+    const std::vector<Affine> world = anim::evaluate_pose(skeleton, 0.0f);
+
+    // Animated: the node itself or any node above it has a channel.
+    std::vector<bool> targeted(node_count, false), animated(node_count, false);
+    for (const auto& c : skeleton.channels) targeted[c.joint] = true;
+    for (std::size_t i = 0; i < node_count; ++i)
+        for (std::int32_t j = static_cast<std::int32_t>(i); j >= 0 && !animated[i];
+             j = skeleton.joints[static_cast<std::size_t>(j)].parent)
+            animated[i] = targeted[static_cast<std::size_t>(j)];
+
+    // The nodes of the default scene, or all if the file has no scenes.
+    std::vector<std::size_t> visible;
+    const auto& scenes = root.list("scenes");
+    if (scenes.empty()) {
+        for (std::size_t i = 0; i < node_count; ++i) visible.push_back(i);
+    } else {
+        const auto chosen = reference(root, "scene", scenes.size()).value_or(0);
+        for (const Json& n : scenes[chosen].list("nodes")) {
+            const std::uint64_t i = to_index(n, "nodes");
+            // Only roots: with one parent per node, what hangs below them is then a tree.
+            if (i >= node_count || skeleton.joints[i].parent >= 0) fail("scene nodes must be root nodes");
+            visible.push_back(static_cast<std::size_t>(i));
+        }
+        for (std::size_t k = 0; k < visible.size(); ++k)
+            for (const Json& child : nodes[visible[k]].list("children"))
+                visible.push_back(static_cast<std::size_t>(to_index(child, "children")));
+        std::sort(visible.begin(), visible.end());
+        visible.erase(std::unique(visible.begin(), visible.end()), visible.end());
+    }
+
+    GltfScene result;
+    scene::SceneSession& session = result.program.session;
+    scene::SceneDelta initial;
+
+    const auto& material_list = root.list("materials");
+    std::vector<scene::MaterialDesc> material_values;
+    for (const Json& m : material_list) material_values.push_back(load_material(m));
+    std::map<std::size_t, scene::Handle<scene::MaterialDesc>> material_handles;
+    bool lit = false;
+    // `index` material_list.size() stands for the default material of glTF.
+    const auto material = [&](std::optional<std::size_t> index) {
+        const std::size_t key = index.value_or(material_list.size());
+        const auto [it, inserted] = material_handles.try_emplace(key);
+        const scene::MaterialDesc value =
+            index ? material_values[*index] : scene::make_material(vec3(1.0f), 1.0f, 1.0f, 1.0f);
+        if (inserted) {
+            it->second = session.reserve_material();
+            initial.set_material(it->second, value);
+        }
+        lit = lit || !is_black(value.emission);
+        return it->second;
+    };
+
+    Vec3 low = vec3(INFINITY), high = vec3(-INFINITY);
+    const auto bound = [&](const std::vector<Vec3>& points, const Affine& m) {
+        for (Vec3 p : points) {
+            p = transform_point(m, p);
+            low = vec3(std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z));
+            high = vec3(std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z));
+        }
+    };
+
+    const auto& meshes = root.list("meshes");
+    const auto& skins = root.list("skins");
+    const auto& cameras = root.list("cameras");
+    // Rigid nodes that draw the same primitive share it.
+    std::map<std::tuple<std::size_t, std::size_t, bool>, scene::Handle<scene::Mesh>> shared;
+    std::size_t instances = 0;
+
+    for (const std::size_t n : visible) {
+        const Json& node = nodes[n];
+        if (const auto c = reference(node, "camera", cameras.size()); c && !data->camera_node) {
+            const Json* perspective = cameras[*c].find("perspective");
+            if (!perspective) {
+                data->warnings.push_back("orthographic cameras are not supported");
+            } else {
+                const float vfov = static_cast<float>(number_or(*perspective, "yfov", 0.0)) * 180.0f / kPi;
+                if (!(vfov > 0 && vfov < 180)) fail("invalid camera yfov");
+                data->camera_node = static_cast<std::uint32_t>(n);
+                data->camera_animated = animated[n];
+                data->camera = node_camera(world[n], vfov);
+            }
+        }
+        const auto m = reference(node, "mesh", meshes.size());
+        if (!m) continue;
+        const auto s = reference(node, "skin", skins.size());
+        const auto& primitives = meshes[*m].list("primitives");
+        for (std::size_t p = 0; p < primitives.size(); ++p) {
+            Primitive primitive = load_primitive(doc, primitives[p]);
+            if (primitive.mesh.indices.empty()) continue;
+            if (meshes[*m].find("weights") || primitives[p].find("targets"))
+                data->warnings.push_back("morph targets are not supported, their base shape is drawn");
+            const auto used = reference(primitives[p], "material", material_list.size());
+            const scene::Handle<scene::MaterialDesc> material_handle = material(used);
+            const bool skinned = s && !primitive.joints.empty();
+            const scene::Handle<scene::Instance> instance = session.reserve_instance();
+            scene::Handle<scene::Mesh> handle;
+            Affine transform = scene::identity();
+            if (skinned) {
+                GltfSkinned item;
+                item.skin = load_skin(doc, skins[*s], node_count);
+                item.mesh = {std::move(primitive.mesh.positions), std::move(primitive.mesh.normals),
+                             std::move(primitive.joints), std::move(primitive.weights)};
+                anim::validate(item.mesh, item.skin, skeleton);
+                item.animated = std::any_of(item.skin.joints.begin(), item.skin.joints.end(),
+                                            [&](std::uint32_t j) { return animated[j]; });
+                anim::SkinnedPoints points = anim::skin_points(item.mesh, item.skin, skeleton, world);
+                bound(points.positions, transform);
+                item.handle = handle = session.reserve_mesh();
+                initial.set_mesh(handle, {std::move(points.positions), std::move(points.normals),
+                                          std::move(primitive.mesh.indices)});
+                data->skinned.push_back(std::move(item));
+            } else {
+                transform = world[n];
+                bound(primitive.mesh.positions, transform);
+                const bool flip = mirrors(transform);  // keeps the front faces, and with them lights, outside
+                const auto [it, inserted] = shared.try_emplace({*m, p, flip});
+                if (inserted) {
+                    if (flip)
+                        for (std::size_t i = 0; i < primitive.mesh.indices.size(); i += 3)
+                            std::swap(primitive.mesh.indices[i + 1], primitive.mesh.indices[i + 2]);
+                    it->second = session.reserve_mesh();
+                    initial.set_mesh(it->second, std::move(primitive.mesh));
+                }
+                handle = it->second;
+                if (animated[n]) data->moving.push_back({instance, static_cast<std::uint32_t>(n)});
+            }
+            initial.set_instance(instance, {handle, material_handle, scene::still(transform), true});
+            ++instances;
+        }
+    }
+    if (instances == 0) fail("no triangles in the scene");
+
+    if (!lit) {
+        initial.set_environment(vec3(0.8f));
+        data->warnings.push_back("no emissive surface, lit by a uniform environment instead");
+    }
+    if (!data->camera_node) {
+        data->camera.vfov_deg = 40.0f;
+        data->camera.target = (low + high) * 0.5f;
+        const float radius = std::max(0.5f * length(high - low), 1e-3f);
+        data->camera.position = data->camera.target + vec3(0, 0, 1.1f * radius / std::sin(20.0f * kPi / 180.0f));
+        data->warnings.push_back("no camera, framed around the geometry");
+    }
+    initial.set_camera(data->camera);
+    session.commit(initial);
+    result.data = data;
+    result.program.evaluate = [data = result.data](float t) { return pose(*data, t); };
+    return result;
+}
+
+}  // namespace sora::io
