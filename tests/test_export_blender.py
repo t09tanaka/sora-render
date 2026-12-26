@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -22,7 +23,8 @@ CLI = Path(os.environ.get("SORA_CLI") or ROOT / "build" / "sora-cli").resolve()
 BLENDER = os.environ.get("BLENDER") or shutil.which("blender")
 
 # A two-bone arm along z that bends during half a second, a floor, an area light, a sun and two cameras, of which
-# the second is active.
+# the second is active. The rig is in a collection that is not rendered, as usual. Lights and a wall in collections that
+# are switched off must not appear, and neither must a lamp that is as flat as a line.
 RIGGED_SCENE = """
 import math, sys, bpy, bmesh
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -76,6 +78,27 @@ add("lamp", lamp).location = (0, -1, 4)
 sun = bpy.data.lights.new("sun", "SUN")
 sun.energy = 0.5
 add("sun", sun).rotation_euler = (0.6, 0.3, 0)
+line = bpy.data.lights.new("line", "AREA")
+line.energy = 1000
+add("line", line).scale = (0, 1, 1)
+def collection(name, parent=scene.collection):
+    c = bpy.data.collections.new(name)
+    parent.children.link(c)
+    return c
+hidden, excluded, seen = collection("hidden"), collection("excluded"), collection("seen")
+below = collection("below", hidden)
+hidden.hide_render = True
+for c in (below, excluded):
+    bulb = bpy.data.lights.new("off", "POINT")
+    bulb.energy = 1e5
+    c.objects.link(bpy.data.objects.new("off", bulb))
+    c.objects.link(bpy.data.objects.new("wall", floor))
+for o in (rig, bpy.data.objects["lamp"]):
+    scene.collection.objects.unlink(o)
+hidden.objects.link(rig)
+hidden.objects.link(bpy.data.objects["lamp"])
+seen.objects.link(bpy.data.objects["lamp"])  # one collection that is rendered is enough
+bpy.context.view_layer.layer_collection.children["excluded"].exclude = True
 add("unused", bpy.data.cameras.new("unused")).location = (9, 9, 9)
 camera = add("camera", bpy.data.cameras.new("camera"))
 camera.location, camera.rotation_euler = (0, -6, 1), (math.pi / 2, 0, 0)
@@ -103,6 +126,15 @@ class Math(unittest.TestCase):
             self.assertLess(signed, 0, shape)
             self.assertAlmostEqual(-signed, area, msg=shape)
 
+    def test_collections_decide_what_is_rendered(self):
+        def layer(name, *children, hide=False, exclude=False):
+            objects = [SimpleNamespace(name=name)]
+            return SimpleNamespace(collection=SimpleNamespace(hide_render=hide, objects=objects), exclude=exclude,
+                                   children=children)
+        root = layer("root", layer("a", layer("b", exclude=True), layer("c")), layer("d", layer("e"), hide=True),
+                     layer("f", layer("g"), exclude=True))
+        self.assertEqual(exporter.rendered_names(root), {"root", "a", "c", "g"})
+
     def test_y_up(self):
         self.assertEqual(exporter.to_y_up((1, 2, 3)), [1, 3, -2])
 
@@ -127,7 +159,7 @@ class EndToEnd(unittest.TestCase):
             report = json.loads((out / "rig.export.json").read_text())
             self.assertEqual((report["sora_frames"], report["camera_animated"]), (13, False))
             self.assertEqual(sorted(x["type"] for x in report["lights"]), ["AREA", "SUN"])
-            self.assertEqual(report["warnings"], [])
+            self.assertEqual(report["warnings"], ["line: left out, an area light without an area"])
             shot = json.loads((out / "rig.sora_shot.json").read_text())
             for value, expected in zip(shot["camera"]["position"], [0, 1, 6]):
                 self.assertAlmostEqual(value, expected, places=4)
@@ -135,6 +167,9 @@ class EndToEnd(unittest.TestCase):
             data = (out / "rig.glb").read_bytes()
             document = json.loads(data[20:20 + struct.unpack_from("<I", data, 12)[0]])
             self.assertEqual(len(document["cameras"]), 1)
+            names = {node.get("name") for node in document["nodes"]}
+            self.assertLessEqual({"arm", "floor"}, names)
+            self.assertFalse([n for n in names if n.startswith(("wall", "sora_light_off"))])
             # The arm and the floor have no material in Blender.
             self.assertIn("sora_default", [m["name"] for m in document["materials"]])
             self.assertEqual((len(document["skins"]), len(document["animations"])), (1, 1))

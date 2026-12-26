@@ -17,6 +17,7 @@ from pathlib import Path
 
 SORA_FPS = 24
 MIN_RADIUS = 0.05  # of the sphere that stands for a point or spot light
+MIN_AREA = 1e-12  # of an area light
 MIN_SUN_ANGLE = 0.05  # radians; a smaller sun would be found by next to no ray
 
 
@@ -95,11 +96,33 @@ def icosphere(bpy, radius):
     return vertices, faces
 
 
+def rendered_names(layer):
+    """Names of the objects in a layer collection that reach the image, as far as collections decide about it."""
+    if layer.collection.hide_render:  # which counts for everything below, too
+        return set()
+    names = set() if layer.exclude else {obj.name for obj in layer.collection.objects}
+    return names.union(*(rendered_names(child) for child in layer.children))
+
+
+def hide_unrendered(bpy):
+    """Switches off, one by one, the objects that are only hidden by their collections, and then the collections on.
+    Nothing after this has to know about collections, of which the glTF exporter only looks at the innermost. Rigs and
+    empties are switched on: they move what is drawn, even if they are hidden themselves."""
+    names = rendered_names(bpy.context.view_layer.layer_collection)
+    for obj in bpy.context.scene.objects:
+        if obj.type in ("ARMATURE", "EMPTY", "CAMERA"):
+            obj.hide_render = False
+        elif obj.name not in names:
+            obj.hide_render = True
+    for collection in bpy.data.collections:
+        collection.hide_render = False
+
+
 def scene_bounds(bpy):
     from mathutils import Vector
 
-    points = [obj.matrix_world @ Vector(corner) for obj in bpy.context.scene.objects if obj.type == "MESH"
-              for corner in obj.bound_box]
+    points = [obj.matrix_world @ Vector(corner) for obj in bpy.context.scene.objects
+              if obj.type == "MESH" and not obj.hide_render for corner in obj.bound_box]
     if not points:
         return Vector((0, 0, 0)), 1.0
     low = Vector(min(p[i] for p in points) for i in range(3))
@@ -122,13 +145,21 @@ def convert_lights(bpy, warnings):
             color = tuple(c * t for c, t in zip(color, light.temperature_color))
         if power <= 0:
             continue
+        for moving, what in ((light, "brightness, colour or size"),
+                             (obj if light.type == "SUN" else None, "direction of the sun")):
+            if moving is not None and moving.animation_data and moving.animation_data.action:
+                warnings.append(f"{obj.name}: the animation of its {what} is lost, it stays as in the first frame")
         follow = True
         if light.type == "AREA":
             scale = obj.matrix_world.to_scale()
             size_y = light.size_y if light.shape in ("RECTANGLE", "ELLIPSE") else light.size
             vertices, area = area_geometry(light.shape, light.size, size_y)
             faces = [list(range(len(vertices)))]
-            radiance = area_radiance(power, area * abs(scale.x * scale.y))
+            area *= abs(scale.x * scale.y)
+            if area <= MIN_AREA:
+                warnings.append(f"{obj.name}: left out, an area light without an area")
+                continue
+            radiance = area_radiance(power, area)
         elif light.type in ("POINT", "SPOT"):
             r = max(light.shadow_soft_size, MIN_RADIUS)
             vertices, faces = icosphere(bpy, r)
@@ -192,7 +223,8 @@ def camera_shot(bpy, frame_start, frame_end):
         forward = -m.col[2].to_3d().normalized()
         up = m.col[1].to_3d().normalized()
         corners = camera.data.view_frame(scene=scene)
-        tan_half = max(abs(c.y / c.z) for c in corners)
+        # With a shifted lens the frame lies beside the axis, but it is as high as before.
+        tan_half = (max(c.y for c in corners) - min(c.y for c in corners)) / 2 / abs(corners[0].z)
         states.append({"position": to_y_up(position), "target": to_y_up(position + forward), "up": to_y_up(up),
                        "vfov_deg": math.degrees(2 * math.atan(tan_half))})
     scene.frame_set(frame_start)
@@ -222,10 +254,12 @@ def export(args):
         warnings.append("no active camera")
     elif scene.camera.data.type != "PERSP":
         warnings.append("only perspective cameras are supported")
+    elif scene.camera.data.shift_x or scene.camera.data.shift_y:
+        warnings.append("the shift of the camera's lens is lost")
+    hide_unrendered(bpy)
     # sora-cli takes the first camera of the file, so the others must not be in it.
     for obj in [o for o in scene.objects if o.type == "CAMERA" and o != scene.camera]:
         obj.hide_render = True
-
     scene.frame_set(start)
     camera, camera_moves = camera_shot(bpy, start, end)
     fill_materials(bpy)
