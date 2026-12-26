@@ -402,8 +402,8 @@ struct FastBindings {
     SORA_GPU_BUFFER(FilterGuide) guides;
     SORA_GPU_BUFFER(u32) lobes;  // two unorm16: roughness, and the size of a reflection's own blur, see kMaxLobe
     SORA_GPU_BUFFER(FilteredSignal) signals[2];
-    // Of both signals: root of the variance summed over RGB, then the samples that a pixel stands for.
-    SORA_GPU_BUFFER(Half4) deviations[2];
+    SORA_GPU_BUFFER(Half2) deviations[2];  // of both signals: root of the variance summed over RGB
+    SORA_GPU_BUFFER(Half2) samples;        // of both signals: how many a pixel stands for in the filter
 
     // Pixels that show more than one surface. While the outlines of lights are drawn, one word for each pixel
     // instead: which points in it a light covers.

@@ -313,10 +313,20 @@ static History pack_history(ChainPair c) {
     return h;
 }
 
-static metal::half4 signal(ChainPair c) {
+// Colours, and half the difference between the chains.
+static metal::float4 diffuse_of(FilteredSignal s) { return metal::float4(s.diffuse); }
+static metal::float4 specular_of(FilteredSignal s) { return metal::float4(s.specular); }
+static FilteredSignal filtered_signal(metal::float4 diffuse, metal::float4 specular) {
+    FilteredSignal s;
+    s.diffuse = metal::half4(diffuse);
+    s.specular = metal::half4(specular);
+    return s;
+}
+
+static metal::float4 signal(ChainPair c) {
     const bool both = c.count_a > 0.0f && c.count_b > 0.0f;
-    return metal::half4(to_half(lerp(c.b, c.a, share_of_a(c)), 1.0f),
-                        both ? to_half(0.5f * (luminance(c.a) - luminance(c.b))) : 0.0h);
+    const Vec3 mean = lerp(c.b, c.a, share_of_a(c));
+    return metal::float4(mean.x, mean.y, mean.z, both ? 0.5f * (luminance(c.a) - luminance(c.b)) : 0.0f);
 }
 
 kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
@@ -340,8 +350,10 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         const float cos_o = dot(unpack_normal(s.shading_normal), to_eye);
         const ChainPairs now = fresh_light(r, pixel, material, cos_o);
         // What the surface reflects, over a small window: single samples are too noisy.
+        // A material that reflects nothing has no such signal, and no history of it either.
+        const bool glossy = material.metallic > 0.0f || material.specular > 0.0f;
         float near = 0.0f, near_weight = 0.0f;
-        for (int dy = -1; dy <= 1; ++dy)
+        for (int dy = -1; dy <= 1 && glossy; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
                 const metal::int2 q = metal::int2(g) + metal::int2(dx, dy);
                 if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
@@ -358,9 +370,11 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         float same_reflection = 1.0f;
         if (accumulate && taps != 0u) {
             old.diffuse = fetch_history(f, r, track.x, track.y, taps, false);
-            const Nearness before = r.previous_nearness[nearest_tap(f, track.x, track.y, taps)];
-            near += float(before.sum);  // geometry, which knows no unit of light
-            near_weight += float(before.weight);
+            if (glossy) {
+                const Nearness before = r.previous_nearness[nearest_tap(f, track.x, track.y, taps)];
+                near += float(before.sum);  // geometry, which knows no unit of light
+                near_weight += float(before.weight);
+            }
         }
         if (near_weight > 0.0f) {
             const float view = length(at), cosine = f_max(cos_o, 0.05f), nearest = near / near_weight;
@@ -394,8 +408,9 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
             limit = r.history_limits[(g.y / kChangeTile) * ((f.width + kChangeTile - 1u) / kChangeTile) +
                                      g.x / kChangeTile];
         out.diffuse = blend(old.diffuse, now.diffuse, f_min(kDiffuseMemory, limit.diffuse));
-        out.specular =
-            blend(old.specular, now.specular, f_min(specular_memory(roughness) * same_reflection, limit.specular));
+        if (glossy)
+            out.specular = blend(old.specular, now.specular,
+                                 f_min(specular_memory(roughness) * same_reflection, limit.specular));
     }
     r.diffuse_history[pixel] = pack_history(out.diffuse);
     r.specular_history[pixel] = pack_history(out.specular);
@@ -409,20 +424,14 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
     r.guides[pixel] = guide;
     r.lobes[pixel] = pack_unorm16x2(roughness, lobe_pixels / kMaxLobe);
 
-    FilteredSignal filtered;
-    filtered.diffuse = signal(out.diffuse);
-    filtered.specular = signal(out.specular);
-    r.signals[0][pixel] = filtered;
-    const float diffuse_samples = out.diffuse.count_a + out.diffuse.count_b;
-    const float specular_samples = out.specular.count_a + out.specular.count_b;
+    r.signals[0][pixel] = filtered_signal(signal(out.diffuse), signal(out.specular));
     r.deviations[0][pixel] =
-        metal::half4(to_half(deviation_of_mean(out.diffuse)), to_half(deviation_of_mean(out.specular)),
-                     half(diffuse_samples), half(specular_samples));
+        metal::half2(to_half(deviation_of_mean(out.diffuse)), to_half(deviation_of_mean(out.specular)));
 }
 
 // --- Spatial filter -------------------------------------------------------------------------------
 
-static float brightness(metal::half4 v) { return luminance(vec3(float(v.x), float(v.y), float(v.z))); }
+static float brightness(metal::float4 v) { return luminance(vec3(v.x, v.y, v.z)); }
 
 // The normal of a FilterGuide in half precision. A product of two of them would say nothing about small angles;
 // half their squared distance is one minus the cosine as well, and exact enough for the sharpest lobe.
@@ -457,8 +466,8 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
         const metal::half3 n = filter_normal(p.surface);
         const ViewAlong along = view_along(f.camera, f, metal::int2(g), surface_normal(p.surface));
         const float place = p.depth * along.centre, per_distance = 1.0f / (kPlaneTolerance * p.depth);
-        const FilteredSignal c = out;
-        const float diffuse = brightness(c.diffuse), specular = brightness(c.specular);
+        const metal::float4 c_diffuse = diffuse_of(out), c_specular = specular_of(out);
+        const float diffuse = brightness(c_diffuse), specular = brightness(c_specular);
         Smallest3 diffuse_gaps = no_values(), specular_gaps = no_values();
         float total = 0.0f;
         metal::float2 pairs(0.0f), pooled(0.0f), own(0.0f);
@@ -472,23 +481,25 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
                 if (other.depth <= 0.0f || !same_instance(other.surface, p.surface)) continue;
                 const float plane = f_abs(distance_along(along, float(dx), float(dy), other.depth) - place);
                 const float w = f_exp(-kNormalPower * tilt(n, filter_normal(other.surface)) - plane * per_distance);
-                const metal::float4 noise = metal::float4(r.deviations[0][index]);
-                const metal::float2 count = noise.zw;
+                const metal::float2 noise = metal::float2(r.deviations[0][index]);
+                const HistoryCounts n = r.counts[index];
+                const metal::float2 count(float(n.diffuse_a) + float(n.diffuse_b),
+                                          float(n.specular_a) + float(n.specular_b));
                 // The variance of one sample, from the pixels that have both chains.
-                const metal::float2 both = metal::select(metal::float2(w), metal::float2(0.0f), noise.xy < 0.0f);
-                variance += both * count * noise.xy * noise.xy;
+                const metal::float2 both = metal::select(metal::float2(w), metal::float2(0.0f), noise < 0.0f);
+                variance += both * count * noise * noise;
                 pairs += both;
                 total += w;
                 const FilteredSignal s = r.signals[0][index];
+                const metal::float4 s_diffuse = diffuse_of(s), s_specular = specular_of(s);
                 pooled += w * count;
-                pooled_diffuse += w * count.x * metal::float4(s.diffuse);
-                pooled_specular += w * count.y * metal::float4(s.specular);
+                pooled_diffuse += w * count.x * s_diffuse;
+                pooled_specular += w * count.y * s_specular;
                 if (dx == 0 && dy == 0) own = count;
                 if (metal::abs(dx) > 1 || metal::abs(dy) > 1 || (dx == 0 && dy == 0) || w < 0.1f) continue;
-                const metal::float3 dd = metal::float3(c.diffuse.xyz) - metal::float3(s.diffuse.xyz),
-                                    ds = metal::float3(c.specular.xyz) - metal::float3(s.specular.xyz);
-                diffuse_gaps = add_value(diffuse_gaps, diffuse > brightness(s.diffuse) ? metal::dot(dd, dd) : 0.0f);
-                specular_gaps = add_value(specular_gaps, specular > brightness(s.specular) ? metal::dot(ds, ds) : 0.0f);
+                const metal::float3 dd = c_diffuse.xyz - s_diffuse.xyz, ds = c_specular.xyz - s_specular.xyz;
+                diffuse_gaps = add_value(diffuse_gaps, diffuse > brightness(s_diffuse) ? metal::dot(dd, dd) : 0.0f);
+                specular_gaps = add_value(specular_gaps, specular > brightness(s_specular) ? metal::dot(ds, ds) : 0.0f);
             }
         const metal::float2 lack = metal::max(0.5f * pooled / total - own, 0.0f);
         samples = metal::max(own + lack, 0.5f);
@@ -498,14 +509,13 @@ kernel void fast_variance(constant FastParams& f [[buffer(kFastBufParams)]],
             const metal::float2 gap = metal::float2(diffuse_gaps.third, specular_gaps.third);
             variance = metal::max(variance, gap * (1.0f - borrowed) * (1.0f - borrowed));
         }
-        if (pooled.x > 0.0f)
-            out.diffuse = metal::half4(metal::mix(metal::float4(c.diffuse), pooled_diffuse / pooled.x, borrowed.x));
-        if (pooled.y > 0.0f)
-            out.specular = metal::half4(metal::mix(metal::float4(c.specular), pooled_specular / pooled.y, borrowed.y));
+        out = filtered_signal(
+            pooled.x > 0.0f ? metal::mix(c_diffuse, pooled_diffuse / pooled.x, borrowed.x) : c_diffuse,
+            pooled.y > 0.0f ? metal::mix(c_specular, pooled_specular / pooled.y, borrowed.y) : c_specular);
     }
     r.signals[1][pixel] = out;
-    r.deviations[1][pixel] =
-        metal::half4(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)), metal::half2(samples));
+    r.deviations[1][pixel] = metal::half2(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)));
+    r.samples[pixel] = metal::half2(samples);
 }
 
 // The eight pixels around one.
@@ -517,12 +527,12 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
                          metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
     device const FilteredSignal* source = r.signals[pass.source];
-    device const Half4* noise = r.deviations[pass.source];
+    device const Half2* noise = r.deviations[pass.source];
     const FilteredSignal c = source[pixel];
     const FilterGuide p = r.guides[pixel];
     if (p.depth <= 0.0f) {
         r.signals[pass.source ^ 1u][pixel] = c;
-        r.deviations[pass.source ^ 1u][pixel] = metal::half4(0.0h);
+        r.deviations[pass.source ^ 1u][pixel] = metal::half2(0.0h);
         return;
     }
     const metal::half3 n = filter_normal(p.surface);
@@ -530,10 +540,10 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     along.right *= float(pass.step);
     along.down *= float(pass.step);
     const float place = p.depth * along.centre;
-    const metal::float4 own = metal::float4(noise[pixel]);
-    const metal::float2 vc = own.xy * own.xy;
+    const metal::float2 own = metal::float2(noise[pixel]), vc = own * own;
     const float centre = 0.25f;
-    metal::half4 diffuse = c.diffuse * half(centre), specular = c.specular * half(centre);
+    const metal::half4 c_diffuse = c.diffuse, c_specular = c.specular;
+    metal::half4 diffuse = c_diffuse * half(centre), specular = c_specular * half(centre);
     metal::float2 total(centre), squares(centre * centre), sum_wv = vc * centre, sum_w2v = vc * (centre * centre);
     // A glossy lobe turns with the normal: the sharper it is, the closer the normals have to agree.
     const u32 packed_lobe = r.lobes[pixel];
@@ -547,7 +557,7 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     // times in turn. Whatever does not count gets the weight zero instead of a branch.
     FilterGuide guides[8];
     FilteredSignal signals[8];
-    metal::half4 noises[8];
+    metal::half2 noises[8], samples[8];
     bool inside[8];
     const metal::int2 last = metal::int2(int(f.width), int(f.height)) - 1;
 #pragma unroll
@@ -558,14 +568,15 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         guides[k] = r.guides[index];
         signals[k] = source[index];
         noises[k] = noise[index];
+        samples[k] = r.samples[index];
     }
-    const metal::float2 own_count = 1.0f / own.zw;
+    const metal::float2 own_count = 1.0f / metal::float2(r.samples[pixel]);
 #pragma unroll
     for (u32 k = 0; k < 8u; ++k) {
         const FilterGuide other = guides[k];
-        const FilteredSignal s = signals[k];
-        const metal::float4 there = metal::float4(noises[k]);
-        const metal::float2 v = there.xy * there.xy, offset = metal::float2(kRing[k]);
+        const metal::half4 s_diffuse = signals[k].diffuse,
+                           s_specular = signals[k].specular;
+        const metal::float2 there = metal::float2(noises[k]), v = there * there, offset = metal::float2(kRing[k]);
         const float kernel_weight = metal::any(kRing[k] == 0) ? 0.125f : 0.0625f;
         const bool counts = inside[k] && other.depth > 0.0f && same_instance(other.surface, p.surface);
         const float plane = f_abs(distance_along(along, offset.x, offset.y, other.depth) - place) * per_distance;
@@ -574,32 +585,30 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
         // two pixels closer together stops at the first and averages the second away. One chain has
         // twice the variance of the mean; the noise of the pixels counts half each.
-        const metal::float4 dd = metal::float4(s.diffuse - c.diffuse), ds = metal::float4(s.specular - c.specular);
+        const metal::float4 dd = metal::float4(s_diffuse - c_diffuse), ds = metal::float4(s_specular - c_specular);
         const metal::float2 distance2(chain_distance2(vec3(dd.x, dd.y, dd.z), dd.w),
                                       chain_distance2(vec3(ds.x, ds.y, ds.z), ds.w));
         const metal::float2 tolerance2 = kColorEdge * kColorEdge * (vc + v) + 1e-12f;
         // Pixels with fewer samples count less. Not the other way round: more samples also mean an older
         // history, which must not take over where the light has just changed.
         const metal::float2 w = metal::select(metal::float2(0.0f),
-                                              kernel_weight * metal::min(there.zw * own_count, 1.0f) *
+                                              kernel_weight * metal::min(metal::float2(samples[k]) * own_count, 1.0f) *
                                                   metal::exp(geometry - metal::sqrt(distance2 / tolerance2)),
                                               counts);
-        diffuse += s.diffuse * half(w.x);
-        specular += s.specular * half(w.y);
+        diffuse += s_diffuse * half(w.x);
+        specular += s_specular * half(w.y);
         total += w;
         squares += w * w;
         sum_wv += w * v;
         sum_w2v += w * w * v;
     }
-    FilteredSignal out;
-    out.diffuse = diffuse * half(1.0f / total.x);
-    out.specular = specular * half(1.0f / total.y);
-    r.signals[pass.source ^ 1u][pixel] = out;
+    r.signals[pass.source ^ 1u][pixel] =
+        filtered_signal(metal::float4(diffuse) / total.x, metal::float4(specular) / total.y);
     const metal::float2 variance(
         variance_of_mean(total.x, squares.x, sum_wv.x, sum_w2v.x, pass.correlation),
         variance_of_mean(total.y, squares.y, sum_wv.y, sum_w2v.y, pass.correlation));
     r.deviations[pass.source ^ 1u][pixel] =
-        metal::half4(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)), metal::half2(total * own.zw));
+        metal::half2(to_half(f_sqrt(variance.x)), to_half(f_sqrt(variance.y)));
 }
 
 // --- Outlines of lights ---------------------------------------------------------------------------
@@ -869,7 +878,7 @@ kernel void fast_resolve(constant FastParams& f [[buffer(kFastBufParams)]],
         color = emitted(m, (s.instance & kSeenFromFront) != 0u) +
                 reflected(scale, surface_light(f, r.signals[pass.source][pixel]));
         // One sample would leave the variance times the number of samples behind the filter.
-        const metal::float2 deviation = metal::float2(r.deviations[pass.source][pixel].xy);
+        const metal::float2 deviation = metal::float2(r.deviations[pass.source][pixel]);
         const float unit = 1.0f / ((luminance(color) + 0.01f) * f.signal_scale);
         const float diffuse = luminance(scale.diffuse), specular = luminance(scale.specular);
         const metal::float2 relative = deviation * metal::float2(diffuse, specular) * unit;

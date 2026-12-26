@@ -200,7 +200,8 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     make(guides_, n * sizeof(FilterGuide));
     make(lobes_, n * sizeof(u32));
     for (auto& signal : signals_) make(signal, n * sizeof(FilteredSignal));
-    for (auto& deviation : deviations_) make(deviation, n * sizeof(Half4));
+    for (auto& deviation : deviations_) make(deviation, n * sizeof(Half2));
+    make(samples_, n * sizeof(Half2));
     make(edges_, n * sizeof(u32));
     make(marks_, n * sizeof(u32));
     make_shared(params_, sizeof(FastParams));
@@ -306,6 +307,7 @@ void FastRenderer::bind(const MetalScene& scene) {
         b.signals[i] = signals_[i].gpuAddress;
         b.deviations[i] = deviations_[i].gpuAddress;
     }
+    b.samples = samples_.gpuAddress;
     b.edges = edges_.gpuAddress;
     b.marks = marks_.gpuAddress;
     b.linear = linear_.gpuAddress;
