@@ -136,7 +136,9 @@ SORA_HD bool overlaps(const Node& n, Vec3 origin, Vec3 direction, float limit) {
     const float o[] = {origin.x, origin.y, origin.z}, d[] = {direction.x, direction.y, direction.z};
     float near_t = 0;
     for (int a = 0; a < 3; ++a) {
-        if (d[a] == 0) {
+        // The reciprocal of a subnormal number may be infinite, and NaN for a ray that starts on the side of the box.
+        // Within any distance that counts such a ray stays where it is on this axis.
+        if (f_abs(d[a]) < 1.17549435e-38f) {
             if (o[a] < n.lo[a] || o[a] > n.hi[a]) return false;
             continue;
         }

@@ -44,5 +44,13 @@ int main() {
     CHECK(closest(w, {0, 0, 5}, down, 10, 0.5f).instance == 0);
     CHECK(closest(w, {0.9f, 0.9f, 5}, down, 10, 0).instance == kNoHit);
     CHECK(closest(w, {0, 0, 5}, {1, 0, 0}, 10, 0).instance == kNoHit);
+
+    // Directions with a component so small that its reciprocal is infinite, from exactly on the edge of a box inwards.
+    for (float tiny : {0.0f, 1e-45f, 1e-39f, 1e-38f, 1.2e-38f}) {
+        CHECK(closest(w, {0.0f, 0.25f, 5}, {tiny, 0, -1}, 10, 0).primitive == 0);
+        CHECK(closest(w, {0.0f, 0.25f, 5}, {tiny, tiny, -1}, 10, 0).instance == 1);
+        CHECK(closest(w, {0.25f, 0.0f, 5}, {0, tiny, -1}, 10, 0).instance == 1);
+        CHECK(closest(w, {-0.5f, 0.25f, 5}, {tiny, 0, -1}, 10, 0).instance == kNoHit);
+    }
     return test::finish();
 }
