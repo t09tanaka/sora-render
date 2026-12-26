@@ -165,12 +165,14 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     }
     const std::uint32_t pixels = static_cast<std::uint32_t>(pixels64);
     const std::uint32_t tiles = static_cast<std::uint32_t>(tiles64);
-    if (pixels <= pixels_ && tiles <= tile_count_ && spp <= spp_) return;
+    const std::uint64_t needed_slots = pixels64 * spp + extra_capacity(pixels);
+    if (pixels <= pixels_ && tiles <= tile_count_ && std::min(spp, 2u) <= layers_ && needed_slots <= slot_count_) return;
     const std::uint32_t most_pixels = std::max(pixels, pixels_), most_tiles = std::max(tiles, tile_count_),
-                        most_spp = std::max(spp, spp_);
+                        layers = std::max(std::min(spp, 2u), layers_);
     const std::uint64_t n = most_pixels;
-    const std::uint64_t layers = std::min(most_spp, 2u);
-    const std::uint64_t slots = n * most_spp + extra_capacity(most_pixels);
+    // Not the most pixels times the most samples: a large image at 1 spp and a small one at 1024 would need far more
+    // room together than either of them.
+    const std::uint64_t slots = std::max(needed_slots, slot_count_);
 
     // Pre-flight check before allocating a single wired Metal buffer, so huge --spp / resolution
     // combinations fail immediately instead of exhausting system wired memory.
@@ -234,7 +236,8 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     resources_ = std::move(resources);
     pixels_ = most_pixels;
     tile_count_ = most_tiles;
-    spp_ = most_spp;
+    layers_ = layers;
+    slot_count_ = slots;
     has_history_ = false;
 }
 

@@ -39,7 +39,8 @@ private:
     id<MTLBuffer> slots_, names_, extra_ranges_, rays_[2], hits_, shadow_rays_, direct_rays_, means_, sum_nearness_;
     id<MTLBuffer> tiles_, history_limits_, guides_, lobes_, signals_[2], deviations_[2], samples_, edges_, marks_, linear_;
     std::vector<id<MTLResource>> resources_;  // all of the above
-    std::uint32_t pixels_ = 0, tile_count_ = 0, spp_ = 0;  // what the buffers have room for
+    std::uint32_t pixels_ = 0, tile_count_ = 0, layers_ = 0;  // what the buffers have room for
+    std::uint64_t slot_count_ = 0;
     GpuTimer timer_;
 
     // The sequence being rendered.
