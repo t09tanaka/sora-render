@@ -120,6 +120,15 @@ struct ShadowRay {
 };
 static_assert(sizeof(ShadowRay) == 40, "ShadowRay layout");
 
+// The light sample that a path has taken at its first hit. Its radiance is in the slot already.
+struct DirectRay {
+    Vec3 origin;
+    u32 slot;
+    Vec3 to_light;  // all the way
+    float shutter_t;
+};
+static_assert(sizeof(DirectRay) == 32, "DirectRay layout");
+
 struct SlotRange {
     u32 first, count;
 };
@@ -325,9 +334,11 @@ struct FastCounters {
     u32 nan_count, inf_count;
     u32 time_mismatch_count;
     u32 extra_samples;  // over all rounds
+    u32 direct_count;  // light samples of the first hits, over one round
+    u32 direct_groups[3];
     u32 pad0, pad1, pad2;
 };
-static_assert(sizeof(FastCounters) == 112, "FastCounters layout");
+static_assert(sizeof(FastCounters) == 128, "FastCounters layout");
 // Kernels see FastCounters as an array of atomics, with these indices.
 SORA_CONSTANT u32 kRayCount = 0u;  // and the next one
 SORA_CONSTANT u32 kShadowCount = 2u;
@@ -340,6 +351,7 @@ SORA_CONSTANT u32 kShadowRays = 20u;
 SORA_CONSTANT u32 kNanCount = 21u;
 SORA_CONSTANT u32 kInfCount = 22u;
 SORA_CONSTANT u32 kTimeMismatchCount = 23u;
+SORA_CONSTANT u32 kDirectCount = 25u;
 
 struct FastBindings {
     SORA_GPU_POINTER(GpuInstance) instances;
@@ -364,6 +376,7 @@ struct FastBindings {
     SORA_GPU_BUFFER(PathRay) rays[2];
     SORA_GPU_BUFFER(RayHit) hits;
     SORA_GPU_BUFFER(ShadowRay) shadow_rays;
+    SORA_GPU_BUFFER(DirectRay) direct_rays;
 
     SORA_GPU_BUFFER(ChainMeans) means;
     SORA_GPU_BUFFER(Nearness) sum_nearness;

@@ -35,6 +35,7 @@ static_assert(offsetof(FastCounters, wanted_samples) == kWantedSamples * 4 &&
 static_assert(offsetof(FastCounters, shadow_rays) == kShadowRays * 4 &&
               offsetof(FastCounters, nan_count) == kNanCount * 4);
 static_assert(offsetof(FastCounters, inf_count) == kInfCount * 4);
+static_assert(offsetof(FastCounters, direct_count) == kDirectCount * 4);
 static_assert(offsetof(FastCounters, time_mismatch_count) == kTimeMismatchCount * 4);
 
 // Path slots set aside for the extra samples of a frame with history. A still scene asks for a fifth of
@@ -188,6 +189,7 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     for (auto& rays : rays_) make(rays, slots * sizeof(PathRay));
     make(hits_, slots * sizeof(RayHit));
     make(shadow_rays_, slots * sizeof(ShadowRay));
+    make(direct_rays_, slots * sizeof(DirectRay));
     make(extra_ranges_, n * sizeof(SlotRange));
     make(means_, n * sizeof(ChainMeans));
     make(sum_nearness_, n * sizeof(Nearness));
@@ -279,6 +281,7 @@ void FastRenderer::bind(const MetalScene& scene) {
     b.rays[1] = rays_[1].gpuAddress;
     b.hits = hits_.gpuAddress;
     b.shadow_rays = shadow_rays_.gpuAddress;
+    b.direct_rays = direct_rays_.gpuAddress;
     b.means = means_.gpuAddress;
     b.sum_nearness = sum_nearness_.gpuAddress;
     b.diffuse_history = now.diffuse_history.gpuAddress;
@@ -311,10 +314,6 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
     const MTLSize screen = MTLSizeMake(f.width, f.height, 1);
     gpu.set(pass);
     if (pass.at_most > 0) {
-        gpu.run(kPreparePaths);
-        gpu.wait();
-        gpu.run(kTopUp, screen);
-        gpu.wait();
         gpu.run(kPrepareExtra);
         gpu.wait();
         gpu.run_queue(kScatterExtra, offsetof(FastCounters, extra_groups));
@@ -328,9 +327,13 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
         gpu.run(kPrepareBounce);
         gpu.wait();
         if (pass.depth <= single) gpu.run_queue(kTrace, offsetof(FastCounters, ray_groups));
-        gpu.run_queue(pass.depth > 1 ? kShadow : kDirect, offsetof(FastCounters, shadow_groups));
+        if (pass.depth > 1) gpu.run_queue(kShadow, offsetof(FastCounters, shadow_groups));
         gpu.wait();
         gpu.run_queue(pass.depth <= single ? kBounce : kFinish, offsetof(FastCounters, ray_groups));
+        // The last paths are few, but each takes its time. The light samples of the first hits, of which there are
+        // many, have waited for this: together they keep the GPU busy. The long ones have to start first.
+        if (pass.depth == f.max_bounces || pass.depth > single)
+            gpu.run_queue(kDirect, offsetof(FastCounters, direct_groups));
         gpu.wait();
         if (pass.depth > single) break;
     }
@@ -387,26 +390,36 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     Recorder gpu(open, kernels_[scene.moving()].data(), counters_, profile);
     const MTLSize screen = MTLSizeMake(config.width, config.height, 1);
 
-    gpu.stage(kSurfaces);
-    gpu.run(kGbuffer, screen);
-
-    gpu.stage(kReservoirs);
-    if (f.light_count > 0)  // at its own pace
-        gpu.run(kMarkLights, MTLSizeMake(f.light_count, (scene.moving() ? kLightSteps : 1) * f.light_bands, 1));
-    gpu.run(kReservoir, screen);
-
-    gpu.stage(kPaths);
     const std::uint32_t missing = config.denoise && !history && f.fresh_samples > f.spp ? f.fresh_samples - f.spp : 0u;
     const std::uint32_t rounds = 1u + (missing + f.spp - 1u) / f.spp;
     FastPass pass{};
     pass.first_slot = pixels * f.spp;
     pass.at_most = config.denoise && history ? static_cast<u32>(kMaxExtraSamples) : 0u;
+
+    gpu.stage(kSurfaces);
+    gpu.set(pass);
+    gpu.run(kPreparePaths);
+    gpu.run(kGbuffer, screen);
+
+    gpu.stage(kReservoirs);
+    gpu.set(pass);
+    if (f.light_count > 0)  // at its own pace
+        gpu.run(kMarkLights, MTLSizeMake(f.light_count, (scene.moving() ? kLightSteps : 1) * f.light_bands, 1));
+    if (pass.at_most > 0) gpu.run(kTopUp, screen);
+    gpu.run(kReservoir, screen);
+
+    gpu.stage(kPaths);
     encode_paths(gpu, f, pass);
     for (pass.round = 1; pass.round < rounds; ++pass.round) {
         gpu.wait();
         pass.first_slot = 0;
         pass.earlier = (pass.round - 1u) * f.spp;
         pass.at_most = f.spp;
+        gpu.set(pass);
+        gpu.run(kPreparePaths);
+        gpu.wait();
+        gpu.run(kTopUp, screen);
+        gpu.wait();
         encode_paths(gpu, f, pass);
     }
 
