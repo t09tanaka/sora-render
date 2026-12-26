@@ -84,11 +84,13 @@ struct PathSlot {
     Half3 arrived;  // radiance that came along the first scattered ray
     Half diffuse_weight;
     Half nearness;  // of what that ray hits
-    u32 pixel;
-    u32 sample;       // ChainSample, packed
-    float shutter_t;  // every ray of the path sees the world at this time
 };
-static_assert(sizeof(PathSlot) == 40, "PathSlot layout");
+static_assert(sizeof(PathSlot) == 28, "PathSlot layout");
+// Which path a slot holds. This is only stored for extra samples; that of a regular one follows from its place.
+struct PathName {
+    u32 pixel;
+    u32 sample;  // ChainSample, packed
+};
 
 struct PathRay {
     Vec3 origin;
@@ -126,9 +128,8 @@ struct DirectRay {
     Vec3 origin;
     u32 slot;
     Vec3 to_light;  // all the way
-    float shutter_t;
 };
-static_assert(sizeof(DirectRay) == 32, "DirectRay layout");
+static_assert(sizeof(DirectRay) == 28, "DirectRay layout");
 
 struct SlotRange {
     u32 first, count;
@@ -375,6 +376,7 @@ struct FastBindings {
     SORA_GPU_POINTER(Half2) previous_direct;
 
     SORA_GPU_BUFFER(PathSlot) slots;  // spp per pixel, then the extra samples
+    SORA_GPU_BUFFER(PathName) names;  // of the slots with extra samples
     SORA_GPU_BUFFER(SlotRange) extra_ranges;
     SORA_GPU_BUFFER(PathRay) rays[2];
     SORA_GPU_BUFFER(RayHit) hits;

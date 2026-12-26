@@ -188,6 +188,7 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     make(tracks_, n * sizeof(Track));
     const std::size_t slots = n * most_spp + extra_capacity(most_pixels);
     make(slots_, slots * sizeof(PathSlot));
+    make(names_, slots * sizeof(PathName));
     for (auto& rays : rays_) make(rays, slots * sizeof(PathRay));
     make(hits_, slots * sizeof(RayHit));
     make(shadow_rays_, slots * sizeof(ShadowRay));
@@ -279,6 +280,7 @@ void FastRenderer::bind(const MetalScene& scene) {
     b.direct = now.direct.gpuAddress;
     b.previous_direct = before.direct.gpuAddress;
     b.slots = slots_.gpuAddress;
+    b.names = names_.gpuAddress;
     b.extra_ranges = extra_ranges_.gpuAddress;
     b.rays[0] = rays_[0].gpuAddress;
     b.rays[1] = rays_[1].gpuAddress;
