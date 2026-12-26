@@ -34,13 +34,20 @@ time instead. That needs the offline Metal toolchain, a separate download
 ./build/sora-cli --scene cornell --backend metal --width 1280 --height 720 --spp 64 \
   --out out/cornell.png --diagnostics-json out/cornell.json
 
+# a wet street at night: textures, glass, leaves with cutouts, an environment map and fog (--mode pt only)
+./build/sora-cli --scene cinema_rain --mode pt --spp 64 --out out/cinema_rain.png
+
+# a scene of your own
+./build/sora-cli --scene-file examples/still_life.json --spp 64 --out out/still_life.png
+
 # a sequence in the fast mode
 ./build/sora-cli --scene multilight --mode fast --spp 1 --frames 8 --out out/frame.qoi
 ```
 
 | Option | Meaning |
 |---|---|
-| `--scene` | `furnace`, `cornell`, `multilight` (64 area lights) or `moving_shadow` |
+| `--scene` | `furnace`, `cornell`, `multilight` (64 area lights), `moving_shadow` or `cinema_rain` |
+| `--scene-file` | a JSON scene of your own with OBJ meshes and images, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md) |
 | `--backend` | `metal` (default) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal and is meant for 1 to 4 spp |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
