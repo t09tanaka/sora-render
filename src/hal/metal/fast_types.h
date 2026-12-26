@@ -230,7 +230,7 @@ SORA_CONSTANT u32 kUncutBounces = 6u;
 
 // Russian roulette never ends a path with a smaller chance than this. The first scattered ray plays it too,
 // where the history needs no news and the ray goes to the diffuse lobe.
-SORA_CONSTANT float kLeastSurvival = 0.25f;
+SORA_CONSTANT float kLeastSurvival = 0.1f;
 
 // Accumulated samples that the diffuse history may stand for, in each chain; see also specular_memory().
 SORA_CONSTANT float kDiffuseMemory = 32.0f;
@@ -268,10 +268,11 @@ SORA_CONSTANT float kPlaneTolerance = 0.005f;  // distance from the tangent plan
 SORA_CONSTANT float kFilteredPixels = 200.0f;  // that the filter averages, roughly
 
 // Primary rays for pixels that show more than one surface.
-SORA_CONSTANT u32 kEdgeRays = 8u;
+SORA_CONSTANT u32 kEdgeRays = 4u;
+SORA_CONSTANT u32 kLightEdgeRays = 8u;    // beside a light, whose brightness makes every error of the coverage show
 SORA_CONSTANT u32 kMovingEdgeRays = 32u;  // in scenes with motion blur
 SORA_CONSTANT u32 kOutlineRays = 64u;     // where something covers a part of a light's outline
-SORA_CONSTANT u32 kEdgeThreads = 8u;      // that share the rays of a pixel
+SORA_CONSTANT u32 kEdgeThreads = 4u;      // that share the rays of a pixel
 SORA_CONSTANT u32 kLightSteps = 16u;      // positions of a moving light over the shutter interval
 SORA_CONSTANT u32 kLightThreads = 65536u;  // that draw lights, roughly; those of one light share its rows
 

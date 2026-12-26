@@ -1020,7 +1020,7 @@ static EdgePixel edge_pixel(constant FastParams& f, constant FastBindings& r, co
 #if SORA_MOTION
     e.count = kMovingEdgeRays;  // motion blur makes coverage noisier than an edge does
 #else
-    e.count = kEdgeRays;
+    e.count = mark != 0u ? kLightEdgeRays : kEdgeRays;
 #endif
     if (mark != 0u && !e.exact) e.count = kOutlineRays;
     return e;
