@@ -46,16 +46,17 @@ static metal::float4 spline(float t) {
 // of the numbers of samples. `taps` tells which of the four pixels around show the right surface.
 //
 // The place lies between pixels in every frame anew, and plain interpolation would blur the history a little each
-// time, by several pixels in the end. So where all pixels around show one surface, a spline takes its place. Those in
+// time, by several pixels in the end. So where all pixels around show one surface and the light has details to lose,
+// which `sharp` tells, a spline takes its place. Those in
 // the corners of its 4 x 4 pixels count next to nothing and are left out.
 static ChainPair fetch_history(constant FastParams& f, constant FastBindings& r, float x, float y, u32 taps,
-                               bool specular) {
+                               bool specular, bool sharp) {
     device const History* history = specular ? r.previous_specular_history : r.previous_diffuse_history;
     const Footprint p = footprint(x, y);
     const float unit = f.signal_scale / f.previous_signal_scale;
     ChainPair out = zero_pair();
     float total = 0.0f, total_a = 0.0f, total_b = 0.0f;
-    bool smooth = taps == kAllTaps && p.x0 > 0 && p.y0 > 0 && p.x0 + 2 < int(f.width) && p.y0 + 2 < int(f.height);
+    bool smooth = sharp && taps == kAllTaps && p.x0 > 0 && p.y0 > 0 && p.x0 + 2 < int(f.width) && p.y0 + 2 < int(f.height);
     metal::float2 counts[4];
     for (u32 k = 0; k < 4u; ++k) {
         counts[k] = 0.0f;
@@ -217,8 +218,8 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
         const float cos_o =
             dot(unpack_normal(s.shading_normal), normalize(-view_position(f.camera, f, metal::int2(g), 1.0f)));
         const ChainPairs now = fresh_light(fresh_samples(f, r, pass, pixel), m, cos_o),
-                         old = {fetch_history(f, r, track.x, track.y, taps, false),
-                                fetch_history(f, r, track.x, track.y, taps, true)};
+                         old = {fetch_history(f, r, track.x, track.y, taps, false, true),
+                                fetch_history(f, r, track.x, track.y, taps, true, m.roughness < kBlurredLobe)};
         const float n = now.diffuse.count_a + now.diffuse.count_b;
         if (n > 0.0f && old.diffuse.count_a > 0.0f && old.diffuse.count_b > 0.0f) {
             metal::float2 step(0.0f);
@@ -365,7 +366,7 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         const bool accumulate = (f.flags & kFastDenoise) != 0u;
         float same_reflection = 1.0f;
         if (accumulate && taps != 0u) {
-            old.diffuse = fetch_history(f, r, track.x, track.y, taps, false);
+            old.diffuse = fetch_history(f, r, track.x, track.y, taps, false, true);
             if (glossy) {
                 // What the surface reflects, over a small window: single samples are too noisy.
                 const u32 centre = nearest_tap(f, track.x, track.y, taps);
@@ -399,7 +400,7 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
                 const u32 before = r.previous_transforms[instance].instance | (s.instance & kSeenFromFront);
                 const u32 reflected = matching_taps(f, r, film.x, film.y, here, s.depth, s, before);
                 if (reflected != 0u) {
-                    old.specular = fetch_history(f, r, film.x, film.y, reflected, true);
+                    old.specular = fetch_history(f, r, film.x, film.y, reflected, true, roughness < kBlurredLobe);
                     // The motion of a reflection is only known for what is reflected now. Where that is not
                     // what was reflected there before, the two are at different distances.
                     const Nearness was = r.previous_nearness[nearest_tap(f, film.x, film.y, reflected)];

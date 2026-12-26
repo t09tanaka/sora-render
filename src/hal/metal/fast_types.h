@@ -209,7 +209,7 @@ struct HistoryLimit {
 // Light samples. RIS picks one of many candidates by its unshadowed contribution. One BRDF sample
 // competes with the light samples for the same light; its weight must not depend on where the
 // candidates come from, so all of them count as k...LightShare samples.
-SORA_CONSTANT u32 kLightCandidates = 16u;  // of each reservoir at the first hit
+SORA_CONSTANT u32 kLightCandidates = 8u;   // of each reservoir at the first hit
 SORA_CONSTANT u32 kExtraCandidates = 32u;  // of each extra sample there
 SORA_CONSTANT float kLightShare = 32.0f;
 SORA_CONSTANT u32 kBounceCandidates = 16u;  // at every later hit
@@ -235,7 +235,9 @@ SORA_CONSTANT float kLeastSurvival = 0.1f;
 SORA_CONSTANT float kLeastReflectedSurvival = 0.6f;
 
 // Accumulated samples that the diffuse history may stand for, in each chain; see also specular_memory().
-SORA_CONSTANT float kDiffuseMemory = 32.0f;
+SORA_CONSTANT float kDiffuseMemory = 40.0f;
+// Reflections in rougher surfaces than this are blurred so much that their history needs no spline.
+SORA_CONSTANT float kBlurredLobe = 0.3f;
 
 // Adaptive sampling. A pixel gets as many samples as bring its relative variance after filtering down
 // to these, judged by what the previous frame left there. Reflections forget faster and would ask for most of the
