@@ -42,7 +42,11 @@ scene::Snapshot tumbling() {
 }  // namespace
 
 int main() {
-    auto metal = hal::make_metal_backend();
+#if defined(SORA_HAS_METAL)
+    auto gpu = hal::make_metal_backend();
+#else
+    auto gpu = hal::make_cuda_backend();
+#endif
     auto cpu = hal::make_cpu_backend();
     hal::RenderConfig config;
     config.width = 80;
@@ -51,11 +55,11 @@ int main() {
 
     for (std::string name : {"cornell", "multilight", "moving_shadow", "tumbling"}) {
         const auto snapshot = name == "tumbling" ? tumbling() : scene::make_builtin_scene(name).session.current();
-        metal->upload_snapshot(snapshot);
+        gpu->upload_snapshot(snapshot);
         cpu->upload_snapshot(snapshot);
         for (std::uint32_t sampler : {kSamplerSobol, kSamplerPcg}) {
             config.sampler = sampler;
-            const double error = relative_l1(render(*metal, config), render(*cpu, config));
+            const double error = relative_l1(render(*gpu, config), render(*cpu, config));
             std::printf("%-14s %-5s relative L1 %.2e\n", name.c_str(), sampler == kSamplerSobol ? "sobol" : "pcg", error);
             CHECK(error < 0.01);
         }
@@ -63,7 +67,7 @@ int main() {
 
     // Splitting the frame into many small batches (tiles and sample ranges) changes nothing.
     config.sampler = kSamplerSobol;
-    for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
+    for (hal::RenderBackend* backend : {gpu.get(), cpu.get()}) {
         std::uint32_t waves = 0;
         const auto whole = render(*backend, config, &waves);
         CHECK(waves == 1);

@@ -1,10 +1,16 @@
 cmake_minimum_required(VERSION 3.24)
 project(sora-render VERSION 0.3.0 LANGUAGES CXX)
 
-if(NOT APPLE)
-  message(FATAL_ERROR "sora-render builds on macOS only (Metal, ImageIO)")
+option(SORA_ENABLE_CUDA "Build the NVIDIA CUDA backend (CUDA Toolkit 12+)" OFF)
+if(SORA_ENABLE_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES 80 86 89 90)
+  endif()
+  enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12)
+    message(FATAL_ERROR "CUDA 12 or later is required for C++20")
+  endif()
 endif()
-enable_language(OBJCXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -15,7 +21,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
-add_compile_options(-Wall -Wextra)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra>")
+
+if(APPLE)
+enable_language(OBJCXX)
 
 # --- Embedded Metal shaders ------------------------------------------------------------------
 set(shared_headers  # dependency order
@@ -69,6 +78,8 @@ embed_shader(fast kFastShader relaxed ${shared_headers}
   src/hal/metal/fast_light.metal
   src/hal/metal/fast_filter.metal)
 
+endif()
+
 # --- Engine ----------------------------------------------------------------------------------
 add_library(sora STATIC
   src/core/scene.cpp
@@ -76,19 +87,21 @@ add_library(sora STATIC
   src/hal/render_backend.cpp
   src/hal/look.cpp
   src/hal/cpu_ref/cpu_backend.cpp
+  src/io/diagnostics.cpp
+  src/io/scene_export.cpp
+  src/io/qoi.cpp
+  src/io/frame_writer.cpp
+  src/io/lut.cpp)
+target_include_directories(sora PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+if(APPLE)
+target_sources(sora PRIVATE
   src/hal/metal/metal_context.mm
   src/hal/metal/metal_scene.mm
   src/hal/metal/metal_present.mm
   src/hal/metal/metal_fast.mm
   src/hal/metal/metal_backend.mm
-  src/io/diagnostics.cpp
-  src/io/scene_export.cpp
-  src/io/qoi.cpp
-  src/io/frame_writer.cpp
-  src/io/lut.cpp
   src/io/apple_io.mm
   ${embedded_shaders})
-target_include_directories(sora PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(sora PUBLIC SORA_HAS_METAL)
 set_source_files_properties(
   src/hal/metal/metal_context.mm src/hal/metal/metal_scene.mm src/hal/metal/metal_present.mm
@@ -96,6 +109,26 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(sora PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreGraphics" "-framework ImageIO")
+
+else()
+  find_package(PNG REQUIRED)
+  find_package(Threads REQUIRED)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
+  target_sources(sora PRIVATE src/io/linux_io.cpp)
+  target_link_libraries(sora PRIVATE PNG::PNG PkgConfig::JSONC Threads::Threads)
+endif()
+
+if(SORA_ENABLE_CUDA)
+  target_sources(sora PRIVATE
+    src/hal/cuda/cuda_backend.cu
+    src/hal/cuda/cuda_bvh.cu
+    src/hal/cuda/cuda_wavefront.cu
+    src/hal/cuda/cuda_fast.cu)
+  set_target_properties(sora PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+  target_compile_options(sora PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
+  target_compile_definitions(sora PUBLIC SORA_HAS_CUDA)
+endif()
 
 add_executable(sora-cli src/cli/main.cpp)
 target_link_libraries(sora-cli PRIVATE sora)

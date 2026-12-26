@@ -109,7 +109,8 @@ public:
 std::unique_ptr<RenderBackend> make_cpu_backend();
 // Throws std::runtime_error when no ray-tracing capable Metal device is present.
 std::unique_ptr<RenderBackend> make_metal_backend();
-// `name` is "cpu" or "metal".
+std::unique_ptr<RenderBackend> make_cuda_backend();
+// `name` is "cpu", "metal" or "cuda".
 std::unique_ptr<RenderBackend> make_backend(const std::string& name);
 
 // Shared by the backends.

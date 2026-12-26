@@ -8,7 +8,11 @@
 #include <string_view>
 #include <vector>
 
+#if defined(__APPLE__)
 #include <xlocale.h>
+#else
+#include <locale.h>
+#endif
 
 #include "io/lut.hpp"
 
@@ -39,7 +43,18 @@ std::vector<std::string_view> tokens_of(std::string_view line) {
 float parse_float(std::string_view token, std::size_t line) {
     const std::string text(token);
     char* end = nullptr;
+#if defined(__APPLE__)
     const float value = strtof_l(text.c_str(), &end, nullptr);
+#else
+    // glibc requires a valid locale handle, even for the C locale.
+    struct NumericLocale {
+        locale_t handle = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+        ~NumericLocale() { if (handle) freelocale(handle); }
+    };
+    static const NumericLocale numeric;
+    if (!numeric.handle) throw std::runtime_error("cannot create C locale");
+    const float value = strtof_l(text.c_str(), &end, numeric.handle);
+#endif
     if (text.find_first_not_of("+-.0123456789eE") != std::string::npos || end != text.c_str() + text.size() ||
         !std::isfinite(value))
         fail(line, "malformed or non-finite number '" + text + "'");

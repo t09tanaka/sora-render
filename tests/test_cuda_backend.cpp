@@ -1,0 +1,75 @@
+#include "test_util.hpp"
+
+using namespace sora;
+
+namespace {
+
+void check_frame(const hal::RenderOutput& out, const hal::RenderConfig& c) {
+    const auto& s = out.stats;
+    const auto minimum = std::uint64_t{c.width} * c.height * c.spp;
+    if (c.mode == hal::RenderMode::kFast && c.denoise) CHECK(s.samples >= minimum);
+    else CHECK(s.samples == minimum);
+    CHECK(s.path_rays >= s.samples && s.shadow_rays > 0);
+    CHECK(s.nan_count == 0 && s.inf_count == 0 && s.time_mismatch_count == 0);
+    CHECK(s.trace_ms > 0 && s.peak_gpu_bytes > 0);
+    if (c.hidden) {
+        CHECK(out.linear.empty() && out.rgba8.empty());
+    } else {
+        CHECK(out.linear.size() == c.width * c.height && out.rgba8.size() == 4 * out.linear.size());
+        CHECK(s.mean_luminance > 0 && s.post_ms > 0);
+    }
+}
+
+}  // namespace
+
+int main() {
+    auto gpu = hal::make_backend("cuda");
+    auto program = scene::make_builtin_scene("moving_shadow");
+    auto& session = program.session;
+    const auto first = gpu->upload_snapshot(session.current());
+    CHECK(first.blas_builds > 0 && first.tlas_builds == 1);
+    CHECK(gpu->upload_snapshot(session.current()).tlas_builds == 0);
+    hal::RenderConfig c;
+    c.width = 64;
+    c.height = 36;
+    c.max_bounces = 1;
+    c.spp = 8;
+    c.profile = true;
+    c.max_wave_rays = 1000;
+    hal::RenderOutput out;
+    gpu->render(c, out);
+    check_frame(out, c);
+    CHECK(out.stats.stage_ms && out.stats.stage_ms->trace > 0 && out.stats.waves > 1);
+    for (Vec3 color : out.linear) CHECK(color.x == 0);  // always in the moving canopy's shadow
+
+    const auto update = gpu->upload_snapshot(session.commit(scene::SceneDelta().set_visible({2, 1}, false)));
+    CHECK(update.tlas_builds == 1 && update.blas_builds == 0 && update.vertex_reupload_bytes == 0);
+    gpu->render(c, out);
+    CHECK(std::any_of(out.linear.begin(), out.linear.end(), [](Vec3 v) { return v.x > 0; }));
+
+    gpu->upload_snapshot(scene::make_builtin_scene("cornell").session.current());
+    c.mode = hal::RenderMode::kFast;
+    c.spp = 1;
+    c.hidden = true;
+    gpu->render(c, out);
+    check_frame(out, c);
+    CHECK(out.stats.samples == 4 * c.width * c.height);
+    c.hidden = false;
+    c.continues = true;
+    ++c.seed;
+    gpu->render(c, out);
+    check_frame(out, c);
+    CHECK(out.stats.restir_ms > 0 && out.stats.denoise_ms > 0 && !out.stats.kernel_ms.empty());
+    c.denoise = c.restir = false;
+    gpu->render(c, out);
+    check_frame(out, c);
+    CHECK(out.stats.restir_ms == 0 && out.stats.denoise_ms == 0);
+
+    scene::SceneSession empty;
+    gpu->upload_snapshot(empty.commit(scene::SceneDelta().set_environment(vec3(0.25f))));
+    c.restir = c.denoise = true;
+    gpu->render(c, out);
+    CHECK(std::abs(out.stats.mean_luminance - 0.25) < 1e-5);
+    CHECK(out.stats.shadow_rays == 0);
+    return test::finish();
+}
