@@ -3,14 +3,19 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.3.** Triangles, an opaque PBR material (Lambert + GGX), area lights, instance motion
-blur, AgX, and a Metal 3 backend with two integrators:
+**Status: v0.4.** Triangles, a PBR material (Lambert + GGX) with textures, cutouts and smooth glass, area
+lights, environment maps, fog, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
+two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
 - `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 1 sample per
   pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
-  with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max.
+  with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max. It takes opaque, untextured scenes in
+  clear air only.
+
+A CUDA backend for Linux has both integrators for the same opaque, untextured scenes. It is experimental:
+see [Known limits](#known-limits-in-v04).
 
 ## Build and test
 
@@ -28,6 +33,9 @@ takes long: about half a second instead of 40 ms. `cmake -DSORA_PRECOMPILE_SHADE
 time instead. That needs the offline Metal toolchain, a separate download
 (`xcodebuild -downloadComponent MetalToolchain`).
 
+On Linux, `scripts/build_cuda.sh` builds and tests the CUDA backend. It needs the CUDA Toolkit 12+, a C++20
+compiler, pkg-config, libpng and json-c.
+
 ## Render
 
 ```sh
@@ -40,6 +48,9 @@ time instead. That needs the offline Metal toolchain, a separate download
 # a scene of your own
 ./build/sora-cli --scene-file examples/still_life.json --spp 64 --out out/still_life.png
 
+# a glTF 2.0 file with its camera and animation; Blender scenes become one with scripts/export_blender_to_sora.py
+./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
+
 # a sequence in the fast mode
 ./build/sora-cli --scene multilight --mode fast --spp 1 --frames 8 --out out/frame.qoi
 ```
@@ -48,8 +59,9 @@ time instead. That needs the offline Metal toolchain, a separate download
 |---|---|
 | `--scene` | `furnace`, `cornell`, `multilight` (64 area lights), `moving_shadow` or `cinema_rain` |
 | `--scene-file` | a JSON scene of your own with OBJ meshes and images, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md) |
-| `--backend` | `metal` (default) or `cpu` |
-| `--mode` | `pt` (default) or `fast`; the latter needs Metal and is meant for 1 to 4 spp |
+| `--gltf` | a `.glb` or `.gltf` file; frame `k` shows the time k / 24 s |
+| `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
+| `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
@@ -186,6 +198,7 @@ include/sora/shared/   by-value maths, one source for C++20, Metal and CUDA
 src/core/              Scene IR: handles, dirty bits, deltas, snapshots, built-in scenes
 src/hal/               backend interface, film look on the CPU
 src/hal/metal/         Metal 3: wavefront.metal (path tracer), fast_*.metal (fast mode), present.metal
+src/hal/cuda/          CUDA: BVH, path tracer and fast mode
 src/hal/cpu_ref/       Layer A: the path tracer with the same pipeline and headers on the CPU
 src/io/, src/cli/      PNG, QOI, .cube, shot and diagnostics JSON, frame writer, command line
 tests/oracle/          Layer B: independent reference path tracer
@@ -239,9 +252,12 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.3
+### Known limits in v0.4
 
-- Surfaces are opaque: "rough dielectric" means a diffuse base under a dielectric GGX coat.
+- Glass is smooth: "rough dielectric" means an opaque diffuse base under a dielectric GGX coat.
+- The CUDA backend has not been built with `nvcc` or run on a GPU yet, only checked for syntax. Like the fast
+  mode, it refuses textures, cutouts, glass, environment maps and fog.
+- `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
 - GGX is single-scattering, so rough metals lose some energy.
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly.
