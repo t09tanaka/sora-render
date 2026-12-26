@@ -711,7 +711,9 @@ kernel void fast_veil_temporal(constant FastParams& f [[buffer(kFastBufParams)]]
             color /= total;
             mean /= total;
             squares /= total;
-            count = f_min(count / total, (f.flags & kFastSettled) != 0u ? kVeilMemory : kVeilMemoryOfChange);
+            // The glow around a lamp moves with that, and not with what is seen behind it.
+            const bool still = f.camera.position == f.previous_camera.position && f.camera.forward == f.previous_camera.forward;
+            count = f_min(count / total, still && (f.flags & kFastSettled) != 0u ? kVeilMemory : kVeilMemoryOfChange);
         } else {
             count = 0.0f;
         }
