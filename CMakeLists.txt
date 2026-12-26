@@ -73,6 +73,7 @@ embed_shader(fast kFastShader relaxed ${shared_headers}
 add_library(sora STATIC
   src/core/scene.cpp
   src/core/builtin_scenes.cpp
+  src/core/skinning.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp
   src/hal/cpu_ref/cpu_backend.cpp
@@ -83,6 +84,7 @@ add_library(sora STATIC
   src/hal/metal/metal_backend.mm
   src/io/diagnostics.cpp
   src/io/scene_export.cpp
+  src/io/gltf_loader.cpp
   src/io/qoi.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp

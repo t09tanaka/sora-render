@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-foreach(name shared restir filter film qoi frame_writer furnace statistics parity scene_sync scene_export time fast fast_changes)
+foreach(name shared restir filter film qoi frame_writer furnace statistics parity scene_sync scene_export time fast fast_changes skinning gltf_loader)
   add_executable(test_${name} test_${name}.cpp)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_${name} PRIVATE sora sora-oracle)
@@ -29,7 +29,7 @@ set_tests_properties(cli_usage_error PROPERTIES WILL_FAIL ON)
 find_program(SORA_PYTHON python3)
 set(script_tests)
 if(SORA_PYTHON)
-  list(APPEND script_tests distributed_render)
+  list(APPEND script_tests distributed_render export_blender)
   execute_process(COMMAND ${SORA_PYTHON} -c "import numpy, PIL" RESULT_VARIABLE bench_modules OUTPUT_QUIET ERROR_QUIET)
 endif()
 if(SORA_PYTHON AND bench_modules EQUAL 0)

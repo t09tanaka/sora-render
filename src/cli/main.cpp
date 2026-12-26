@@ -17,13 +17,18 @@
 #include "core/builtin_scenes.hpp"
 #include "hal/render_backend.hpp"
 #include "io/frame_writer.hpp"
+#include "io/gltf_loader.hpp"
 #include "io/io.hpp"
 #include "io/lut.hpp"
 
 namespace {
 
-constexpr const char* kUsage = R"(usage: sora-cli --scene <name> [options]
+constexpr double kGltfFps = 24.0;
+
+constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --gltf <file>) [options]
   --scene <furnace|cornell|multilight|moving_shadow>
+  --gltf <file.glb|file.gltf>  scene, camera and animation of a glTF 2.0 file; frame k shows the
+                               time k / 24 s
   --backend <metal|cpu>        default: metal
   --mode <pt|fast>             pt: unbiased path tracing, the default. fast: light samples reused
                                across frames and pixels, adaptive sampling and a denoiser; meant
@@ -62,7 +67,7 @@ struct FrameRange {
 };
 
 struct Options {
-    std::string scene, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
+    std::string scene, gltf, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
@@ -117,6 +122,7 @@ Options parse(int argc, char** argv) {
         if (i + 1 >= argc) throw UsageError{"missing value or unknown option: " + std::string(flag)};
         const char* value = argv[++i];
         if (flag == "--scene") o.scene = value;
+        else if (flag == "--gltf") o.gltf = value;
         else if (flag == "--backend") o.backend = value;
         else if (flag == "--width") o.config.width = parse_count(flag, value);
         else if (flag == "--height") o.config.height = parse_count(flag, value);
@@ -141,7 +147,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--denoise") o.denoise = parse_switch(flag, value);
         else throw UsageError{"unknown option: " + std::string(flag)};
     }
-    if (o.scene.empty()) throw UsageError{"--scene is required"};
+    if (o.scene.empty() == o.gltf.empty()) throw UsageError{"one of --scene and --gltf is required"};
+    if (!o.gltf.empty() && !o.export_scene.empty()) throw UsageError{"--export-scene-json needs --scene"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
@@ -202,13 +209,24 @@ int run(Options o) {
     sora::hal::validate(o.config);
     output_files(o, 0);  // reports conflicting names before anything is rendered
 
-    auto program = sora::scene::make_builtin_scene(o.scene);
-    sora::scene::SceneDelta delta = program.evaluate(shot.time.value_or(0.0f));
-    sora::scene::Camera base = program.session.current().state->camera;
-    if (shot.camera_position) base.position = *shot.camera_position;
-    if (shot.camera_target) base.target = *shot.camera_target;
-    if (shot.camera_up) base.up = *shot.camera_up;
-    if (shot.camera_vfov_deg) base.vfov_deg = *shot.camera_vfov_deg;
+    std::optional<sora::io::GltfScene> gltf;
+    if (!o.gltf.empty()) {
+        gltf = sora::io::load_gltf(o.gltf);
+        for (const std::string& warning : gltf->data->warnings)
+            std::fprintf(stderr, "sora-cli: %s: %s\n", o.gltf.c_str(), warning.c_str());
+    }
+    auto program = gltf ? std::move(gltf->program) : sora::scene::make_builtin_scene(o.scene);
+    // A built-in scene is evaluated once; a glTF animation anew for every frame.
+    sora::scene::SceneDelta delta;
+    if (!gltf) delta = program.evaluate(shot.time.value_or(0.0f));
+    const auto with_shot = [&shot](sora::scene::Camera camera) {
+        if (shot.camera_position) camera.position = *shot.camera_position;
+        if (shot.camera_target) camera.target = *shot.camera_target;
+        if (shot.camera_up) camera.up = *shot.camera_up;
+        if (shot.camera_vfov_deg) camera.vfov_deg = *shot.camera_vfov_deg;
+        return camera;
+    };
+    const sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
     if (!o.export_scene.empty()) {
         std::vector<sora::scene::Camera> cameras;
@@ -229,7 +247,7 @@ int run(Options o) {
     std::vector<double> frame_ms;
     std::uint64_t hidden_invalid = 0;
     sora::io::RunInfo info;
-    info.scene = o.scene;
+    info.scene = gltf ? "gltf" : o.scene;  // the file name would need escaping in the diagnostics
 
     const auto start = Clock::now();
     auto backend = sora::hal::make_backend(o.backend);
@@ -254,7 +272,13 @@ int run(Options o) {
         sora::hal::RenderOutput output = writer.acquire();
 
         const auto frame_start = Clock::now();
-        delta.set_camera(tracked ? sora::scene::track_camera(base, k) : base);
+        if (gltf) {
+            const float time = shot.time.value_or(static_cast<float>(k / kGltfFps));
+            delta = program.evaluate(time);
+            delta.set_camera(with_shot(gltf->camera_at(time)));
+        } else {
+            delta.set_camera(tracked ? sora::scene::track_camera(base, k) : base);
+        }
         info.frame_upload = backend->upload_snapshot(program.session.commit(delta));
         backend->render(info.config, output);
         const double elapsed_ms = ms_since(frame_start);
