@@ -231,6 +231,7 @@ SORA_CONSTANT u32 kUncutBounces = 6u;
 // Russian roulette never ends a path with a smaller chance than this. The first scattered ray plays it too,
 // where the history needs no news and the ray goes to the diffuse lobe.
 SORA_CONSTANT float kLeastSurvival = 0.1f;
+SORA_CONSTANT float kLeastReflectedSurvival = 0.6f;
 
 // Accumulated samples that the diffuse history may stand for, in each chain; see also specular_memory().
 SORA_CONSTANT float kDiffuseMemory = 32.0f;

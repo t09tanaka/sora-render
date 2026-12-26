@@ -288,13 +288,14 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     // Reflections have a shorter memory, so only the diffuse lobe is thinned out. The weights against light
     // samples do not have to know, as long as both sides use the same.
     const Sample2 lobe = screen_sample(f, g, sample, kDimLobe);
-    if ((lobe.x >= x.brdf.p_spec && lobe.y >= survival) || x.brdf.wo.z <= 0.0f) return slot;
+    const float reflected = f_max(survival, kLeastReflectedSurvival);
+    if (lobe.y >= (lobe.x < x.brdf.p_spec ? reflected : survival) || x.brdf.wo.z <= 0.0f) return slot;
     const Vec3 wi = sample_direction(x.brdf, lobe.x, screen_sample(f, g, sample, kDimScatter));
     const Vec3 direction = to_world(x.basis, wi);
     if (!(wi.z > 0.0f && dot(x.normal, direction) > 0.0f)) return slot;
     const BrdfTerms terms = eval_brdf_terms(x.material, x.brdf, wi);
     if (!(terms.pdf > 0.0f)) return slot;
-    const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival);
+    const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival, reflected);
     slot.diffuse_weight = to_half(terms.diffuse * scale);
     slot.specular_weight = to_half(terms.specular, scale);
     ray = scattered_ray(x.origin, index, direction, terms.pdf, vec3(1.0f));

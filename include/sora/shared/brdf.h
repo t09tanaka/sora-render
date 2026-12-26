@@ -196,10 +196,11 @@ SORA_HD BrdfTerms eval_brdf_terms(Material m, BrdfPoint b, Vec3 wi) {
     return r;
 }
 
-// Density of the scattered rays that are left when only a share `survival` of those from the diffuse lobe
-// is traced: `pdf` is the density of all of them in a direction with the cosine `cos_i`.
-SORA_HD float thinned_pdf(BrdfPoint b, float pdf, float cos_i, float survival) {
-    return pdf - (1.0f - survival) * (1.0f - b.p_spec) * cos_i * kInvPi;
+// Density of the scattered rays that are left when only a share of those from each lobe is traced: `survival` for the
+// diffuse one, `reflected` for the other. `pdf` is the density of all of them in a direction with the cosine `cos_i`.
+SORA_HD float thinned_pdf(BrdfPoint b, float pdf, float cos_i, float survival, float reflected = 1.0f) {
+    float diffuse = (1.0f - b.p_spec) * cos_i * kInvPi;
+    return reflected * f_max(pdf - diffuse, 0.0f) + survival * diffuse;
 }
 
 // How much each part of the BRDF changes with the viewing direction alone. Signals are divided by
