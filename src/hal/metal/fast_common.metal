@@ -147,6 +147,19 @@ static Vec3 view_position(CameraBasis c, constant FastParams& f, metal::int2 g, 
     const float v = 1.0f - 2.0f * (float(g.y) + 0.5f) / float(f.height);
     return (c.forward + c.right * u + c.up * v) * depth;
 }
+// The same positions measured along a normal, for the pixels around g: what the pixel g + (x, y) shows at `depth` lies
+// at depth * (centre + right * x + down * y). Comparing planes this way takes no vectors, only the normal of g.
+struct ViewAlong {
+    float centre, right, down;
+};
+static ViewAlong view_along(CameraBasis c, constant FastParams& f, metal::int2 g, Vec3 normal) {
+    return {dot(normal, view_position(c, f, g, 1.0f)), dot(normal, c.right) * 2.0f / float(f.width),
+            dot(normal, c.up) * -2.0f / float(f.height)};
+}
+static float distance_along(ViewAlong v, float x, float y, float depth) {
+    return depth * (v.centre + v.right * x + v.down * y);
+}
+
 static ShadingPoint stored_point(CameraBasis c, constant FastParams& f, metal::uint2 g, SurfacePoint s, Material m) {
     const Vec3 view = view_position(c, f, metal::int2(g), s.depth);
     return shading_point(c.position + view, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
@@ -182,14 +195,21 @@ static float tap_weight(Footprint p, u32 k) {
 static u32 matching_taps(constant FastParams& f, constant FastBindings& r, float x, float y, Vec3 old, float depth,
                          SurfacePoint s, u32 instance) {
     const Footprint p = footprint(x, y);
+    const Vec3 geometric = unpack_normal(s.geometric_normal), shading = unpack_normal(s.shading_normal);
+    const ViewAlong along = view_along(f.previous_camera, f, metal::int2(p.x0, p.y0), geometric);
+    const float place = dot(geometric, old - f.previous_camera.position);
     float total = 0.0f;
     u32 taps = 0u;
     for (u32 k = 0; k < 4u; ++k) {
         const metal::int2 q = tap(p, k);
         if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
         const SurfacePoint other = r.previous_surfaces[u32(q.y) * f.width + u32(q.x)];
-        const Vec3 at = f.previous_camera.position + view_position(f.previous_camera, f, q, other.depth);
-        if (!same_surface(old, s, depth, at, other, instance)) continue;
+        // As in same_surface().
+        if (other.depth <= 0.0f || other.instance != instance ||
+            f_abs(distance_along(along, float(k & 1u), float(k >> 1), other.depth) - place) > 0.01f * depth)
+            continue;
+        if (other.shading_normal != s.shading_normal && dot(shading, unpack_normal(other.shading_normal)) <= 0.9f)
+            continue;
         taps |= 1u << k;
         total += tap_weight(p, k);
     }

@@ -116,7 +116,7 @@ struct ShadingPoint {
 
 // Reflections get at least this share of the scattered rays. They are filtered apart from the diffuse
 // light, so their noise counts on its own, however little light they carry.
-SORA_CONSTANT float kLeastReflected = 0.15f;
+SORA_CONSTANT float kLeastReflected = 0.08f;
 
 SORA_HD ShadingPoint shading_point(Vec3 position, Vec3 ng, Vec3 ns, Vec3 wo, Material material) {
     ShadingPoint x;

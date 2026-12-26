@@ -17,12 +17,12 @@ enum Stage { kSurfaces, kReservoirs, kPaths, kFilter, kPresent, kStageCount };
 
 enum Kernel {
     kGbuffer, kMarkLights, kReservoir, kPreparePaths, kTopUp, kPrepareExtra, kScatter, kScatterExtra,
-    kPrepareBounce, kTrace, kBounce, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
+    kPrepareBounce, kTrace, kBounce, kDirect, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
     kWavelet, kResolve, kPrepareEdges, kEdges, kKernelCount
 };
 constexpr const char* kKernelNames[] = {
     "gbuffer", "mark_lights", "reservoirs", "prepare_paths", "top_up", "prepare_extra", "scatter", "scatter_extra",
-    "prepare_bounce", "trace", "bounce", "shadow", "finish", "collect", "change", "history_limit", "temporal",
+    "prepare_bounce", "trace", "bounce", "direct", "shadow", "finish", "collect", "change", "history_limit", "temporal",
     "variance", "wavelet", "resolve", "prepare_edges", "edges"};
 static_assert(std::size(kKernelNames) == kKernelCount);
 
@@ -35,6 +35,7 @@ static_assert(offsetof(FastCounters, wanted_samples) == kWantedSamples * 4 &&
 static_assert(offsetof(FastCounters, shadow_rays) == kShadowRays * 4 &&
               offsetof(FastCounters, nan_count) == kNanCount * 4);
 static_assert(offsetof(FastCounters, inf_count) == kInfCount * 4);
+static_assert(offsetof(FastCounters, direct_count) == kDirectCount * 4);
 static_assert(offsetof(FastCounters, time_mismatch_count) == kTimeMismatchCount * 4);
 
 // Path slots set aside for the extra samples of a frame with history. A still scene asks for a fifth of
@@ -70,10 +71,12 @@ public:
         if (encoder_) [encoder_ setBytes:&pass_ length:sizeof pass_ atIndex:kFastBufPass];
     }
     void run(Kernel kernel, MTLSize threads) {
-        run(kernel, threads, threads.height > 1 ? MTLSizeMake(8, 8, 1) : MTLSizeMake(kGroupSize, 1, 1));
+        run(kernel, threads, threads.height > 1 ? MTLSizeMake(16, 16, 1) : MTLSizeMake(kGroupSize, 1, 1));
     }
     void run(Kernel kernel, MTLSize threads, MTLSize group) {
         select(kernel);
+        // Kernels that need many registers may not run in groups that large.
+        if (group.width * group.height > kernels_[kernel].maxTotalThreadsPerThreadgroup) group = MTLSizeMake(8, 8, 1);
         [encoder_ dispatchThreads:threads threadsPerThreadgroup:group];
     }
     void run(Kernel kernel) { run(kernel, MTLSizeMake(1, 1, 1)); }
@@ -185,9 +188,11 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     make(tracks_, n * sizeof(Track));
     const std::size_t slots = n * most_spp + extra_capacity(most_pixels);
     make(slots_, slots * sizeof(PathSlot));
+    make(names_, slots * sizeof(PathName));
     for (auto& rays : rays_) make(rays, slots * sizeof(PathRay));
     make(hits_, slots * sizeof(RayHit));
     make(shadow_rays_, slots * sizeof(ShadowRay));
+    make(direct_rays_, slots * sizeof(DirectRay));
     make(extra_ranges_, n * sizeof(SlotRange));
     make(means_, n * sizeof(ChainMeans));
     make(sum_nearness_, n * sizeof(Nearness));
@@ -196,7 +201,8 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     make(guides_, n * sizeof(FilterGuide));
     make(lobes_, n * sizeof(u32));
     for (auto& signal : signals_) make(signal, n * sizeof(FilteredSignal));
-    for (auto& deviation : deviations_) make(deviation, n * sizeof(Half4));
+    for (auto& deviation : deviations_) make(deviation, n * sizeof(Half2));
+    make(samples_, n * sizeof(Half2));
     make(edges_, n * sizeof(u32));
     make(marks_, n * sizeof(u32));
     make_shared(params_, sizeof(FastParams));
@@ -241,7 +247,7 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
     f.max_bounces = config.max_bounces;
     f.light_count = common.light_count;
     const std::uint32_t steps = scene.moving() ? kLightSteps : 1u;
-    f.light_bands = std::clamp(kLightThreads / std::max(f.light_count * steps, 1u), 16u, 2048u);
+    f.light_bands = std::clamp(kLightThreads / std::max(f.light_count * kLightParts * steps, 1u), 16u / kLightParts, 2048u);
     // Old reservoirs name lights by their index.
     const bool same_lights = same || scene.light_revision() == light_revision_;
     const bool same_samples = history && same_lights && scene::same_light_samples(*state_, *scene.state());
@@ -250,7 +256,7 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
               (config.restir ? kFastSpatialReuse : 0u) | (history && same_lights ? kFastSameLights : 0u) |
               (config.denoise && history && quiet_frames_ >= kSettlingFrames ? kFastSettled : 0u) |
               (config.denoise && known_light ? kFastKnownLight : 0u);
-    f.fresh_samples = history || config.hidden ? kRevealedSamples : kFirstFrameSamples;
+    f.fresh_samples = history ? kRevealedSamples : config.hidden ? kHiddenFirstSamples : kFirstFrameSamples;
     f.extra_capacity = extra_capacity(config.width * config.height);
     return f;
 }
@@ -274,11 +280,13 @@ void FastRenderer::bind(const MetalScene& scene) {
     b.direct = now.direct.gpuAddress;
     b.previous_direct = before.direct.gpuAddress;
     b.slots = slots_.gpuAddress;
+    b.names = names_.gpuAddress;
     b.extra_ranges = extra_ranges_.gpuAddress;
     b.rays[0] = rays_[0].gpuAddress;
     b.rays[1] = rays_[1].gpuAddress;
     b.hits = hits_.gpuAddress;
     b.shadow_rays = shadow_rays_.gpuAddress;
+    b.direct_rays = direct_rays_.gpuAddress;
     b.means = means_.gpuAddress;
     b.sum_nearness = sum_nearness_.gpuAddress;
     b.diffuse_history = now.diffuse_history.gpuAddress;
@@ -301,6 +309,7 @@ void FastRenderer::bind(const MetalScene& scene) {
         b.signals[i] = signals_[i].gpuAddress;
         b.deviations[i] = deviations_[i].gpuAddress;
     }
+    b.samples = samples_.gpuAddress;
     b.edges = edges_.gpuAddress;
     b.marks = marks_.gpuAddress;
     b.linear = linear_.gpuAddress;
@@ -308,18 +317,13 @@ void FastRenderer::bind(const MetalScene& scene) {
 
 // One round of samples, from their first scattered rays to the sums of their pixels.
 static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
-    const MTLSize screen = MTLSizeMake(f.width, f.height, 1);
     gpu.set(pass);
     if (pass.at_most > 0) {
-        gpu.run(kPreparePaths);
-        gpu.wait();
-        gpu.run(kTopUp, screen);
-        gpu.wait();
         gpu.run(kPrepareExtra);
         gpu.wait();
         gpu.run_queue(kScatterExtra, offsetof(FastCounters, extra_groups));
     }
-    if (pass.round == 0) gpu.run(kScatter, MTLSizeMake(f.width, f.height, f.spp));
+    if (pass.round == 0) gpu.run(kScatter, MTLSizeMake(f.width, f.height, f.spp), MTLSizeMake(32, 16, 1));
     gpu.wait();
     const u32 single = std::min(f.max_bounces, kSingleBounces);
     for (pass.depth = 1; pass.depth <= f.max_bounces; ++pass.depth) {
@@ -331,10 +335,13 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
         if (pass.depth > 1) gpu.run_queue(kShadow, offsetof(FastCounters, shadow_groups));
         gpu.wait();
         gpu.run_queue(pass.depth <= single ? kBounce : kFinish, offsetof(FastCounters, ray_groups));
+        // The last paths are few, but each takes its time. The light samples of the first hits, of which there are
+        // many, have waited for this: together they keep the GPU busy. The long ones have to start first.
+        if (pass.depth == f.max_bounces || pass.depth > single)
+            gpu.run_queue(kDirect, offsetof(FastCounters, direct_groups));
         gpu.wait();
         if (pass.depth > single) break;
     }
-    gpu.run(kCollect, screen);
 }
 
 void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, Presenter& presenter,
@@ -387,30 +394,43 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     Recorder gpu(open, kernels_[scene.moving()].data(), counters_, profile);
     const MTLSize screen = MTLSizeMake(config.width, config.height, 1);
 
-    gpu.stage(kSurfaces);
-    gpu.run(kGbuffer, screen);
-
-    gpu.stage(kReservoirs);
-    if (f.light_count > 0)  // at its own pace
-        gpu.run(kMarkLights, MTLSizeMake(f.light_count, (scene.moving() ? kLightSteps : 1) * f.light_bands, 1));
-    gpu.run(kReservoir, screen);
-
-    gpu.stage(kPaths);
     const std::uint32_t missing = config.denoise && !history && f.fresh_samples > f.spp ? f.fresh_samples - f.spp : 0u;
     const std::uint32_t rounds = 1u + (missing + f.spp - 1u) / f.spp;
     FastPass pass{};
     pass.first_slot = pixels * f.spp;
     pass.at_most = config.denoise && history ? static_cast<u32>(kMaxExtraSamples) : 0u;
+
+    gpu.stage(kSurfaces);
+    gpu.set(pass);
+    gpu.run(kPreparePaths);
+    gpu.run(kGbuffer, screen);
+
+    gpu.stage(kReservoirs);
+    gpu.set(pass);
+    if (f.light_count > 0)  // at its own pace
+        gpu.run(kMarkLights, MTLSizeMake(f.light_count * kLightParts, (scene.moving() ? kLightSteps : 1) * f.light_bands, 1));
+    if (pass.at_most > 0) gpu.run(kTopUp, screen);
+    gpu.run(kReservoir, screen);
+
+    gpu.stage(kPaths);
     encode_paths(gpu, f, pass);
-    for (pass.round = 1; pass.round < rounds; ++pass.round) {
+    for (u32 round = 1; round < rounds; ++round) {
+        gpu.run(kCollect, screen);
         gpu.wait();
+        pass.round = round;
         pass.first_slot = 0;
         pass.earlier = (pass.round - 1u) * f.spp;
         pass.at_most = f.spp;
+        gpu.set(pass);
+        gpu.run(kPreparePaths);
+        gpu.wait();
+        gpu.run(kTopUp, screen);
+        gpu.wait();
         encode_paths(gpu, f, pass);
     }
 
     gpu.stage(kFilter);
+    gpu.set(pass);  // the last round is still in its slots
     if (config.denoise && history && (f.flags & kFastSettled) == 0u) {
         // One group is one tile, however low the image is.
         gpu.run(kChange, screen, MTLSizeMake(kChangeTile, kChangeTile, 1));
