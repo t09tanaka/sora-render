@@ -17,12 +17,12 @@ enum Stage { kSurfaces, kReservoirs, kPaths, kFilter, kPresent, kStageCount };
 
 enum Kernel {
     kGbuffer, kMarkLights, kReservoir, kPreparePaths, kTopUp, kPrepareExtra, kScatter, kScatterExtra,
-    kPrepareBounce, kTrace, kBounce, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
+    kPrepareBounce, kTrace, kBounce, kDirect, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
     kWavelet, kResolve, kPrepareEdges, kEdges, kKernelCount
 };
 constexpr const char* kKernelNames[] = {
     "gbuffer", "mark_lights", "reservoirs", "prepare_paths", "top_up", "prepare_extra", "scatter", "scatter_extra",
-    "prepare_bounce", "trace", "bounce", "shadow", "finish", "collect", "change", "history_limit", "temporal",
+    "prepare_bounce", "trace", "bounce", "direct", "shadow", "finish", "collect", "change", "history_limit", "temporal",
     "variance", "wavelet", "resolve", "prepare_edges", "edges"};
 static_assert(std::size(kKernelNames) == kKernelCount);
 
@@ -328,7 +328,7 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
         gpu.run(kPrepareBounce);
         gpu.wait();
         if (pass.depth <= single) gpu.run_queue(kTrace, offsetof(FastCounters, ray_groups));
-        if (pass.depth > 1) gpu.run_queue(kShadow, offsetof(FastCounters, shadow_groups));
+        gpu.run_queue(pass.depth > 1 ? kShadow : kDirect, offsetof(FastCounters, shadow_groups));
         gpu.wait();
         gpu.run_queue(pass.depth <= single ? kBounce : kFinish, offsetof(FastCounters, ray_groups));
         gpu.wait();

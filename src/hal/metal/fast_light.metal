@@ -247,11 +247,11 @@ static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, V
 
 // Starts a path: direct light, taken from `reservoir` if there is one and from new candidates otherwise, and
 // the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`.
-static PathSlot start_path(constant FastParams& f, constant FastBindings& r, Tlas tlas, u32 pixel, u32 packed,
+static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32 pixel, u32 packed,
                            u32 index, u32 reservoir, float survival, thread PathRay& ray, thread bool& alive,
-                           thread u32& shadow_rays) {
+                           thread ShadowRay& shadow, thread bool& lit) {
     PathSlot slot = empty_slot(pixel, packed);
-    alive = false;
+    alive = lit = false;
     const metal::uint2 g(pixel % f.width, pixel / f.width);
     const SurfacePoint surface = r.surfaces[pixel];
     if (surface.depth <= 0.0f || f.max_bounces == 0u) return slot;
@@ -278,11 +278,15 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, Tla
         const LightTriangle l = light_at(r, c.light, t);
         const LightContribution value = light_contribution(x, l, c.b1, c.b2, kLightShare);
         if (value.target > 0.0f) {
-            ++shadow_rays;
-            if (visible(tlas, x.origin, value.direction, value.distance, t)) {
-                slot.diffuse = to_half(l.emission * (value.diffuse * c.weight), f.signal_scale);
-                slot.specular = to_half(value.specular * l.emission * c.weight, f.signal_scale);
-            }
+            slot.diffuse = to_half(l.emission * (value.diffuse * c.weight), f.signal_scale);
+            slot.specular = to_half(value.specular * l.emission * c.weight, f.signal_scale);
+            shadow.origin = x.origin;
+            shadow.slot = index;
+            shadow.to_light = value.direction * value.distance;
+            shadow.shutter_t = t;
+            shadow.radiance = metal::half3(0.0h);  // is in the slot already, see fast_direct()
+            shadow.pad0 = 0.0h;
+            lit = true;
         }
     }
 
@@ -303,58 +307,56 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, Tla
     return slot;
 }
 
+// The first rays of a path: the scattered one, and the one that looks whether the light sample is hidden.
+static void queue_rays(constant FastBindings& r, device atomic_uint* counters, Appender rays, Appender shadows,
+                       PathRay ray, bool alive, ShadowRay shadow, bool lit) {
+    const u32 at = append(rays, &counters[kRayCount], alive ? 1u : 0u);
+    if (alive) r.rays[0][at] = ray;
+    const u32 shadow_at = append(shadows, &counters[kShadowCount], lit ? 1u : 0u);
+    if (lit) r.shadow_rays[shadow_at] = shadow;
+}
+
 // The regular samples: one thread per pixel and sample. Where the history leaves little to do, only some of
 // the scattered rays are traced; the others stand for black, and the traced ones for more.
 kernel void fast_scatter(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
-                         Tlas tlas [[buffer(kFastBufTlas)]],
                          device atomic_uint* counters [[buffer(kFastBufCounters)]],
-                         threadgroup atomic_uint& group_total [[threadgroup(0)]],
-                         threadgroup u32& group_base [[threadgroup(1)]],
+                         threadgroup atomic_uint* group_totals [[threadgroup(0)]],
+                         threadgroup u32* group_bases [[threadgroup(1)]],
                          u32 lane [[thread_index_in_threadgroup]],
                          metal::uint3 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x, index = pixel * f.spp + g.z;
     PathRay ray;
-    bool alive;
-    u32 shadow_rays = 0;
+    ShadowRay shadow;
+    bool alive, lit;
     const float survival = f_clamp(float(r.tracks[pixel].wanted) / float(f.spp), kLeastSurvival, 1.0f);
-    const PathSlot slot = start_path(f, r, tlas, pixel, pack_sample(regular_sample(f, g.xy, g.z)), index,
+    const PathSlot slot = start_path(f, r, pixel, pack_sample(regular_sample(f, g.xy, g.z)), index,
                                      g.z < 2u ? g.z * f.width * f.height + pixel : kNoHit, survival, ray, alive,
-                                     shadow_rays);
+                                     shadow, lit);
     r.slots[index] = slot;
-    if (g.z == 0u)
-        r.direct[pixel] = metal::half2(to_half(luminance(from_half(slot.diffuse, 1.0f))),
-                                       to_half(luminance(from_half(slot.specular, 1.0f))));
-    const u32 at = append({&group_total, &group_base, lane}, &counters[kRayCount], alive ? 1u : 0u);
-    if (alive) r.rays[0][at] = ray;
-    shadow_rays = metal::simd_sum(shadow_rays);
-    if (metal::simd_is_first() && shadow_rays > 0u)
-        atomic_fetch_add_explicit(&counters[kShadowRays], shadow_rays, memory_order_relaxed);
+    queue_rays(r, counters, {&group_totals[0], &group_bases[0], lane}, {&group_totals[1], &group_bases[1], lane}, ray,
+               alive, shadow, lit);
 }
 
 // The same for the extra samples, which take their direct light from their own candidates.
 kernel void fast_scatter_extra(constant FastParams& f [[buffer(kFastBufParams)]],
                                constant FastBindings& r [[buffer(kFastBufBindings)]],
                                constant FastPass& pass [[buffer(kFastBufPass)]],
-                               Tlas tlas [[buffer(kFastBufTlas)]],
                                device atomic_uint* counters [[buffer(kFastBufCounters)]],
-                               threadgroup atomic_uint& group_total [[threadgroup(0)]],
-                               threadgroup u32& group_base [[threadgroup(1)]],
+                               threadgroup atomic_uint* group_totals [[threadgroup(0)]],
+                               threadgroup u32* group_bases [[threadgroup(1)]],
                                u32 lane [[thread_index_in_threadgroup]],
                                u32 i [[thread_position_in_grid]]) {
     PathRay ray;
-    bool alive = false;
-    u32 shadow_rays = 0;
+    ShadowRay shadow;
+    bool alive = false, lit = false;
     if (i < atomic_load_explicit(&counters[kExtraCount], memory_order_relaxed)) {
         const u32 index = pass.first_slot + i;
-        r.slots[index] = start_path(f, r, tlas, r.slots[index].pixel, r.slots[index].sample, index, kNoHit, 1.0f, ray,
-                                    alive, shadow_rays);
+        r.slots[index] = start_path(f, r, r.slots[index].pixel, r.slots[index].sample, index, kNoHit, 1.0f, ray,
+                                    alive, shadow, lit);
     }
-    const u32 at = append({&group_total, &group_base, lane}, &counters[kRayCount], alive ? 1u : 0u);
-    if (alive) r.rays[0][at] = ray;
-    shadow_rays = metal::simd_sum(shadow_rays);
-    if (metal::simd_is_first() && shadow_rays > 0u)
-        atomic_fetch_add_explicit(&counters[kShadowRays], shadow_rays, memory_order_relaxed);
+    queue_rays(r, counters, {&group_totals[0], &group_bases[0], lane}, {&group_totals[1], &group_bases[1], lane}, ray,
+               alive, shadow, lit);
 }
 
 kernel void fast_prepare_paths(device FastCounters& c [[buffer(kFastBufCounters)]]) {
@@ -597,6 +599,23 @@ kernel void fast_shadow(constant FastBindings& r [[buffer(kFastBufBindings)]],
     add_arrived(slot, from_half(s.radiance, 1.0f), 1.0f);
 }
 
+// The same for the light samples of the first hit, whose radiance is in the slot already: what is hidden goes out.
+// A kernel that does nothing but trace runs much faster than one that also has a surface to keep in its registers.
+kernel void fast_direct(constant FastBindings& r [[buffer(kFastBufBindings)]],
+                        Tlas tlas [[buffer(kFastBufTlas)]],
+                        device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                        u32 i [[thread_position_in_grid]]) {
+    if (i >= atomic_load_explicit(&counters[kShadowPending], memory_order_relaxed)) return;
+    device const ShadowRay& s = r.shadow_rays[i];
+    const Vec3 to_light = s.to_light;
+    const float distance = length(to_light);
+    device PathSlot& slot = r.slots[s.slot];
+    if (s.shutter_t != slot.shutter_t)
+        atomic_fetch_add_explicit(&counters[kTimeMismatchCount], 1u, memory_order_relaxed);
+    if (!visible(tlas, s.origin, to_light / distance, distance, s.shutter_t))
+        slot.diffuse = slot.specular = metal::half3(0.0h);
+}
+
 // --- Per-pixel sums -----------------------------------------------------------------------------------
 
 static bool finite(Vec3 v) {
@@ -631,6 +650,11 @@ kernel void fast_collect(constant FastParams& f [[buffer(kFastBufParams)]],
         specular[1] = from_half(s.specular_b, counts[1]);
         near = float(n.sum);
         near_weight = float(n.weight);
+    }
+    if (regular > 0u) {
+        device const PathSlot& first = r.slots[pixel * f.spp];
+        r.direct[pixel] = metal::half2(to_half(luminance(from_half(first.diffuse, 1.0f))),
+                                       to_half(luminance(from_half(first.specular, 1.0f))));
     }
     const u32 count = r.surfaces[pixel].depth > 0.0f ? regular + range.count : 0u;
     u32 nans = 0, infs = 0;
