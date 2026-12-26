@@ -315,7 +315,6 @@ void FastRenderer::bind(const MetalScene& scene) {
 
 // One round of samples, from their first scattered rays to the sums of their pixels.
 static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
-    const MTLSize screen = MTLSizeMake(f.width, f.height, 1);
     gpu.set(pass);
     if (pass.at_most > 0) {
         gpu.run(kPrepareExtra);
@@ -341,7 +340,6 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass) {
         gpu.wait();
         if (pass.depth > single) break;
     }
-    gpu.run(kCollect, screen);
 }
 
 void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, Presenter& presenter,
@@ -414,8 +412,10 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
 
     gpu.stage(kPaths);
     encode_paths(gpu, f, pass);
-    for (pass.round = 1; pass.round < rounds; ++pass.round) {
+    for (u32 round = 1; round < rounds; ++round) {
+        gpu.run(kCollect, screen);
         gpu.wait();
+        pass.round = round;
         pass.first_slot = 0;
         pass.earlier = (pass.round - 1u) * f.spp;
         pass.at_most = f.spp;
@@ -428,6 +428,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     }
 
     gpu.stage(kFilter);
+    gpu.set(pass);  // the last round is still in its slots
     if (config.denoise && history && (f.flags & kFastSettled) == 0u) {
         // One group is one tile, however low the image is.
         gpu.run(kChange, screen, MTLSizeMake(kChangeTile, kChangeTile, 1));

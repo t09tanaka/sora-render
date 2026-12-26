@@ -23,18 +23,16 @@ static ChainPair zero_pair() {
 }
 
 // The samples of this frame without the part of the BRDF that turns with the view; sums, not means.
-static ChainPairs fresh_light(constant FastBindings& r, u32 pixel, Material m, float cos_o) {
-    const ChainMeans s = r.means[pixel];
+static ChainPairs fresh_light(FreshSamples s, Material m, float cos_o) {
     const Vec3 albedo = specular_albedo(m, cos_o), inverse = vec3(1.0f / albedo.x, 1.0f / albedo.y, 1.0f / albedo.z);
     const float transmission = 1.0f / diffuse_transmission(m, cos_o);
     ChainPairs c;
-    const float count_a = float(s.count_a), count_b = float(s.count_b);
-    c.diffuse.a = from_half(s.diffuse_a, count_a * transmission);
-    c.diffuse.b = from_half(s.diffuse_b, count_b * transmission);
-    c.specular.a = from_half(s.specular_a, count_a) * inverse;
-    c.specular.b = from_half(s.specular_b, count_b) * inverse;
-    c.diffuse.count_a = c.specular.count_a = count_a;
-    c.diffuse.count_b = c.specular.count_b = count_b;
+    c.diffuse.a = s.diffuse[0] * transmission;
+    c.diffuse.b = s.diffuse[1] * transmission;
+    c.specular.a = s.specular[0] * inverse;
+    c.specular.b = s.specular[1] * inverse;
+    c.diffuse.count_a = c.specular.count_a = s.counts[0];
+    c.diffuse.count_b = c.specular.count_b = s.counts[1];
     return c;
 }
 
@@ -201,6 +199,7 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
 // One threadgroup compares its tile with the history of the same surface points.
 kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
                         constant FastBindings& r [[buffer(kFastBufBindings)]],
+                        constant FastPass& pass [[buffer(kFastBufPass)]],
                         Tlas tlas [[buffer(kFastBufTlas)]],
                         threadgroup TileChange* parts [[threadgroup(0)]],
                         u32 lane [[thread_index_in_threadgroup]],
@@ -217,7 +216,7 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
         const Material m = material_of(r, s);
         const float cos_o =
             dot(unpack_normal(s.shading_normal), normalize(-view_position(f.camera, f, metal::int2(g), 1.0f)));
-        const ChainPairs now = fresh_light(r, pixel, m, cos_o),
+        const ChainPairs now = fresh_light(fresh_samples(f, r, pass, pixel), m, cos_o),
                          old = {fetch_history(f, r, track.x, track.y, taps, false),
                                 fetch_history(f, r, track.x, track.y, taps, true)};
         const float n = now.diffuse.count_a + now.diffuse.count_b;
@@ -282,6 +281,9 @@ kernel void fast_history_limit(constant FastParams& f [[buffer(kFastBufParams)]]
     r.history_limits[g.y * u32(width) + g.x] = limit;
 }
 
+// A pixel and those around it pass on what they know of the distance of a reflection. In sum they forget half of it.
+SORA_CONSTANT float kNearnessShare = 0.5f / 9.0f;
+
 // --- Temporal accumulation ----------------------------------------------------------------------------
 
 // Mean curvature of the surface around a pixel, from the normals of its direct neighbours.
@@ -331,6 +333,8 @@ static metal::float4 signal(ChainPair c) {
 
 kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
                           constant FastBindings& r [[buffer(kFastBufBindings)]],
+                          constant FastPass& pass [[buffer(kFastBufPass)]],
+                          device atomic_uint* counters [[buffer(kFastBufCounters)]],
                           metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
     const SurfacePoint s = r.surfaces[pixel];
@@ -348,21 +352,13 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         roughness = material.roughness;
         const Vec3 at = view_position(f.camera, f, metal::int2(g), s.depth), to_eye = normalize(-at);
         const float cos_o = dot(unpack_normal(s.shading_normal), to_eye);
-        const ChainPairs now = fresh_light(r, pixel, material, cos_o);
-        // What the surface reflects, over a small window: single samples are too noisy.
+        const FreshSamples fresh = fresh_samples(f, r, pass, pixel);
+        if (pass.round == 0u) r.direct[pixel] = fresh.direct;
+        count_invalid(counters, fresh);
+        const ChainPairs now = fresh_light(fresh, material, cos_o);
         // A material that reflects nothing has no such signal, and no history of it either.
         const bool glossy = material.metallic > 0.0f || material.specular > 0.0f;
-        float near = 0.0f, near_weight = 0.0f;
-        for (int dy = -1; dy <= 1 && glossy; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-                const metal::int2 q = metal::int2(g) + metal::int2(dx, dy);
-                if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
-                const u32 index = u32(q.y) * f.width + u32(q.x);
-                if (r.surfaces[index].instance != s.instance) continue;
-                const Nearness n = r.sum_nearness[index];
-                near += float(n.sum);
-                near_weight += float(n.weight);
-            }
+        float near = float(fresh.nearness.sum), near_weight = float(fresh.nearness.weight);
         const Track track = r.tracks[pixel];
         const u32 taps = u32(track.taps) & kAllTaps;
         ChainPairs old = {zero_pair(), zero_pair()};
@@ -371,9 +367,20 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         if (accumulate && taps != 0u) {
             old.diffuse = fetch_history(f, r, track.x, track.y, taps, false);
             if (glossy) {
-                const Nearness before = r.previous_nearness[nearest_tap(f, track.x, track.y, taps)];
-                near += float(before.sum);  // geometry, which knows no unit of light
-                near_weight += float(before.weight);
+                // What the surface reflects, over a small window: single samples are too noisy.
+                const u32 centre = nearest_tap(f, track.x, track.y, taps);
+                const metal::int2 c = metal::int2(int(centre % f.width), int(centre / f.width));
+                const u32 known = r.previous_surfaces[centre].instance;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const metal::int2 q = c + metal::int2(dx, dy);
+                        if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+                        const u32 index = u32(q.y) * f.width + u32(q.x);
+                        if (r.previous_surfaces[index].instance != known) continue;
+                        const Nearness before = r.previous_nearness[index];
+                        near += float(before.sum) * kNearnessShare;  // geometry, which knows no unit of light
+                        near_weight += float(before.weight) * kNearnessShare;
+                    }
             }
         }
         if (near_weight > 0.0f) {
@@ -401,8 +408,8 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
                 }
             }
         }
-        kept_nearness.sum = to_half(near * 0.5f);  // a short memory
-        kept_nearness.weight = to_half(near_weight * 0.5f);
+        kept_nearness.sum = to_half(near);
+        kept_nearness.weight = to_half(near_weight);
         HistoryLimit limit = {1e9f, 1e9f};
         if ((f.flags & (kFastHistory | kFastSettled)) == kFastHistory && accumulate)
             limit = r.history_limits[(g.y / kChangeTile) * ((f.width + kChangeTile - 1u) / kChangeTile) +

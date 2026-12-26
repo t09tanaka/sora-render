@@ -652,71 +652,90 @@ static bool finite(Vec3 v) {
 }
 static bool any_nan(Vec3 v) { return is_nan_bits(v.x) || is_nan_bits(v.y) || is_nan_bits(v.z); }
 
-// Adds the finished paths of a round to the means of their pixel's two chains. Round 0 starts them and
-// holds the regular samples next to the first extra ones.
+// The samples that a pixel has got in this frame, up to the round of `pass`: sums over its two chains.
+struct FreshSamples {
+    Vec3 diffuse[2], specular[2];
+    float counts[2];
+    Nearness nearness;
+    metal::half2 direct;  // see FastBindings::direct
+    u32 nans, infs;       // samples that are left out
+};
+
+// Round 0 holds the regular samples next to the first extra ones. What later rounds find in `means` is the work of
+// fast_collect() after the round before.
+static FreshSamples fresh_samples(constant FastParams& f, constant FastBindings& r, constant FastPass& pass,
+                                  u32 pixel) {
+    FreshSamples out;
+    out.diffuse[0] = out.diffuse[1] = out.specular[0] = out.specular[1] = vec3(0.0f);
+    out.counts[0] = out.counts[1] = 0.0f;
+    out.direct = 0.0h;
+    out.nans = out.infs = 0u;
+    float near = 0.0f, near_weight = 0.0f;
+    if (pass.round > 0u) {
+        const ChainMeans s = r.means[pixel];
+        const Nearness n = r.sum_nearness[pixel];
+        out.counts[0] = float(s.count_a);
+        out.counts[1] = float(s.count_b);
+        out.diffuse[0] = from_half(s.diffuse_a, out.counts[0]);
+        out.diffuse[1] = from_half(s.diffuse_b, out.counts[1]);
+        out.specular[0] = from_half(s.specular_a, out.counts[0]);
+        out.specular[1] = from_half(s.specular_b, out.counts[1]);
+        near = float(n.sum);
+        near_weight = float(n.weight);
+    }
+    SlotRange range;
+    range.first = range.count = 0u;
+    if (pass.at_most > 0u) range = r.extra_ranges[pixel];
+    const u32 regular = pass.round == 0u ? f.spp : 0u, count = regular + range.count;
+    for (u32 k = 0; k < count; ++k) {
+        const PathSlot s = r.slots[k < regular ? pixel * f.spp + k : range.first + (k - regular)];
+        if (k == 0u && regular > 0u)
+            out.direct = metal::half2(to_half(luminance(from_half(s.diffuse, 1.0f))),
+                                      to_half(luminance(from_half(s.specular, 1.0f))));
+        const Vec3 arrived = from_half(s.arrived, 1.0f), reflected = arrived * from_half(s.specular_weight, 1.0f);
+        const Vec3 d = from_half(s.diffuse, 1.0f) + arrived * float(s.diffuse_weight);
+        const Vec3 c = from_half(s.specular, 1.0f) + reflected;
+        if (!finite(d) || !finite(c)) {
+            if (any_nan(d) || any_nan(c)) ++out.nans;
+            else ++out.infs;
+            continue;
+        }
+        const u32 chain = s.sample & 1u;
+        out.diffuse[chain] = out.diffuse[chain] + d;
+        out.specular[chain] = out.specular[chain] + c;
+        out.counts[chain] += 1.0f;
+        const float reach = luminance(from_half(s.specular_weight, 1.0f)), n = float(s.nearness);
+        near += reach * n * n * n * n;
+        near_weight += reach * n * n * n;
+    }
+    out.nearness.sum = to_half(near);
+    out.nearness.weight = to_half(near_weight);
+    return out;
+}
+static void count_invalid(device atomic_uint* counters, FreshSamples s) {
+    if (s.nans > 0u) atomic_fetch_add_explicit(&counters[kNanCount], s.nans, memory_order_relaxed);
+    if (s.infs > 0u) atomic_fetch_add_explicit(&counters[kInfCount], s.infs, memory_order_relaxed);
+}
+
+// Keeps the samples of a round, whose slots the next one needs. fast_temporal() reads those of the last round itself.
 kernel void fast_collect(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
                          constant FastPass& pass [[buffer(kFastBufPass)]],
                          device atomic_uint* counters [[buffer(kFastBufCounters)]],
                          metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
-    SlotRange range;
-    range.first = range.count = 0u;
-    if (pass.at_most > 0u) range = r.extra_ranges[pixel];
-    const u32 regular = pass.round == 0u ? f.spp : 0u;
-    Vec3 diffuse[2] = {vec3(0.0f), vec3(0.0f)}, specular[2] = {vec3(0.0f), vec3(0.0f)};
-    float counts[2] = {0.0f, 0.0f}, near = 0.0f, near_weight = 0.0f;
-    if (pass.round > 0u) {
-        if (range.count == 0u) return;
-        const ChainMeans s = r.means[pixel];
-        const Nearness n = r.sum_nearness[pixel];
-        counts[0] = float(s.count_a);
-        counts[1] = float(s.count_b);
-        diffuse[0] = from_half(s.diffuse_a, counts[0]);
-        diffuse[1] = from_half(s.diffuse_b, counts[1]);
-        specular[0] = from_half(s.specular_a, counts[0]);
-        specular[1] = from_half(s.specular_b, counts[1]);
-        near = float(n.sum);
-        near_weight = float(n.weight);
-    }
-    if (regular > 0u) {
-        device const PathSlot& first = r.slots[pixel * f.spp];
-        r.direct[pixel] = metal::half2(to_half(luminance(from_half(first.diffuse, 1.0f))),
-                                       to_half(luminance(from_half(first.specular, 1.0f))));
-    }
-    const u32 count = r.surfaces[pixel].depth > 0.0f ? regular + range.count : 0u;
-    u32 nans = 0, infs = 0;
-    for (u32 k = 0; k < count; ++k) {
-        const PathSlot s = r.slots[k < regular ? pixel * f.spp + k : range.first + (k - regular)];
-        const Vec3 arrived = from_half(s.arrived, 1.0f), reflected = arrived * from_half(s.specular_weight, 1.0f);
-        const Vec3 d = from_half(s.diffuse, 1.0f) + arrived * float(s.diffuse_weight);
-        const Vec3 c = from_half(s.specular, 1.0f) + reflected;
-        if (!finite(d) || !finite(c)) {
-            if (any_nan(d) || any_nan(c)) ++nans;
-            else ++infs;
-            continue;
-        }
-        const u32 chain = s.sample & 1u;
-        diffuse[chain] = diffuse[chain] + d;
-        specular[chain] = specular[chain] + c;
-        counts[chain] += 1.0f;
-        const float reach = luminance(from_half(s.specular_weight, 1.0f)), n = float(s.nearness);
-        near += reach * n * n * n * n;
-        near_weight += reach * n * n * n;
-    }
-    const float share_a = 1.0f / f_max(counts[0], 1.0f), share_b = 1.0f / f_max(counts[1], 1.0f);
+    if (r.surfaces[pixel].depth <= 0.0f) return;
+    const FreshSamples s = fresh_samples(f, r, pass, pixel);
+    const float share_a = 1.0f / f_max(s.counts[0], 1.0f), share_b = 1.0f / f_max(s.counts[1], 1.0f);
     ChainMeans mean;
-    mean.diffuse_a = to_half(diffuse[0], share_a);
-    mean.diffuse_b = to_half(diffuse[1], share_b);
-    mean.specular_a = to_half(specular[0], share_a);
-    mean.specular_b = to_half(specular[1], share_b);
-    mean.count_a = to_half(counts[0]);  // whole numbers, see kMaxFastSpp
-    mean.count_b = to_half(counts[1]);
+    mean.diffuse_a = to_half(s.diffuse[0], share_a);
+    mean.diffuse_b = to_half(s.diffuse[1], share_b);
+    mean.specular_a = to_half(s.specular[0], share_a);
+    mean.specular_b = to_half(s.specular[1], share_b);
+    mean.count_a = to_half(s.counts[0]);  // whole numbers, see kMaxFastSpp
+    mean.count_b = to_half(s.counts[1]);
     r.means[pixel] = mean;
-    Nearness n;
-    n.sum = to_half(near);
-    n.weight = to_half(near_weight);
-    r.sum_nearness[pixel] = n;
-    if (nans > 0u) atomic_fetch_add_explicit(&counters[kNanCount], nans, memory_order_relaxed);
-    if (infs > 0u) atomic_fetch_add_explicit(&counters[kInfCount], infs, memory_order_relaxed);
+    r.sum_nearness[pixel] = s.nearness;
+    if (pass.round == 0u) r.direct[pixel] = s.direct;
+    count_invalid(counters, s);
 }
