@@ -96,8 +96,6 @@ void test_obj() {
 }
 
 void test_images() {
-    // Colours of transparent pixels matter at the edges of leaves, so a file has to keep them. The PNG that write_png()
-    // makes is opaque.
     const std::vector<std::uint8_t> opaque = {255, 0, 0, 255, 0, 128, 0, 255, 10, 20, 30, 255, 1, 2, 3, 255};
     const std::string png = (directory / "color.png").string();
     io::write_png(png, 2, 2, opaque);
@@ -110,6 +108,14 @@ void test_images() {
     const std::string qoi = (directory / "clear.qoi").string();
     io::write_qoi(qoi, 2, 1, clear);
     CHECK(io::load_image(qoi, true).srgb8 == clear);
+    // The same pixels as a PNG. The colours of transparent ones matter at the edges of leaves.
+    const std::vector<unsigned char> bytes = {
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+        244, 34, 127, 138, 0, 0, 0, 15, 73, 68, 65, 84, 120, 218, 99, 248, 207, 0, 4, 13, 12, 236, 0, 9, 136, 1,
+        135, 218, 187, 252, 139, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130};
+    std::ofstream(directory / "clear.png", std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    CHECK(io::load_image((directory / "clear.png").string(), true).srgb8 == clear);
 
     // Radiance HDR without compression: 2 x 1 pixels, (4, 2, 1) and black.
     std::ofstream(directory / "light.hdr", std::ios::binary)
