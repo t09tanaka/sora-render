@@ -1,4 +1,5 @@
 // Scene files: JSON that names meshes, textures and materials and places them. Format: docs/SCENE_FILE.md.
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
@@ -19,6 +20,9 @@ template <class T>
 void assign(T& target, const std::optional<T>& value) {
     if (value) target = *value;
 }
+
+// Height that white stands for in a bump map, as a share of the width of the image. The format does not say.
+constexpr float kBumpHeight = 0.01f;
 
 class SceneFile {
 public:
@@ -60,6 +64,18 @@ private:
         const auto [it, inserted] = images_.try_emplace({path, srgb}, 0u);
         if (inserted) it->second = builder_.texture(load_image(path, srgb));
         return it->second;
+    }
+
+    // The format says that these are heights, but many programs write normal maps instead, which are never grey.
+    std::uint32_t bump_texture(const std::string& path) {
+        const auto [it, inserted] = bumps_.try_emplace(path, 0u);
+        if (!inserted) return it->second;
+        TextureDesc image = load_image(path, false);
+        const std::vector<Texel> values = texels(image);
+        const bool heights = std::all_of(values.begin(), values.end(),
+                                         [](const Texel& t) { return t.color.x == t.color.y && t.color.y == t.color.z; });
+        if (heights) image = normals_from_height(image, kBumpHeight * static_cast<float>(image.width));
+        return it->second = builder_.texture(std::move(image));
     }
 
     void read_camera(JsonObject& o) {
@@ -139,6 +155,16 @@ private:
         assign(m.absorption, o.scale("absorption"));
         assign(m.opacity, o.number("opacity"));
         assign(m.alpha_cutoff, o.number("alpha_cutoff"));
+        assign(m.normal_strength, o.number("normal_strength"));
+        assign(m.clearcoat, o.number("clearcoat"));
+        assign(m.clearcoat_roughness, o.number("clearcoat_roughness"));
+        assign(m.subsurface, o.number("subsurface"));
+        assign(m.subsurface_color, o.scale("subsurface_color"));
+        assign(m.sheen, o.number("sheen"));
+        assign(m.anisotropy, o.number("anisotropy"));
+        assign(m.multiscatter, o.number("multiscatter"));
+        assign(m.transmission_roughness, o.number("transmission_roughness"));
+        assign(m.thin, o.integer("thin"));
         const auto reference = [&](const std::string& key, std::uint32_t& target) {
             const auto texture_name = o.string(key);
             if (!texture_name) return;
@@ -149,6 +175,7 @@ private:
         reference("base_color_tex", m.base_color_tex);
         reference("roughness_tex", m.roughness_tex);
         reference("emission_tex", m.emission_tex);
+        reference("normal_texture", m.normal_tex);
         materials_.insert({name, builder_.material(m)});
     }
 
@@ -157,6 +184,8 @@ private:
         if (!source.roughness_map.empty()) m.roughness_tex = texture(source.roughness_map, false);
         if (!source.emission_map.empty()) m.emission_tex = texture(source.emission_map, true);
         if (!source.opacity_map.empty()) m.alpha_cutoff = 0.5f;
+        if (!source.normal_map.empty()) m.normal_tex = texture(source.normal_map, false);
+        else if (!source.bump_map.empty()) m.normal_tex = bump_texture(source.bump_map);
         if (source.opacity_map.empty() || source.opacity_map == source.base_color_map) {
             if (!source.base_color_map.empty()) m.base_color_tex = texture(source.base_color_map, true);
             return builder_.material(m);
@@ -242,6 +271,7 @@ private:
     std::filesystem::path directory_;
     Builder builder_;
     std::map<std::pair<std::string, bool>, std::uint32_t> images_;  // by path and whether it is sRGB
+    std::map<std::string, std::uint32_t> bumps_;
     std::map<std::string, std::uint32_t> textures_;
     std::map<std::string, Handle<MaterialDesc>> materials_;
     std::map<std::string, std::vector<Part>> meshes_;

@@ -21,7 +21,15 @@ Where a colour is expected, a single number stands for three equal ones, except 
 - **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1.
 - **materials**: `base_color`, `roughness`, `metallic`, `specular`, `ior`, `emission`, `transmission`, `absorption`,
   `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex` and `emission_tex` name textures, which multiply the
-  values.
+  values. All of the following are zero or neutral by default:
+  - `normal_texture` names a normal map (`"color_space": "linear"`, green is up), `normal_strength` scales it.
+  - `clearcoat` and `clearcoat_roughness` (0.05): a film of water or lacquer.
+  - `subsurface` and `subsurface_color` (1): light below the surface. With `"thin": 1` it comes out on the other side, as
+    in leaves.
+  - `sheen`: the soft rim of cloth and fur. `anisotropy`: highlights stretched along `u`, for hair and brushed metal.
+  - `multiscatter`: 1 gives back the light that rough metals lose.
+  - `transmission_roughness`: frosted glass. `"thin": 1` on smooth glass is for window panes, which then let the light of
+    lamps through without noise. Not for lenses or water.
 - **meshes** with `positions` also need `indices`, three per triangle, and may have `normals` and `uvs`, one per
   position: `{"positions": [[0,0,0], [1,0,0], [0,1,0]], "uvs": [[0,0], [1,0], [0,1]], "indices": [0,1,2]}`.
 - **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four
@@ -43,5 +51,8 @@ without a `material` uses those of the file.
 | `illum` 4, 6, 7, 9 | glass, tinted by `Tf`; `d` below one then is the part that is not glass |
 | `map_Kd`, `map_Ke`, `map_Pr` | textures. As the format defines it, they multiply `Kd`, `Ke` and `Pr` |
 | `map_d` | holes, with a cutoff at one half |
+| `norm` | normal map |
+| `map_Bump`, `bump` | grey images are heights, where white is 1% of the width of the image; all others are normal maps |
+| `-bm` of these | `normal_strength` |
 
-Other statements are ignored. Image options such as `-s` are skipped.
+Other statements are ignored. Other image options such as `-s` are skipped.

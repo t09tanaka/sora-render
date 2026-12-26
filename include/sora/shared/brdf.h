@@ -1,6 +1,6 @@
 // Opaque PBR surface: Lambert diffuse under a GGX specular lobe. Definition and conventions:
 // docs/RENDERING_CONTRACT.md section 3. Directions are local, with the shading normal at +z.
-// What textures, holes and glass add to it: surface.h.
+// What textures, holes and glass add to it: surface.h; coats, fibres and light below the surface: layers.h.
 #ifndef SORA_SHARED_BRDF_H
 #define SORA_SHARED_BRDF_H
 
@@ -10,7 +10,7 @@ namespace sora {
 
 SORA_CONSTANT u32 kNoTexture = 0xffffffffu;
 
-// The defaults are neutral: an opaque, untextured surface.
+// The defaults are neutral: an opaque, untextured surface without any of the layers in layers.h.
 struct Material {
     Vec3 base_color;
     float roughness;
@@ -25,15 +25,29 @@ struct Material {
     u32 base_color_tex = kNoTexture;  // each multiplies its value: RGB,
     u32 roughness_tex = kNoTexture;   // green channel,
     u32 emission_tex = kNoTexture;    // RGB
-    u32 pad0;
+    u32 normal_tex = kNoTexture;      // directions in tangent space, from [0, 1] to [-1, 1]
+    float normal_strength = 1.0f;     // scales the slope of normal_tex
+    float clearcoat;                  // share of the surface under a clear film with an index of 1.5
+    float clearcoat_roughness = 0.05f;
+    float subsurface;                 // share of the diffuse light that travels below the surface
+    Vec3 subsurface_color = vec3(1.0f);  // and the albedo of that
+    float sheen;                      // soft white rim of cloth and fur
+    float anisotropy;                 // stretches highlights along +u, across fibres that run along v
+    float multiscatter;               // share of the light lost between microfacets that is given back
+    float transmission_roughness;     // of glass; zero is smooth
+    u32 thin;                         // one for sheets: leaves let light through, panes do not block lamps
 };
-static_assert(sizeof(Material) == 80, "Material layout");
+static_assert(sizeof(Material) == 128, "Material layout");
 SORA_HD bool operator==(Material a, Material b) {
     return a.base_color == b.base_color && a.roughness == b.roughness && a.emission == b.emission &&
            a.metallic == b.metallic && a.specular == b.specular && a.ior == b.ior &&
            a.transmission == b.transmission && a.opacity == b.opacity && a.absorption == b.absorption &&
            a.alpha_cutoff == b.alpha_cutoff && a.base_color_tex == b.base_color_tex &&
-           a.roughness_tex == b.roughness_tex && a.emission_tex == b.emission_tex;
+           a.roughness_tex == b.roughness_tex && a.emission_tex == b.emission_tex && a.normal_tex == b.normal_tex &&
+           a.normal_strength == b.normal_strength && a.clearcoat == b.clearcoat &&
+           a.clearcoat_roughness == b.clearcoat_roughness && a.subsurface == b.subsurface &&
+           a.subsurface_color == b.subsurface_color && a.sheen == b.sheen && a.anisotropy == b.anisotropy &&
+           a.multiscatter == b.multiscatter && a.transmission_roughness == b.transmission_roughness && a.thin == b.thin;
 }
 
 struct BrdfEval {

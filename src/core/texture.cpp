@@ -27,6 +27,21 @@ std::vector<Texel> texels(const TextureDesc& texture) {
     return out;
 }
 
+TextureDesc normals_from_height(const TextureDesc& height, float scale) {
+    const std::vector<Texel> h = texels(height);
+    const std::uint32_t width = height.width, rows = height.height;
+    TextureDesc map{width, rows, {}, {}};
+    map.linear.reserve(h.size() * 4);
+    for (std::uint32_t y = 0; y < rows; ++y)
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const auto at = [&](std::uint32_t i, std::uint32_t j) { return h[std::size_t{j % rows} * width + i % width].color.x; };
+            const float right = at(x + 1, y) - at(x + width - 1, y), up = at(x, y + rows - 1) - at(x, y + 1);
+            const Vec3 n = normalize(vec3(-0.5f * scale * right, -0.5f * scale * up, 1.0f)) * 0.5f + vec3(0.5f);
+            map.linear.insert(map.linear.end(), {n.x, n.y, n.z, 1.0f});
+        }
+    return map;
+}
+
 TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width, std::uint32_t height) {
     TextureDesc map{width, height, {}, {}};
     map.linear.reserve(std::size_t{width} * height * 4);

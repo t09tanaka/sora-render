@@ -65,6 +65,14 @@ void validate(const MaterialDesc& m) {
     if (!in_unit_range(m.transmission) || !in_unit_range(m.opacity) || !in_unit_range(m.alpha_cutoff))
         throw std::invalid_argument("transmission, opacity and alpha_cutoff must be in [0, 1]");
     if (!not_negative(m.absorption)) throw std::invalid_argument("absorption must be finite and not negative");
+    for (float share : {m.clearcoat, m.clearcoat_roughness, m.subsurface, m.subsurface_color.x, m.subsurface_color.y,
+                        m.subsurface_color.z, m.sheen, m.anisotropy, m.multiscatter, m.transmission_roughness})
+        if (!in_unit_range(share))
+            throw std::invalid_argument("clearcoat, subsurface, sheen, anisotropy, multiscatter, transmission_roughness "
+                                        "and what belongs to them must be in [0, 1]");
+    if (!(m.normal_strength >= 0.0f && std::isfinite(m.normal_strength)))
+        throw std::invalid_argument("the strength of a normal map must be finite and not negative");
+    if (m.thin > 1u) throw std::invalid_argument("thin must be 0 or 1");
 }
 
 void validate(const TextureDesc& t) {
@@ -336,7 +344,8 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
 
     for (const auto& slot : next->materials) {
         if (!slot.value) continue;
-        for (std::uint32_t texture : {slot.value->base_color_tex, slot.value->roughness_tex, slot.value->emission_tex})
+        for (std::uint32_t texture : {slot.value->base_color_tex, slot.value->roughness_tex, slot.value->emission_tex,
+                                      slot.value->normal_tex})
             if (texture != kNoTexture && (texture >= next->textures.size() || !next->textures[texture].value))
                 throw std::invalid_argument("a material uses a texture that does not exist");
     }
@@ -360,7 +369,12 @@ std::uint32_t features(const SceneState& state) {
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
         if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
-        for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.emission_tex})
+        if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
+        if (m.clearcoat > 0.0f || m.subsurface > 0.0f || m.sheen > 0.0f || m.anisotropy > 0.0f || m.multiscatter > 0.0f)
+            bits |= kFeatureLayers;
+        if (rough_glass(m)) bits |= kFeatureRoughGlass;
+        if (is_pane(m)) bits |= kFeaturePanes;
+        for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.emission_tex, m.normal_tex})
             if (texture != kNoTexture) bits |= kFeatureTextures;
         if (m.base_color_tex != kNoTexture && state.textures[m.base_color_tex].value->translucent)
             bits |= kFeatureCutouts;

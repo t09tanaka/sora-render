@@ -4,7 +4,7 @@
 #ifndef SORA_SHARED_WAVE_TYPES_H
 #define SORA_SHARED_WAVE_TYPES_H
 
-#include "sora/shared/surface.h"
+#include "sora/shared/layers.h"
 #include "sora/shared/volume.h"
 
 namespace sora {
@@ -39,6 +39,10 @@ SORA_CONSTANT u32 kFeatureCutouts = 2u;
 SORA_CONSTANT u32 kFeatureGlass = 4u;
 SORA_CONSTANT u32 kFeatureEnvironmentMap = 8u;
 SORA_CONSTANT u32 kFeatureFog = 16u;
+SORA_CONSTANT u32 kFeatureNormalMaps = 32u;
+SORA_CONSTANT u32 kFeatureLayers = 64u;  // coat, sheen, anisotropy, multiple scattering or light below the surface
+SORA_CONSTANT u32 kFeatureRoughGlass = 128u;
+SORA_CONSTANT u32 kFeaturePanes = 256u;
 
 SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass
 
