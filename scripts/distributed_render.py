@@ -107,24 +107,48 @@ class SshNode:
 
     def run(self, arguments, inputs, directory, timeout):
         # Everything travels through one connection: the inputs on the way there, the results on the way back.
+        # Stream tar extraction directly from stdout to avoid a redundant temp-file copy on disk.
         script = ('d=$(mktemp -d "${TMPDIR:-/tmp}/sora-XXXXXX") && trap \'rm -rf "$d"\' EXIT && '
                   'trap "exit 1" HUP INT TERM && cd "$d" && tar -xf - && '
                   f'{self.cli} {shlex.join(arguments)} >/dev/null && COPYFILE_DISABLE=1 tar -cf - .')
-        with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile(dir=directory) as received:
+        with tempfile.TemporaryFile() as sent:
             with tarfile.open(fileobj=sent, mode="w", dereference=True) as archive:
                 for name, path in inputs.items():
                     archive.add(path, name)
             sent.seek(0)
-            subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", self.host,
-                            f"sh -c {shlex.quote(script)}"],
-                           stdin=sent, stdout=received, stderr=subprocess.PIPE, timeout=timeout, check=True)
-            received.seek(0)
-            with tarfile.open(fileobj=received) as archive:
-                for member in archive:
-                    name = member.name.removeprefix("./")
-                    if member.isfile() and "/" not in name:  # never outside of `directory`
-                        with open(directory / name, "wb") as file:
-                            shutil.copyfileobj(archive.extractfile(member), file)
+            cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
+                   "-o", "Compression=no", "-c", "aes128-gcm@openssh.com",
+                   self.host, f"sh -c {shlex.quote(script)}"]
+            proc = subprocess.Popen(cmd, stdin=sent, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stderr_chunks = []
+            def _drain_stderr():
+                stderr_chunks.append(proc.stderr.read())
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                    for member in archive:
+                        name = member.name.removeprefix("./")
+                        if member.isfile() and "/" not in name:  # never outside of `directory`
+                            src = archive.extractfile(member)
+                            if src is not None:
+                                with open(directory / name, "wb") as file:
+                                    shutil.copyfileobj(src, file)
+            except tarfile.ReadError:
+                pass
+            finally:
+                if proc.stdout:
+                    proc.stdout.close()
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            err_thread.join(timeout=5)
+            stderr_bytes = b"".join(stderr_chunks)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd, output=b"", stderr=stderr_bytes)
 
 
 # --- rendering -----------------------------------------------------------------------------------
