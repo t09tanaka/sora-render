@@ -1,8 +1,39 @@
 #include "hal/metal/metal_context.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 
 namespace sora::hal {
+namespace {
+
+constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr std::uint64_t kGiB = 1024ULL * kMiB;
+
+std::uint64_t compute_memory_budget(id<MTLDevice> device) {
+    const std::uint64_t recommended =
+        device.recommendedMaxWorkingSetSize > 0 ? static_cast<std::uint64_t>(device.recommendedMaxWorkingSetSize)
+                                                : 8ULL * kGiB;
+    const std::uint64_t hard_cap = (recommended / 4ULL) * 3ULL;
+    const std::uint64_t default_cap = std::min<std::uint64_t>(recommended / 2ULL, 16ULL * kGiB);
+    if (const char* env = std::getenv("SORA_MAX_GPU_MIB"); env && *env) {
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(env, &end, 10);
+        if (end != env && *end == '\0' && mib > 0 && mib <= (std::numeric_limits<std::uint64_t>::max() / kMiB)) {
+            return std::min<std::uint64_t>(static_cast<std::uint64_t>(mib) * kMiB, hard_cap);
+        }
+    }
+    return default_cap;
+}
+
+std::string format_gib(std::uint64_t bytes) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(kGiB));
+    return buf;
+}
+
+}  // namespace
 
 void metal_failure(const std::string& what, NSError* error) {
     throw std::runtime_error(what + (error ? std::string(": ") + error.localizedDescription.UTF8String : ""));
@@ -20,6 +51,7 @@ MetalContext::MetalContext() {
         ![device supportsFamily:MTLGPUFamilyMetal3])
         throw std::runtime_error("Metal 3 with ray tracing and motion support is required");
     queue = [device newCommandQueue];
+    memory_budget_ = compute_memory_budget(device);
     if ([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
         for (id<MTLCounterSet> set in device.counterSets)
             if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = set;
@@ -75,8 +107,26 @@ id<MTLComputePipelineState> MetalContext::pipeline(id<MTLLibrary> library, NSStr
     return state;
 }
 
+void MetalContext::check_budget(std::uint64_t extra_bytes, const char* context_label) const {
+    const std::uint64_t current = static_cast<std::uint64_t>(device.currentAllocatedSize);
+    const bool overflow = extra_bytes > std::numeric_limits<std::uint64_t>::max() - current;
+    if (overflow || current + extra_bytes > memory_budget_) {
+        const std::string prefix = context_label ? std::string(context_label) + ": " : std::string();
+        throw std::runtime_error(prefix + "requested GPU memory (" + format_gib(extra_bytes) +
+                                 ", current " + format_gib(current) + ") exceeds safety budget (" +
+                                 format_gib(memory_budget_) +
+                                 "); reduce --spp or resolution, use --mode pt, or raise SORA_MAX_GPU_MIB");
+    }
+}
+
 id<MTLBuffer> MetalContext::buffer(std::size_t bytes, MTLResourceOptions options) {
-    id<MTLBuffer> result = [device newBufferWithLength:std::max<std::size_t>(bytes, 16) options:options];
+    const std::size_t alloc_bytes = std::max<std::size_t>(bytes, 16);
+    if (alloc_bytes > static_cast<std::size_t>(device.maxBufferLength)) {
+        throw std::runtime_error("Metal buffer request (" + format_gib(alloc_bytes) +
+                                 ") exceeds device maxBufferLength (" + format_gib(device.maxBufferLength) + ")");
+    }
+    check_budget(alloc_bytes, "Metal buffer allocation");
+    id<MTLBuffer> result = [device newBufferWithLength:alloc_bytes options:options];
     if (!result) throw std::runtime_error("Metal allocation failed");
     return result;
 }

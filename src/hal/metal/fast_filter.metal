@@ -319,10 +319,15 @@ static History pack_history(ChainPair c) {
 // Colours, and half the difference between the chains.
 static metal::float4 diffuse_of(FilteredSignal s) { return metal::float4(s.diffuse); }
 static metal::float4 specular_of(FilteredSignal s) { return metal::float4(s.specular); }
+// What exceeds half precision stays at its end. One infinite pixel would turn into NaN as soon as it is subtracted from
+// another, and that spreads with every pass. NaN itself is kept, so that it is found and counted.
+static metal::half4 signal_to_half(metal::float4 v) {
+    return metal::half4(metal::select(v, metal::copysign(metal::float4(65504.0f), v), metal::abs(v) > 65504.0f));
+}
 static FilteredSignal filtered_signal(metal::float4 diffuse, metal::float4 specular) {
     FilteredSignal s;
-    s.diffuse = metal::half4(diffuse);
-    s.specular = metal::half4(specular);
+    s.diffuse = signal_to_half(diffuse);
+    s.specular = signal_to_half(specular);
     return s;
 }
 
@@ -550,8 +555,9 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
     const float place = p.depth * along.centre;
     const metal::float2 own = metal::float2(noise[pixel]), vc = own * own;
     const float centre = 0.25f;
-    const metal::half4 c_diffuse = c.diffuse, c_specular = c.specular;
-    metal::half4 diffuse = c_diffuse * half(centre), specular = c_specular * half(centre);
+    // Sums and differences of these need more range and more digits than half precision has.
+    const metal::float4 c_diffuse = diffuse_of(c), c_specular = specular_of(c);
+    metal::float4 diffuse = c_diffuse * centre, specular = c_specular * centre;
     metal::float2 total(centre), squares(centre * centre), sum_wv = vc * centre, sum_w2v = vc * (centre * centre);
     // A glossy lobe turns with the normal: the sharper it is, the closer the normals have to agree.
     const u32 packed_lobe = r.lobes[pixel];
@@ -582,8 +588,7 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
 #pragma unroll
     for (u32 k = 0; k < 8u; ++k) {
         const FilterGuide other = guides[k];
-        const metal::half4 s_diffuse = signals[k].diffuse,
-                           s_specular = signals[k].specular;
+        const metal::float4 s_diffuse = diffuse_of(signals[k]), s_specular = specular_of(signals[k]);
         const metal::float2 there = metal::float2(noises[k]), v = there * there, offset = metal::float2(kRing[k]);
         const float kernel_weight = metal::any(kRing[k] == 0) ? 0.125f : 0.0625f;
         const bool counts = inside[k] && other.depth > 0.0f && same_instance(other.surface, p.surface);
@@ -593,7 +598,7 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
         // A real edge shows in both chains, an outlier only in one. Going by the chain that brings the
         // two pixels closer together stops at the first and averages the second away. One chain has
         // twice the variance of the mean; the noise of the pixels counts half each.
-        const metal::float4 dd = metal::float4(s_diffuse - c_diffuse), ds = metal::float4(s_specular - c_specular);
+        const metal::float4 dd = s_diffuse - c_diffuse, ds = s_specular - c_specular;
         const metal::float2 distance2(chain_distance2(vec3(dd.x, dd.y, dd.z), dd.w),
                                       chain_distance2(vec3(ds.x, ds.y, ds.z), ds.w));
         const metal::float2 tolerance2 = kColorEdge * kColorEdge * (vc + v) + 1e-12f;
@@ -603,15 +608,15 @@ kernel void fast_wavelet(constant FastParams& f [[buffer(kFastBufParams)]],
                                               kernel_weight * metal::min(metal::float2(samples[k]) * own_count, 1.0f) *
                                                   metal::exp(geometry - metal::sqrt(distance2 / tolerance2)),
                                               counts);
-        diffuse += s_diffuse * half(w.x);
-        specular += s_specular * half(w.y);
+        diffuse += s_diffuse * w.x;
+        specular += s_specular * w.y;
         total += w;
         squares += w * w;
         sum_wv += w * v;
         sum_w2v += w * w * v;
     }
     r.signals[pass.source ^ 1u][pixel] =
-        filtered_signal(metal::float4(diffuse) / total.x, metal::float4(specular) / total.y);
+        filtered_signal(diffuse / total.x, specular / total.y);
     const metal::float2 variance(
         variance_of_mean(total.x, squares.x, sum_wv.x, sum_w2v.x, pass.correlation),
         variance_of_mean(total.y, squares.y, sum_wv.y, sum_w2v.y, pass.correlation));

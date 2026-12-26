@@ -407,12 +407,13 @@ kernel void fast_prepare_bounce(constant FastPass& pass [[buffer(kFastBufPass)]]
     c.shadow_pending = shadows;
     c.ray_count[pass.in_queue ^ 1u] = 0u;
     c.shadow_count = 0u;
-    c.path_rays += rays;
-    c.shadow_rays += shadows;
+    c.all_path_rays += RayCount(c.path_rays) + rays;
+    c.all_shadow_rays += RayCount(c.shadow_rays) + shadows;
+    c.path_rays = c.shadow_rays = 0u;
     if (pass.depth == 1u) {
         c.direct_groups[0] = (c.direct_count + kGroupSize - 1u) / kGroupSize;
         c.direct_groups[1] = c.direct_groups[2] = 1u;
-        c.shadow_rays += c.direct_count;
+        c.all_shadow_rays += c.direct_count;
     }
 }
 

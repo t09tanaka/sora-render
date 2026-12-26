@@ -362,6 +362,40 @@ void limits() {
     CHECK(std::abs(ratio - 1) < 0.01);
 }
 
+// In a room whose walls send back more light than they get, light grows beyond everything that half precision can hold.
+// There it has to stay at the end of the range: one infinite pixel would make its whole neighbourhood NaN.
+void light_beyond_the_range() {
+    for (float specular : {0.05f, 1.0f}) {
+        Stage s;
+        auto glowing = scene::make_material(vec3(1.6f), 0.3f, 0.0f, specular);
+        glowing.emission = vec3(1);
+        scene::Mesh room = scene::make_box();
+        for (std::size_t i = 0; i < room.indices.size(); i += 3) std::swap(room.indices[i], room.indices[i + 1]);
+        s.add(s.mesh(room), s.material(glowing), scene::still(scene::scaling(vec3(4))));
+        s.delta.set_camera({{0, 0, 1}, {0, 0, 0}, {0, 1, 0}, 60.0f});
+        auto backend = hal::make_metal_backend();
+        backend->upload_snapshot(s.commit());
+        auto config = settings(hal::RenderMode::kFast, 1);
+        config.max_bounces = 32;
+        hal::RenderOutput out;
+        std::uint64_t invalid = 0;
+        float darkest = 1e30f, brightest = 0;
+        for (std::uint32_t k = 0; k < 12; ++k) {
+            config.seed = 1 + k;
+            config.continues = k > 0;
+            backend->render(config, out);
+            invalid += out.stats.nan_count + out.stats.inf_count;
+        }
+        for (Vec3 c : out.linear) {
+            darkest = std::min(darkest, max_component(c));
+            brightest = std::max(brightest, max_component(c));
+        }
+        std::printf("a room that amplifies light: %llu invalid samples or pixels, radiance from %.3g to %.3g\n",
+                    static_cast<unsigned long long>(invalid), static_cast<double>(darkest), static_cast<double>(brightest));
+        CHECK(invalid == 0 && darkest > 100 && std::isfinite(brightest));
+    }
+}
+
 // In an image of a single row the tiles in which changes are looked for are as wide as in any other. If they were
 // not, some of them would be left as the last image has left them.
 void one_row() {
@@ -401,6 +435,7 @@ int main() {
     changes_leave_no_gap();
     settings_may_change();
     limits();
+    light_beyond_the_range();
     one_row();
     return test::finish();
 }

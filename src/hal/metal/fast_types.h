@@ -27,9 +27,11 @@ typedef metal::ushort u16;
 typedef metal::packed_half3 Half3;
 typedef metal::half4 Half4;
 typedef metal::half2 Half2;
+typedef ulong RayCount;
 #else  // the host only needs their sizes
 typedef std::uint16_t Half;
 typedef std::uint16_t u16;
+typedef std::uint64_t RayCount;
 struct Half3 {
     Half bits[3];
 };
@@ -337,15 +339,18 @@ struct FastCounters {
     u32 edge_count;
     u32 edge_groups[3];
     u32 wanted_samples;  // extra ones, over all pixels
-    u32 path_rays, shadow_rays;
+    u32 path_rays, shadow_rays;  // since the last scattering event was prepared, see `all_path_rays`
     u32 nan_count, inf_count;
     u32 time_mismatch_count;
     u32 extra_samples;  // over all rounds
     u32 direct_count;  // light samples of the first hits, over one round
     u32 direct_groups[3];
-    u32 pad0, pad1, pad2;
+    u32 pad0;
+    // Over the whole frame, which may trace more than 2^32. The GPU has no 64-bit atomics to add to these, so the rays are
+    // counted above and one thread carries them over in between.
+    RayCount all_path_rays, all_shadow_rays;
 };
-static_assert(sizeof(FastCounters) == 128, "FastCounters layout");
+static_assert(sizeof(FastCounters) == 136, "FastCounters layout");
 // Kernels see FastCounters as an array of atomics, with these indices.
 SORA_CONSTANT u32 kRayCount = 0u;  // and the next one
 SORA_CONSTANT u32 kShadowCount = 2u;

@@ -51,6 +51,10 @@ public:
         return result;
     }
 
+    // Throws before allocating if adding `extra_bytes` would exceed the GPU memory budget.
+    void check_budget(std::uint64_t extra_bytes, const char* context_label = nullptr) const;
+    std::uint64_t memory_budget() const { return memory_budget_; }
+
     void track_memory();
     std::uint64_t peak_bytes() const { return peak_bytes_; }
 
@@ -59,6 +63,7 @@ public:
     id<MTLCounterSet> timestamps;  // nil when the device cannot sample stage boundaries
 
 private:
+    std::uint64_t memory_budget_ = 0;
     std::uint64_t peak_bytes_ = 0;
 };
 

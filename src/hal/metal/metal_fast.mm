@@ -158,8 +158,34 @@ void FastRenderer::prepare(bool moving) {
 }
 
 void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint32_t spp) {
-    const std::uint32_t pixels = width * height, tiles = tiles_along(width) * tiles_along(height);
+    const std::uint64_t pixels64 = std::uint64_t{width} * height;
+    const std::uint64_t tiles64 = std::uint64_t{tiles_along(width)} * tiles_along(height);
+    if (pixels64 > std::numeric_limits<std::uint32_t>::max() || tiles64 > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("FastRenderer: image dimensions exceed 32-bit pixel index range");
+    }
+    const std::uint32_t pixels = static_cast<std::uint32_t>(pixels64);
+    const std::uint32_t tiles = static_cast<std::uint32_t>(tiles64);
     if (pixels <= pixels_ && tiles <= tile_count_ && spp <= spp_) return;
+    const std::uint32_t most_pixels = std::max(pixels, pixels_), most_tiles = std::max(tiles, tile_count_),
+                        most_spp = std::max(spp, spp_);
+    const std::uint64_t n = most_pixels;
+    const std::uint64_t layers = std::min(most_spp, 2u);
+    const std::uint64_t slots = n * most_spp + extra_capacity(most_pixels);
+
+    // Pre-flight check before allocating a single wired Metal buffer, so huge --spp / resolution
+    // combinations fail immediately instead of exhausting system wired memory.
+    const std::uint64_t per_frame_bytes =
+        n * (sizeof(SurfacePoint) + layers * sizeof(PackedReservoir) + sizeof(Half2) + 2ULL * sizeof(History) +
+             sizeof(HistoryCounts) + sizeof(Nearness) + sizeof(Half4) + sizeof(Half));
+    const std::uint64_t per_slot_bytes = sizeof(PathSlot) + sizeof(PathName) + 2ULL * sizeof(PathRay) +
+                                         sizeof(RayHit) + sizeof(ShadowRay) + sizeof(DirectRay);
+    const std::uint64_t fixed_pixel_bytes =
+        n * (sizeof(Track) + sizeof(SlotRange) + sizeof(ChainMeans) + sizeof(Nearness) + sizeof(FilterGuide) +
+             sizeof(u32) + 2ULL * sizeof(FilteredSignal) + 2ULL * sizeof(Half2) + sizeof(Half2) + 2ULL * sizeof(u32)) +
+        std::uint64_t{most_tiles} * (sizeof(TileChange) + sizeof(HistoryLimit));
+    const std::uint64_t planned_bytes = 2ULL * per_frame_bytes + slots * per_slot_bytes + fixed_pixel_bytes;
+    context_.check_budget(planned_bytes, "FastRenderer");
+
     // What there is stays in use until all of the new ones exist.
     std::vector<std::pair<id<MTLBuffer> __strong*, id<MTLBuffer>>> made;
     std::vector<id<MTLResource>> resources;
@@ -170,10 +196,6 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
     const auto make_shared = [&](id<MTLBuffer> __strong& buffer, std::size_t bytes) {
         if (!buffer) made.emplace_back(&buffer, context_.buffer(bytes, MTLResourceStorageModeShared));
     };
-    const std::uint32_t most_pixels = std::max(pixels, pixels_), most_tiles = std::max(tiles, tile_count_),
-                        most_spp = std::max(spp, spp_);
-    const std::size_t n = most_pixels;
-    const std::size_t layers = std::min(most_spp, 2u);
     for (Frame& f : frames_) {
         make(f.surfaces, n * sizeof(SurfacePoint));
         make(f.reservoirs, n * layers * sizeof(PackedReservoir));
@@ -186,7 +208,6 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
         make(f.needed, n * sizeof(Half));
     }
     make(tracks_, n * sizeof(Track));
-    const std::size_t slots = n * most_spp + extra_capacity(most_pixels);
     make(slots_, slots * sizeof(PathSlot));
     make(names_, slots * sizeof(PathName));
     for (auto& rays : rays_) make(rays, slots * sizeof(PathRay));
@@ -493,8 +514,8 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     stats.post_ms = ms[kPresent];
     stats.waves = rounds;
     stats.samples = std::uint64_t{pixels} * f.spp + c.extra_samples;
-    stats.path_rays = std::uint64_t{c.path_rays} + pixels;  // plus the primary rays of the G-buffer
-    stats.shadow_rays = c.shadow_rays;
+    stats.path_rays = c.all_path_rays + c.path_rays + pixels;  // plus the primary rays of the G-buffer
+    stats.shadow_rays = c.all_shadow_rays + c.shadow_rays;
     stats.nan_count = c.nan_count;
     stats.inf_count = c.inf_count;
     stats.time_mismatch_count = c.time_mismatch_count;
