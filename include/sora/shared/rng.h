@@ -98,23 +98,33 @@ SORA_HD u32 morton_part(u32 v) {
 }
 SORA_HD u32 morton_code(u32 x, u32 y) { return morton_part(x) | (morton_part(y) << 1); }
 
-// Uniforms for images that will be filtered. All pixels share one scrambled Sobol sequence, visited
+// The same for one colour of a checkerboard, on which the pixels form a square lattice turned by 45
+// degrees. Pixels of the other colour get the codes of a neighbour.
+SORA_HD u32 morton_code_checkerboard(u32 x, u32 y) { return morton_code((x + y) >> 1, (x + 0x8000u - y) >> 1); }
+
+// Uniforms for images that will be filtered, for the decision `dimension` of sample `sample_index` of the
+// pixel with Morton code `code`. Across the image, all pixels share one scrambled Sobol sequence, visited
 // in Morton order (Ahmed & Wonka 2020, "Screen-Space Blue-Noise Diffusion of Monte Carlo Sampling
-// Error"), so every aligned 2^k pixel block is stratified and a spatial filter averages the error
-// away faster than independent noise. Successive samples of a pixel are rotated by the R2 sequence
-// (Roberts 2018), which does the same for the temporal average.
-SORA_HD Sample2 sample_2d_screen(u32 seed, u32 morton, u32 sample_index, u32 dimension) {
+// Error"), so every aligned block of 2^k pixels is stratified and a spatial filter averages the error away
+// faster than independent noise. Over time, a second sequence flips digits of all pixels alike, which
+// stratifies the samples of each pixel and leaves the stratification of the image intact.
+//
+// Both sequences are shuffled and scrambled anew for every dimension. That is essential: if dimensions
+// moved in step, as they would with one rotation for all, two decisions of a pixel would stay related
+// forever, and integrands that depend on both would converge to a wrong value.
+SORA_HD Sample2 sample_2d_screen(u32 seed, u32 code, u32 sample_index, u32 dimension) {
     UInt3 h = pcg3d(dimension, seed, 0x5bd1e995u);
-    u32 index = owen_scramble(morton, h.x);
-    u32 x = reverse_bits32(owen_scramble_reversed(index, h.y));
-    u32 y = reverse_bits32(owen_scramble_reversed(sobol_dim1_reversed(index), h.z));
+    UInt3 k = pcg3d(dimension, seed, 0x9e3779b9u);
+    u32 place = owen_scramble(code, h.x), step = owen_scramble(sample_index, k.x);
     Sample2 r;
-    r.x = unit_float(x + sample_index * 0xc13fa9a9u);
-    r.y = unit_float(y + sample_index * 0x91e10da5u);
+    r.x = unit_float(reverse_bits32(owen_scramble_reversed(place, h.y) ^ owen_scramble_reversed(step, k.y)));
+    r.y = unit_float(reverse_bits32(owen_scramble_reversed(sobol_dim1_reversed(place), h.z) ^
+                                    owen_scramble_reversed(sobol_dim1_reversed(step), k.z)));
     return r;
 }
 
-// k-th point of an R2 set that starts at `u`: cheap, well spread points around one random offset.
+// k-th point of an R2 set (Roberts 2018) that starts at `u`: cheap, well spread points around one
+// random offset.
 SORA_HD Sample2 rotate_r2(Sample2 u, u32 k) {
     float x = u.x + unit_float(k * 0xc13fa9a9u);
     float y = u.y + unit_float(k * 0x91e10da5u);
@@ -122,6 +132,56 @@ SORA_HD Sample2 rotate_r2(Sample2 u, u32 k) {
     r.x = x < 1.0f ? x : x - 1.0f;
     r.y = y < 1.0f ? y : y - 1.0f;
     return r;
+}
+
+// k-th point of a set inside a pixel, with a time that belongs to it. The points are a Sobol set whose digits
+// are flipped by those of `u`: any aligned run of 2^m of them has one point in each of 2^m rows and one in each
+// of 2^m columns, which horizontal and vertical edges need and a rotated lattice does not promise. The time
+// advances by the golden ratio, in step with neither coordinate.
+struct Sample3 {
+    float x, y, z;
+};
+SORA_HD Sample3 sample_in_pixel(Sample3 u, u32 k) {
+    float z = u.z + unit_float(k * 0x9e3779b9u);
+    Sample3 r;
+    r.x = unit_float(reverse_bits32(k) ^ (u32)(u.x * 4294967296.0f));
+    r.y = unit_float(sobol_dim1(k) ^ (u32)(u.y * 4294967296.0f));
+    r.z = z < 1.0f ? z : z - 1.0f;
+    return r;
+}
+
+// The samples of a pixel form two independent chains whose difference measures the noise. A sample is
+// known by its chain and its number there; both together name it uniquely over a whole sequence.
+struct ChainSample {
+    u32 chain, index;
+};
+// Regular sample `number`, counted over all frames. With one per frame the chains take turns, and
+// neighbours on the checkerboard, whose colour is `parity`, are at opposite ones: every frame brings
+// news of both chains to every part of the image.
+SORA_HD ChainSample regular_sample(u32 number, u32 parity) {
+    ChainSample s;
+    s.chain = (number + parity) & 1u;
+    s.index = number >> 1;
+    return s;
+}
+// Extra sample k of a frame, which may take up to kMaxExtraPerFrame of them. The chains go on taking
+// turns where the regular samples stopped; `next_number` would have been the next one of those.
+SORA_CONSTANT u32 kFirstExtraIndex = 1u << 24;
+SORA_CONSTANT u32 kMaxExtraPerFrame = 64u;
+SORA_HD ChainSample extra_sample(u32 frame, u32 next_number, u32 k, u32 parity) {
+    ChainSample s;
+    s.chain = (next_number + k + parity) & 1u;
+    s.index = kFirstExtraIndex + frame * (kMaxExtraPerFrame / 2u) + (k >> 1);
+    return s;
+}
+// Two uniforms for one 2D decision of such a sample in pixel (x, y). No two chains share a sequence. With
+// one sample per frame, a chain meets only one colour of the checkerboard at a time, so that is the
+// lattice to stratify.
+SORA_HD Sample2 sample_2d_chain(u32 seed, u32 x, u32 y, ChainSample s, u32 per_frame, u32 dimension) {
+    u32 stream = dimension * 4u + s.chain * 2u;
+    if (per_frame == 1u && s.index < kFirstExtraIndex)
+        return sample_2d_screen(seed, morton_code_checkerboard(x, y), s.index, stream + ((x + y) & 1u));
+    return sample_2d_screen(seed, morton_code(x, y), s.index, stream);
 }
 
 }  // namespace sora

@@ -84,10 +84,9 @@ SORA_HD Vec3 to_local(Frame f, Vec3 v) { return vec3(dot(v, f.s), dot(v, f.t), d
 SORA_HD Vec3 to_world(Frame f, Vec3 v) { return f.s * v.x + f.t * v.y + f.n * v.z; }
 
 // Moves a ray origin off the surface it starts on.
-SORA_HD Vec3 offset_origin(Vec3 p, Vec3 ng) {
-    float scale = f_max(1.0f, f_max(f_abs(p.x), f_max(f_abs(p.y), f_abs(p.z))));
-    return p + ng * (1e-4f * scale);
-}
+SORA_HD float max_magnitude(Vec3 p) { return f_max(f_abs(p.x), f_max(f_abs(p.y), f_abs(p.z))); }
+SORA_HD float ray_offset(float magnitude) { return 1e-4f * f_max(1.0f, magnitude); }
+SORA_HD Vec3 offset_origin(Vec3 p, Vec3 ng) { return p + ng * ray_offset(max_magnitude(p)); }
 
 }  // namespace sora
 

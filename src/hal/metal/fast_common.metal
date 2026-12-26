@@ -9,11 +9,26 @@ SORA_CONSTANT u32 kDimLightPick = 1u;
 SORA_CONSTANT u32 kDimLightPoint = 2u;
 SORA_CONSTANT u32 kDimScatter = 3u;
 SORA_CONSTANT u32 kDimLobe = 4u;
-SORA_CONSTANT u32 kDimReuse = 5u;
-SORA_CONSTANT u32 kDimCoverage = 6u;
+SORA_CONSTANT u32 kDimSurfaceTime = 5u;  // these three once per frame, not per sample
+SORA_CONSTANT u32 kDimDither = 6u;
+SORA_CONSTANT u32 kDimCoverage = 7u;
 
-static Sample2 screen_sample(constant FastParams& f, metal::uint2 g, u32 sample, u32 dimension) {
-    return sample_2d_screen(f.seed, morton_code(g.x, g.y), sample, dimension);
+static u32 parity_of(metal::uint2 g) { return (g.x + g.y) & 1u; }
+static u32 pack_sample(ChainSample s) { return s.index << 1 | s.chain; }
+static ChainSample unpack_sample(u32 bits) {
+    ChainSample s;
+    s.chain = bits & 1u;
+    s.index = bits >> 1;
+    return s;
+}
+static ChainSample regular_sample(constant FastParams& f, metal::uint2 g, u32 k) {
+    return regular_sample(f.first_sample + k, parity_of(g));
+}
+static Sample2 screen_sample(constant FastParams& f, metal::uint2 g, ChainSample s, u32 dimension) {
+    return sample_2d_chain(f.seed, g.x, g.y, s, f.spp, dimension);
+}
+static Sample2 frame_sample(constant FastParams& f, metal::uint2 g, u32 dimension) {
+    return sample_2d_screen(f.seed, morton_code(g.x, g.y), f.frame, dimension * 4u);
 }
 
 // Later decisions scatter over the scene, where neighbouring pixels no longer have much in common.
@@ -25,14 +40,22 @@ static Sample2 path_sample(u32 key, u32 dimension) {
     return r;
 }
 
-// --- Rays -----------------------------------------------------------------------------------------
+// --- Half precision -------------------------------------------------------------------------------
 
-struct RayHit {
-    float distance;
-    u32 instance;  // kNoHit on a miss
-    u32 primitive;
-    float b1, b2;
-};
+// Half precision ends at 65504. What a single wild sample exceeds of that is lost; NaN and infinity stay
+// what they are, so that they can be counted.
+static metal::float3 below_half_max(metal::float3 v) {
+    return metal::select(v, metal::float3(65504.0f), v > 65504.0f && as_type<metal::uint3>(v) != 0x7f800000u);
+}
+static metal::half3 to_half(Vec3 v, float scale) {
+    return metal::half3(below_half_max(metal::float3(v.x, v.y, v.z) * scale));
+}
+static half to_half(float v) { return half(below_half_max(metal::float3(v)).x); }
+static Vec3 from_half(metal::half3 v, float scale) {
+    return vec3(float(v.x) * scale, float(v.y) * scale, float(v.z) * scale);
+}
+
+// --- Rays -----------------------------------------------------------------------------------------
 
 static RayHit trace_closest(Tlas tlas, Vec3 origin, Vec3 direction, float t) {
     const auto h = make_intersector(false).intersect(make_ray(origin, direction, 1e30f), tlas, 0xffu SORA_AT_TIME(t));
@@ -112,23 +135,89 @@ static float light_pdf_of_hit(constant FastBindings& r, Surface s, RayHit hit) {
     return area_to_solid_angle(pick * 2.0f / s.double_area, hit.distance * hit.distance, s.cos_front);
 }
 
+static bool scatters(Material m) { return m.metallic > 0.0f || m.specular > 0.0f || !is_black(m.base_color); }
+
+// The surface at the centre of a pixel, unpacked. All pixels of one instance share its material.
+static Material material_of(constant FastBindings& r, SurfacePoint s) {
+    return r.materials[r.instances[s.instance & ~kSeenFromFront].material];
+}
+// Position of a surface point that a pixel centre shows, relative to the camera.
+static Vec3 view_position(CameraBasis c, constant FastParams& f, metal::int2 g, float depth) {
+    const float u = 2.0f * (float(g.x) + 0.5f) / float(f.width) - 1.0f;
+    const float v = 1.0f - 2.0f * (float(g.y) + 0.5f) / float(f.height);
+    return (c.forward + c.right * u + c.up * v) * depth;
+}
+static ShadingPoint stored_point(CameraBasis c, constant FastParams& f, metal::uint2 g, SurfacePoint s, Material m) {
+    const Vec3 view = view_position(c, f, metal::int2(g), s.depth);
+    return shading_point(c.position + view, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
+                         normalize(-view), m);
+}
+
+// Does `other`, seen at q, show the surface that is known as `s` at p? `instance` is what the other
+// surface should be called, which differs between frames.
+static bool same_surface(Vec3 p, SurfacePoint s, float depth, Vec3 q, SurfacePoint other, u32 instance) {
+    if (other.depth <= 0.0f || other.instance != instance) return false;
+    return on_same_plane(p, unpack_normal(s.geometric_normal), q, depth, 0.01f) &&
+           dot(unpack_normal(s.shading_normal), unpack_normal(other.shading_normal)) > 0.9f;
+}
+
+// The four pixels around a film position and their weights in a bilinear interpolation.
+struct Footprint {
+    int x0, y0;
+    float fx, fy;
+};
+static Footprint footprint(float x, float y) {
+    Footprint p;
+    p.x0 = int(f_floor(x - 0.5f));
+    p.y0 = int(f_floor(y - 0.5f));
+    p.fx = x - 0.5f - float(p.x0);
+    p.fy = y - 0.5f - float(p.y0);
+    return p;
+}
+static metal::int2 tap(Footprint p, u32 k) { return metal::int2(p.x0 + int(k & 1u), p.y0 + int(k >> 1)); }
+static float tap_weight(Footprint p, u32 k) {
+    return ((k & 1u) != 0u ? p.fx : 1.0f - p.fx) * ((k >> 1) != 0u ? p.fy : 1.0f - p.fy);
+}
+// Those of them that show the surface which is at `old` in the previous frame, one bit each.
+static u32 matching_taps(constant FastParams& f, constant FastBindings& r, float x, float y, Vec3 old, float depth,
+                         SurfacePoint s, u32 instance) {
+    const Footprint p = footprint(x, y);
+    float total = 0.0f;
+    u32 taps = 0u;
+    for (u32 k = 0; k < 4u; ++k) {
+        const metal::int2 q = tap(p, k);
+        if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+        const SurfacePoint other = r.previous_surfaces[u32(q.y) * f.width + u32(q.x)];
+        const Vec3 at = f.previous_camera.position + view_position(f.previous_camera, f, q, other.depth);
+        if (!same_surface(old, s, depth, at, other, instance)) continue;
+        taps |= 1u << k;
+        total += tap_weight(p, k);
+    }
+    return total > 1e-3f ? taps : 0u;
+}
+// The one with the largest weight among `taps`, which are not empty.
+static u32 nearest_tap(constant FastParams& f, float x, float y, u32 taps) {
+    const Footprint p = footprint(x, y);
+    float best = -1.0f;
+    u32 pixel = 0u;
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((taps & (1u << k)) == 0u || tap_weight(p, k) <= best) continue;
+        best = tap_weight(p, k);
+        pixel = u32(tap(p, k).y) * f.width + u32(tap(p, k).x);
+    }
+    return pixel;
+}
+
 // Time of one path. On a surface that stands still every sample has its own, so that the noise of
 // moving shadows differs between the chains; on a moving one it is the time of the primary hit.
-static float path_time(constant FastParams& f, constant FastBindings& r, metal::uint2 g, u32 pixel, u32 sample) {
+static float path_time(constant FastParams& f, constant FastBindings& r, metal::uint2 g, ChainSample s) {
 #if SORA_MOTION
-    const float t = r.motion[pixel].shutter_t;
-    return t == kAnyTime ? screen_sample(f, g, sample, kDimShutter).x : t;
+    const float t = r.tracks[g.y * f.width + g.x].shutter_t;
+    return t == kAnyTime ? screen_sample(f, g, s, kDimShutter).x : t;
 #else
     return 0.0f;
 #endif
 }
-
-static ShadingPoint stored_point(constant FastBindings& r, SurfacePosition p, SurfaceIdentity id, Vec3 eye) {
-    return shading_point(p.position, unpack_normal(id.geometric_normal), unpack_normal(id.shading_normal),
-                         normalize(eye - p.position), r.materials[id.material & ~kSeenFromFront]);
-}
-
-static bool scatters(Material m) { return m.metallic > 0.0f || m.specular > 0.0f || !is_black(m.base_color); }
 
 // --- Lights ---------------------------------------------------------------------------------------
 
@@ -139,7 +228,7 @@ static LightTriangle light_at(constant FastBindings& r, u32 index, float t) {
     l.v0 = l.v0 + m.v0 * t;
     l.edge1 = l.edge1 + m.edge1 * t;
     l.edge2 = l.edge2 + m.edge2 * t;
-    l.area = 0.5f * length(cross(l.edge1, l.edge2));
+    l.area_normal = triangle_area_normal(l.edge1, l.edge2);
 #endif
     return l;
 }
@@ -147,41 +236,35 @@ static LightTriangle light_at(constant FastBindings& r, u32 index, float t) {
 struct LightChoice {
     u32 light;  // kNoLight when no candidate contributes
     float b1, b2;
+    float target;
     float weight;  // W
-    Vec3 emission;
-    LightContribution value;
 };
 
 // Resampled importance sampling: draws `count` candidates by power, stratified over the alias table,
 // and keeps one with probability proportional to its unshadowed contribution at x.
 static LightChoice choose_light(constant FastParams& f, constant FastBindings& r, ShadingPoint x, u32 count,
-                                Sample2 pick, Sample2 point, float t) {
+                                float share, Sample2 pick, Sample2 point, float t) {
     LightChoice best;
     best.light = kNoLight;
-    best.b1 = best.b2 = best.weight = 0.0f;
-    best.emission = vec3(0.0f);
-    best.value.target = 0.0f;
+    best.b1 = best.b2 = best.target = best.weight = 0.0f;
     if (f.light_count == 0) return best;
     Selection s = begin_selection(pick.y);
+    const TargetPoint at = target_point(x);
     for (u32 i = 0; i < count; ++i) {
         const LightSlot slot = light_slot((float(i) + pick.x) / float(count), f.light_count);
-        u32 index = slot.index;
-        LightTriangle l = light_at(r, index, t);
-        if (slot.fraction >= l.alias_threshold) {
-            index = l.alias;
-            l = light_at(r, index, t);
-        }
+        const AliasEntry entry = r.light_table[slot.index];
+        const u32 index = slot.fraction < entry.threshold ? slot.index : entry.alias;
+        const LightTriangle l = light_at(r, index, t);
         const Sample2 b = sample_triangle(rotate_r2(point, i));
-        const LightContribution c = light_contribution(x, l, b.x, b.y, kLightShare);
-        s = select(s, c.target / (l.pick_pdf * float(count)));
+        const float target = light_target(at, l, b.x, b.y, share);
+        s = select(s, target / (l.pick_pdf * float(count)));
         if (s.taken) {
             best.light = index;
             best.b1 = b.x;
             best.b2 = b.y;
-            best.emission = l.emission;
-            best.value = c;
+            best.target = target;
         }
     }
-    best.weight = contribution_weight(s.sum, best.value.target);
+    best.weight = contribution_weight(s.sum, best.target);
     return best;
 }

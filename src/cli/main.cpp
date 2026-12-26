@@ -1,7 +1,9 @@
 // sora-cli: headless front end. Exit codes: 0 success, 1 runtime failure, 2 usage error,
 // 3 rendered but the result contains NaN / Inf samples or inconsistent ray times.
+#include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -25,11 +27,12 @@ constexpr const char* kUsage = R"(usage: sora-cli --scene <name> [options]
   --backend <metal|cpu>        default: metal
   --mode <pt|fast>             pt: unbiased path tracing, the default. fast: light samples reused
                                across frames and pixels, adaptive sampling and a denoiser; meant
-                               for 2 to 4 spp, needs metal and at least 2 spp
+                               for 1 to 4 spp, needs metal
   --restir <on|off>            fast mode: reuse of light samples, default: on
   --denoise <on|off>           fast mode: denoiser, history and extra samples, default: on
   --width <px> --height <px>   default: 1280 x 720
-  --spp <n>                    samples per pixel, default: 16
+  --spp <n>                    samples per pixel, default: 16, or 1 with --mode fast, which takes
+                               at most 1024
   --max-bounces <n>            scattering events per path, default: 8
   --out <file.png|file.qoi>    AgX tone-mapped image; QOI is lossless too and much faster to write
   --out-qoi <file>             the same image as QOI, whatever the file is called
@@ -37,12 +40,16 @@ constexpr const char* kUsage = R"(usage: sora-cli --scene <name> [options]
   --lut <file.cube>            look of --out and --out-qoi: 3D LUT for display-encoded colours
   --grain <strength>           look of --out and --out-qoi: film grain, 0 (default) to 1
   --seed <n>                   sampler seed, default: 1
-  --frame <k>                  frame k of the 8-frame camera track (uses seed + k)
+  --frame <k>                  frame k of the camera track (uses seed + k)
   --frames <n>                 frames 0..n-1 of the track in one process; output names get _0000
+  --frame-range <start>:<n>    n frames from `start` on, numbered likewise: part of a long sequence
+  --warmup <n>                 fast mode: renders up to n frames before the first one, but does not
+                               write them; a part of a sequence needs them to begin with a history
   --export-scene-json <file>   scene, materials and the whole camera track; renders nothing
                                unless an image or diagnostics output is also requested
   --diagnostics-json <file>    machine-readable statistics
-  --profile <on|off>           pt mode: time every stage, which costs some speed; default: off
+  --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
+                               default: off
   --shot-json <file>           camera, exposure_ev, spp, max_bounces, seed, time; wins over the flags
 )";
 
@@ -50,9 +57,16 @@ struct UsageError {
     std::string message;
 };
 
+struct FrameRange {
+    std::uint32_t first, count;
+};
+
 struct Options {
     std::string scene, backend = "metal", out, out_qoi, out_hdr, lut, diagnostics, shot, export_scene;
     std::optional<std::uint32_t> frame, frames;
+    std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
+    std::uint32_t warmup = 0;
+    std::optional<std::uint32_t> spp;
     std::optional<bool> restir, denoise;
     sora::hal::RenderConfig config;
 };
@@ -63,6 +77,13 @@ std::uint32_t parse_count(std::string_view flag, std::string_view text) {
     if (error != std::errc{} || end != text.data() + text.size())
         throw UsageError{std::string(flag) + " expects a non-negative integer, got '" + std::string(text) + "'"};
     return value;
+}
+
+FrameRange parse_range(std::string_view flag, std::string_view text) {
+    const auto colon = text.find(':');
+    if (colon == std::string_view::npos)
+        throw UsageError{std::string(flag) + " expects <start>:<count>, got '" + std::string(text) + "'"};
+    return {parse_count(flag, text.substr(0, colon)), parse_count(flag, text.substr(colon + 1))};
 }
 
 float parse_strength(std::string_view flag, const char* text) {
@@ -99,7 +120,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--backend") o.backend = value;
         else if (flag == "--width") o.config.width = parse_count(flag, value);
         else if (flag == "--height") o.config.height = parse_count(flag, value);
-        else if (flag == "--spp") o.config.spp = parse_count(flag, value);
+        else if (flag == "--spp") o.spp = parse_count(flag, value);
         else if (flag == "--max-bounces") o.config.max_bounces = parse_count(flag, value);
         else if (flag == "--out") o.out = value;
         else if (flag == "--out-qoi") o.out_qoi = value;
@@ -112,6 +133,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--seed") o.config.seed = parse_count(flag, value);
         else if (flag == "--frame") o.frame = parse_count(flag, value);
         else if (flag == "--frames") o.frames = parse_count(flag, value);
+        else if (flag == "--frame-range") o.range = parse_range(flag, value);
+        else if (flag == "--warmup") o.warmup = parse_count(flag, value);
         else if (flag == "--export-scene-json") o.export_scene = value;
         else if (flag == "--mode") o.config.mode = parse_mode(value);
         else if (flag == "--restir") o.restir = parse_switch(flag, value);
@@ -121,12 +144,15 @@ Options parse(int argc, char** argv) {
     if (o.scene.empty()) throw UsageError{"--scene is required"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
+    o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
-    if (o.frame && o.frames) throw UsageError{"--frame and --frames are exclusive"};
-    if (o.frame && *o.frame >= sora::scene::kTrackFrames) throw UsageError{"--frame must be below 8"};
-    if (o.frames && (*o.frames == 0 || *o.frames > sora::scene::kTrackFrames))
-        throw UsageError{"--frames must be in [1, 8]"};
+    if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)
+        throw UsageError{"--frame, --frames and --frame-range are exclusive"};
+    if (o.frames) o.range = FrameRange{0, *o.frames};
+    if (o.range && o.range->count == 0) throw UsageError{"a sequence needs at least one frame"};
+    if (o.range && o.range->count > UINT32_MAX - o.range->first) throw UsageError{"frame numbers must fit in 32 bits"};
+    if (o.warmup > 0 && o.config.mode != sora::hal::RenderMode::kFast) throw UsageError{"--warmup needs --mode fast"};
     return o;
 }
 
@@ -141,7 +167,7 @@ std::string numbered(const std::string& path, std::uint32_t frame) {
 }
 
 sora::io::FrameWriter::Files output_files(const Options& o, std::uint32_t frame) {
-    const auto name = [&](const std::string& path) { return path.empty() || !o.frames ? path : numbered(path, frame); };
+    const auto name = [&](const std::string& path) { return path.empty() || !o.range ? path : numbered(path, frame); };
     sora::io::FrameWriter::Files files{name(o.out), name(o.out_qoi), name(o.out_hdr)};
     if (std::filesystem::path(o.out).extension() == ".qoi") {
         files.qoi = files.png;
@@ -149,6 +175,10 @@ sora::io::FrameWriter::Files output_files(const Options& o, std::uint32_t frame)
         if (!o.out_qoi.empty()) throw UsageError{"--out and --out-qoi both ask for a QOI file"};
     }
     return files;
+}
+
+std::uint64_t invalid_samples(const sora::hal::RenderStats& s) {
+    return s.nan_count + s.inf_count + s.time_mismatch_count;
 }
 
 std::string json_list(const std::vector<double>& values) {
@@ -197,6 +227,7 @@ int run(Options o) {
     };
     std::vector<Frame> frames;
     std::vector<double> frame_ms;
+    std::uint64_t hidden_invalid = 0;
     sora::io::RunInfo info;
     info.scene = o.scene;
 
@@ -210,46 +241,55 @@ int run(Options o) {
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = ms_since(start);  // charged to the first frame only
 
-    const std::uint32_t first = o.frame.value_or(0);
-    const std::uint32_t count = o.frames.value_or(1);
+    const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
+    const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
     const auto sequence_start = Clock::now();
     sora::io::FrameWriter writer;
-    for (std::uint32_t k = first; k < first + count; ++k) {
-        const bool tracked = o.frame || o.frames;
+    for (std::uint32_t k = begin; k < range.first + range.count; ++k) {
+        const bool tracked = o.frame || o.range;
         info.config = o.config;
         if (tracked) info.config.seed = o.config.seed + k;  // fresh noise every frame, as in an animation
-        info.config.continues = k > first;
+        info.config.continues = k > begin;
+        info.config.hidden = k < range.first;
         sora::hal::RenderOutput output = writer.acquire();
 
         const auto frame_start = Clock::now();
         delta.set_camera(tracked ? sora::scene::track_camera(base, k) : base);
         info.frame_upload = backend->upload_snapshot(program.session.commit(delta));
         backend->render(info.config, output);
-        frame_ms.push_back(ms_since(frame_start));
+        const double elapsed_ms = ms_since(frame_start);
         delta = {};
+        if (info.config.hidden) {
+            hidden_invalid += invalid_samples(output.stats);
+            info.warmup_ms += elapsed_ms;
+            startup_ms += elapsed_ms;
+            continue;
+        }
 
-        info.total_ms = startup_ms + frame_ms.back();
+        frame_ms.push_back(elapsed_ms);
+        info.total_ms = startup_ms + elapsed_ms;
         frames.push_back({info, output.stats});
         info.initial_upload = {};
-        info.setup_ms = startup_ms = 0.0;
+        info.setup_ms = info.warmup_ms = startup_ms = 0.0;
         writer.submit(std::move(output), output_files(o, k));
     }
     const std::vector<double> io_ms = writer.finish();
     const double sequence_ms = ms_since(sequence_start);
 
-    std::uint64_t invalid = 0;
+    std::uint64_t invalid = hidden_invalid;
     std::string frame_json;
     for (std::size_t i = 0; i < frames.size(); ++i) {
-        const auto& s = frames[i].stats;
-        invalid += s.nan_count + s.inf_count + s.time_mismatch_count;
+        invalid += invalid_samples(frames[i].stats);
         frames[i].info.io_ms = io_ms[i];
-        frame_json += (i > 0 ? "," : "") + sora::io::diagnostics_json(frames[i].info, s);
+        frame_json += (i > 0 ? "," : "") + sora::io::diagnostics_json(frames[i].info, frames[i].stats);
     }
     // One frame keeps the plain diagnostics document; a sequence wraps them with per-frame times.
     // frame_ms is camera upload + render. Files are written meanwhile, so io_ms is not part of it, and
-    // sequence_ms, which covers everything from the first frame to the last file, may be below the sum.
-    const std::string json = o.frames
-                                 ? "{\n\"frame_ms\": " + json_list(frame_ms) + ",\n\"io_ms\": " + json_list(io_ms) +
+    // sequence_ms, which covers everything from the first frame, hidden or not, to the last file, may be
+    // below the sum.
+    const std::string json = o.range
+                                 ? "{\n\"first_frame\": " + std::to_string(range.first) + ",\n\"frame_ms\": " +
+                                       json_list(frame_ms) + ",\n\"io_ms\": " + json_list(io_ms) +
                                        ",\n\"sequence_ms\": " + std::to_string(sequence_ms) + ",\n\"frames\": [\n" +
                                        frame_json + "]\n}\n"
                                  : frame_json;

@@ -360,7 +360,7 @@ private:
             radiance_[s.path_id] = radiance_[s.path_id] + s.radiance;
     }
 
-    void accumulate(const WaveParams& w, std::uint32_t local_pixel, std::vector<Vec3>& film) {
+    void accumulate(const WaveParams& w, std::uint32_t local_pixel, PixelArray<Vec3>& film) {
         Vec3 sum = vec3(0.0f);
         for (std::uint32_t s = 0; s < w.sample_count; ++s) {
             const Vec3 c = radiance_[local_pixel * w.sample_count + s];

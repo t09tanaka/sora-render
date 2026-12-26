@@ -52,7 +52,7 @@ std::uint32_t get_be32(const std::uint8_t* p) {
 }  // namespace
 
 std::vector<std::uint8_t> encode_qoi(std::uint32_t width, std::uint32_t height,
-                                     const std::vector<std::uint8_t>& rgba8) {
+                                     std::span<const std::uint8_t> rgba8) {
     if (width == 0 || height == 0) throw std::invalid_argument("qoi: zero dimension");
     const std::uint64_t count = std::uint64_t(width) * height;
     if (rgba8.size() != count * 4) throw std::invalid_argument("qoi: pixel buffer does not match width * height * 4");
@@ -221,7 +221,7 @@ QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes) {
 }
 
 void write_qoi(const std::string& path, std::uint32_t width, std::uint32_t height,
-               const std::vector<std::uint8_t>& rgba8) {
+               std::span<const std::uint8_t> rgba8) {
     const std::vector<std::uint8_t> bytes = encode_qoi(width, height, rgba8);
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);

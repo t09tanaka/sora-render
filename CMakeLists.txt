@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(sora-render VERSION 0.2.0 LANGUAGES CXX)
+project(sora-render VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT APPLE)
-  message(FATAL_ERROR "sora-render v0.2 builds on macOS only (Metal, ImageIO)")
+  message(FATAL_ERROR "sora-render builds on macOS only (Metal, ImageIO)")
 endif()
 enable_language(OBJCXX)
 
@@ -29,24 +29,41 @@ set(shared_headers  # dependency order
   include/sora/shared/film.h
   src/hal/metal/metal_types.h)
 
-# Flattens the given files, in order, into ${CMAKE_CURRENT_BINARY_DIR}/generated/<name>_source.h.
-function(embed_shader name variable)
+# Shaders are compiled when the program starts, which needs no extra download. The system keeps the result, so
+# only the first start on a machine takes noticeably longer. This option compiles them ahead of time instead.
+option(SORA_PRECOMPILE_SHADERS "Compile the shaders at build time; needs the offline Metal toolchain" OFF)
+if(SORA_PRECOMPILE_SHADERS)
+  execute_process(COMMAND xcrun metal --version RESULT_VARIABLE no_metal_toolchain OUTPUT_QUIET ERROR_QUIET)
+  if(no_metal_toolchain)
+    message(FATAL_ERROR "SORA_PRECOMPILE_SHADERS needs the offline Metal toolchain: "
+                        "run 'xcodebuild -downloadComponent MetalToolchain', or leave the option off")
+  endif()
+endif()
+
+# Flattens the given files, in order, into ${CMAKE_CURRENT_BINARY_DIR}/generated/<name>_shader.h. `math` is
+# strict or relaxed and matters only for shaders that are compiled now.
+function(embed_shader name variable math)
   list(TRANSFORM ARGN PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
   list(JOIN ARGN "|" sources)
-  set(header ${CMAKE_CURRENT_BINARY_DIR}/generated/${name}_source.h)
+  set(header ${CMAKE_CURRENT_BINARY_DIR}/generated/${name}_shader.h)
   add_custom_command(
     OUTPUT ${header}
     COMMAND ${CMAKE_COMMAND} -DOUTPUT=${header} -DVARIABLE=${variable} "-DSOURCES=${sources}"
+            -DPRECOMPILE=${SORA_PRECOMPILE_SHADERS} -DMATH=${math}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedShader.cmake
     DEPENDS ${ARGN} cmake/EmbedShader.cmake
     VERBATIM)
   set(embedded_shaders ${embedded_shaders} ${header} PARENT_SCOPE)
 endfunction()
-embed_shader(present kPresentSource ${shared_headers} src/hal/metal/present.metal)
-embed_shader(wavefront kWavefrontSource ${shared_headers} src/hal/metal/gpu_common.metal src/hal/metal/wavefront.metal)
-embed_shader(fast kFastSource ${shared_headers} src/hal/metal/gpu_common.metal
+embed_shader(present kPresentShader strict ${shared_headers} src/hal/metal/present.metal)
+embed_shader(wavefront kWavefrontShader strict ${shared_headers}
+  src/hal/metal/gpu_common.metal
+  src/hal/metal/wavefront.metal)
+embed_shader(fast kFastShader relaxed ${shared_headers}
+  src/hal/metal/gpu_common.metal
   include/sora/shared/restir.h
   include/sora/shared/filter.h
+  include/sora/shared/coverage.h
   src/hal/metal/fast_types.h
   src/hal/metal/fast_common.metal
   src/hal/metal/fast_light.metal

@@ -12,7 +12,7 @@
 namespace sora::io {
 
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
-               const std::vector<std::uint8_t>& rgba8) {
+               std::span<const std::uint8_t> rgba8) {
     if (rgba8.size() != std::size_t{width} * height * 4) throw std::invalid_argument("write_png: size mismatch");
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);

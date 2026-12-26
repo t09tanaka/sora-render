@@ -27,13 +27,12 @@ hal::RenderOutput FrameWriter::acquire() {
     std::unique_lock lock(mutex_);
     changed_.wait(lock, [this] { return jobs_.size() < kPending || error_; });
     check();
-    if (spare_.empty()) return {};
-    hal::RenderOutput output = std::move(spare_.back());
-    spare_.pop_back();
-    return output;
+    return {};
 }
 
 void FrameWriter::submit(hal::RenderOutput output, Files files) {
+    if (files.png.empty() && files.qoi.empty()) output.rgba8 = {};
+    if (files.hdr.empty()) output.linear = {};
     {
         const std::lock_guard lock(mutex_);
         jobs_.push_back({std::move(output), std::move(files)});
@@ -68,7 +67,6 @@ void FrameWriter::run() {
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
         lock.lock();
         milliseconds_.push_back(elapsed.count());
-        spare_.push_back(std::move(jobs_.front().output));
         jobs_.pop_front();
         error_ = error;
         changed_.notify_all();

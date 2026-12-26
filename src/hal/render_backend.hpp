@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "core/scene.hpp"
 #include "hal/look.hpp"
+#include "hal/pixel_array.hpp"
 #include "sora/shared/wave_types.h"
 
 namespace sora::hal {
@@ -17,6 +19,9 @@ enum class RenderMode {
     kPathTrace,  // unbiased reference: every pixel is the plain mean of independent paths
     kFast,       // reservoir reuse and a spatiotemporal denoiser on top of a few paths per pixel
 };
+
+// Most samples per pixel of the fast mode. Half precision holds their number in each chain and its mean.
+inline constexpr std::uint32_t kMaxFastSpp = 1024;
 
 struct RenderConfig {
     RenderMode mode = RenderMode::kPathTrace;
@@ -29,12 +34,13 @@ struct RenderConfig {
     float exposure_ev = 0.0f;                    // display only
     Look look;                                   // display only
     std::uint32_t max_wave_rays = kMaxWaveRays;  // batch capacity, at most kMaxWaveRays
-    bool profile = false;                        // measure RenderStats::stage_ms, at some cost in speed
+    bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
     // Fast mode only.
     bool restir = true;      // reuse light samples across frames and pixels
     bool denoise = true;     // off: the plain mean of this frame's samples
     bool continues = false;  // this frame follows the backend's previous one; false forgets all history
+    bool hidden = false;     // nobody will see this frame, it only leaves a history to the next: no images
 };
 
 // What one upload_snapshot() call actually transferred and rebuilt.
@@ -52,20 +58,28 @@ struct StageTimes {
     double raygen = 0, trace = 0, shade = 0, shadow = 0, accumulate = 0, tonemap = 0;
 };
 
+// GPU time of one kernel of the fast mode, summed over its dispatches.
+struct KernelTime {
+    const char* name;
+    double ms;
+};
+
 struct RenderStats {
     double render_ms = 0.0;  // wall clock of render()
     // Its parts. On a GPU these are GPU time, which other programs may be sharing.
-    double trace_ms = 0.0;    // G-buffer and paths; the reference mode does nothing else
-    double restir_ms = 0.0;   // light reservoirs: candidates, reuse, shading and visibility of the result
+    double trace_ms = 0.0;    // G-buffer, direct light and paths; the reference mode does nothing else
+    double restir_ms = 0.0;   // choice of light samples: candidates and reuse. Also the outlines of lights
     double denoise_ms = 0.0;  // filter, and putting albedo and antialiased edges back
     double post_ms = 0.0;     // display transform and look
     std::optional<StageTimes> stage_ms;  // of the reference mode; see RenderConfig::profile
+    std::vector<KernelTime> kernel_ms;   // of the fast mode, likewise
     std::uint64_t samples = 0;  // paths started from the camera; adaptive sampling adds to config.spp
     std::uint64_t path_rays = 0;
     std::uint64_t shadow_rays = 0;
     std::uint32_t waves = 0;
     std::uint64_t peak_gpu_bytes = 0;
-    // Samples whose radiance was NaN / Inf. They are left out of the film but never silently.
+    // Samples whose radiance was NaN / Inf. They are left out of the film but never silently. Pixels of the
+    // finished image that are, which must not happen, count as well.
     std::uint64_t nan_count = 0;
     std::uint64_t inf_count = 0;
     // Shadow rays whose shutter time differs from time[path_id]. Must be zero.
@@ -75,8 +89,8 @@ struct RenderStats {
 
 struct RenderOutput {
     std::uint32_t width = 0, height = 0;
-    std::vector<Vec3> linear;         // scene-referred, row 0 at the top
-    std::vector<std::uint8_t> rgba8;  // AgX, display-encoded
+    PixelArray<Vec3> linear;         // scene-referred, row 0 at the top
+    PixelArray<std::uint8_t> rgba8;  // AgX, display-encoded
     RenderStats stats;
 };
 
@@ -88,7 +102,7 @@ public:
     // Optional: does now what the first render() of the uploaded scene would otherwise have to do, such
     // as compiling shaders.
     virtual void prepare(const RenderConfig&) {}
-    // Reuses the memory of `output`.
+    // Lets go of the images that `output` holds; their memory may be used again.
     virtual void render(const RenderConfig& config, RenderOutput& output) = 0;
 };
 
@@ -103,6 +117,6 @@ void validate(const RenderConfig& config);
 FrameParams make_frame_params(const RenderConfig& config, const scene::SceneState& state, std::uint32_t light_count);
 // Splits the frame into batches of at most config.max_wave_rays paths.
 std::vector<WaveParams> plan_waves(const RenderConfig& config);
-double mean_luminance(const std::vector<Vec3>& linear);
+double mean_luminance(std::span<const Vec3> linear);
 
 }  // namespace sora::hal

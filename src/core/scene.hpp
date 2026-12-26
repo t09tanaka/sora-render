@@ -5,6 +5,7 @@
 // touches vertex data on either side of the backend boundary.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -55,6 +56,7 @@ MaterialDesc make_emitter(Vec3 radiance);
 struct MotionTransform {
     Affine open;
     Affine close;
+    friend bool operator==(const MotionTransform&, const MotionTransform&) = default;
 };
 Affine identity();
 Affine translation(Vec3 t);
@@ -69,6 +71,7 @@ struct Instance {
     Handle<MaterialDesc> material;
     MotionTransform transform = still(identity());
     bool visible = true;
+    friend bool operator==(const Instance&, const Instance&) = default;
 };
 
 struct Camera {
@@ -117,12 +120,16 @@ template <class T>
 struct Slot {
     std::uint32_t generation = 1;
     std::optional<T> value;
+    friend bool operator==(const Slot&, const Slot&) = default;
 };
 
 struct MeshState {
     std::shared_ptr<const Mesh> data;
-    std::uint64_t topology_version = 0;  // unique across meshes and commits
+    // Unique in the whole process, so that a backend that serves one session after another never takes the
+    // mesh of one for that of another.
+    std::uint64_t topology_version = 0;
     std::uint64_t points_version = 0;
+    friend bool operator==(const MeshState&, const MeshState&) = default;
 };
 
 struct SceneState {
@@ -132,6 +139,15 @@ struct SceneState {
     Camera camera;
     Vec3 environment{0, 0, 0};
 };
+
+// Do two states of a session look the same from every camera, however they came about?
+bool same_world(const SceneState& a, const SceneState& b);
+// Does at least every light shine the same? Shadows and reflected light may still differ.
+bool same_lighting(const SceneState& a, const SceneState& b);
+// Can every light sample that `b` may choose also have been chosen in `a`? Only then do weights between samples
+// of both add up to one. True if no material and no shape of a light has changed, and no light moves while the
+// shutter is open, when it is somewhere else for every path.
+bool same_light_samples(const SceneState& a, const SceneState& b);
 
 struct Snapshot {
     std::shared_ptr<const SceneState> state;
@@ -162,8 +178,9 @@ public:
     const Snapshot& current() const { return current_; }
 
 private:
+    static std::atomic<std::uint64_t> next_version_;  // of all sessions; zero means none
+
     Snapshot current_;
-    std::uint64_t next_version_ = 1;
     std::uint32_t reserved_meshes_ = 0, reserved_materials_ = 0, reserved_instances_ = 0;
 };
 
@@ -179,6 +196,7 @@ struct DrawInstance {
     std::uint32_t material;  // slot index
     std::uint32_t first_light;  // index of primitive 0 in DrawList::lights, or kNoLight
     MotionTransform transform;
+    std::uint32_t slot;  // of the instance in the state
 };
 struct DrawList {
     std::vector<DrawInstance> instances;
@@ -186,12 +204,6 @@ struct DrawList {
 };
 DrawList build_draw_list(const SceneState& state);
 
-// Alias table (Vose 1991) over the lights' pick_pdf: a uniform slot, then the slot's own light with
-// probability `threshold`, else its alias. Constant time per draw for any number of lights.
-struct AliasEntry {
-    float threshold;
-    std::uint32_t alias;
-};
 std::vector<AliasEntry> build_alias_table(const std::vector<LightItem>& lights);
 
 }  // namespace sora::scene

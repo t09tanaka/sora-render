@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-foreach(name shared restir film qoi frame_writer furnace statistics parity scene_sync scene_export time fast)
+foreach(name shared restir filter film qoi frame_writer furnace statistics parity scene_sync scene_export time fast fast_changes)
   add_executable(test_${name} test_${name}.cpp)
   target_include_directories(test_${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_${name} PRIVATE sora sora-oracle)
@@ -24,17 +24,21 @@ endif()
 add_test(NAME cli_usage_error COMMAND sora-cli --scene no_such_scene)
 set_tests_properties(cli_usage_error PROPERTIES WILL_FAIL ON)
 
-# The benchmark harness needs numpy and Pillow; it is skipped, loudly, without them. The python3
-# on PATH is the one the documented commands run, so that is the one tested.
+# The Python scripts. The python3 on PATH is the one the documented commands run, so that is the one tested.
+# The benchmark harness needs numpy and Pillow; it is skipped, loudly, without them.
 find_program(SORA_PYTHON python3)
+set(script_tests)
 if(SORA_PYTHON)
+  list(APPEND script_tests distributed_render)
   execute_process(COMMAND ${SORA_PYTHON} -c "import numpy, PIL" RESULT_VARIABLE bench_modules OUTPUT_QUIET ERROR_QUIET)
 endif()
 if(SORA_PYTHON AND bench_modules EQUAL 0)
-  add_test(NAME bench_harness
-    COMMAND ${SORA_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_bench_harness.py)
-  set_tests_properties(bench_harness PROPERTIES RUN_SERIAL ON TIMEOUT 1200
-    ENVIRONMENT "SORA_CLI=$<TARGET_FILE:sora-cli>")
+  list(APPEND script_tests bench_harness)
 else()
   message(WARNING "bench_harness test skipped: python3 with numpy and Pillow not found")
 endif()
+foreach(name ${script_tests})
+  add_test(NAME ${name} COMMAND ${SORA_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_${name}.py)
+  set_tests_properties(${name} PROPERTIES RUN_SERIAL ON TIMEOUT 1200
+    ENVIRONMENT "SORA_CLI=$<TARGET_FILE:sora-cli>")
+endforeach()

@@ -140,6 +140,8 @@ SceneDelta& SceneDelta::set_environment(Vec3 radiance) {
     return *this;
 }
 
+std::atomic<std::uint64_t> SceneSession::next_version_{1};
+
 SceneSession::SceneSession() { current_.state = std::make_shared<const SceneState>(); }
 
 Handle<Mesh> SceneSession::reserve_mesh() { return {reserved_meshes_++, 1}; }
@@ -150,16 +152,15 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
     // Work on a copy (mesh data is shared, not copied) and publish it only if every edit is valid.
     auto next = std::make_shared<SceneState>(*current_.state);
     DirtyBits dirty = DirtyBits::None;
-    std::uint64_t version = next_version_;
 
     for (const auto& op : delta.ops_) {
         std::visit(
             Overloaded{
                 [&](const SceneDelta::SetMesh& e) {
                     validate(*e.value);
+                    const std::uint64_t version = next_version_++;
                     slot_for(next->meshes, e.h.index, e.h.generation, reserved_meshes_, "mesh").value =
                         MeshState{e.value, version, version};
-                    ++version;
                     dirty |= DirtyBits::Topology | DirtyBits::Points;
                 },
                 [&](const SceneDelta::SetMaterial& e) {
@@ -182,7 +183,7 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     mesh->normals = e.normals;
                     validate(*mesh);
                     m.data = std::move(mesh);
-                    m.points_version = version++;
+                    m.points_version = next_version_++;
                     dirty |= DirtyBits::Points;
                 },
                 [&](const SceneDelta::SetTransform& e) {
@@ -218,18 +219,57 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                 "material used by an instance");
     }
 
-    next_version_ = version;
     current_ = {std::move(next), current_.revision + 1, dirty, current_.state};
     return current_;
+}
+
+bool same_world(const SceneState& a, const SceneState& b) {
+    return &a == &b || (a.environment == b.environment && a.meshes == b.meshes && a.materials == b.materials &&
+                        a.instances == b.instances);
+}
+
+bool same_lighting(const SceneState& a, const SceneState& b) {
+    if (!(a.environment == b.environment)) return false;
+    const auto emission = [](const SceneState& s, std::size_t slot) {
+        const bool drawn = slot < s.instances.size() && s.instances[slot].value && s.instances[slot].value->visible;
+        return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
+    };
+    for (std::size_t slot = 0; slot < std::max(a.instances.size(), b.instances.size()); ++slot) {
+        const Vec3 light = emission(a, slot);
+        if (!(light == emission(b, slot))) return false;
+        if (is_black(light)) continue;
+        const Instance &x = *a.instances[slot].value, &y = *b.instances[slot].value;
+        if (!(x.transform == y.transform && a.meshes[x.mesh.index].value == b.meshes[y.mesh.index].value)) return false;
+    }
+    return true;
+}
+
+bool same_light_samples(const SceneState& a, const SceneState& b) {
+    if (&a != &b && a.materials != b.materials) return false;
+    const auto light = [](const SceneState& s, std::size_t slot) -> const Instance* {
+        if (slot >= s.instances.size() || !s.instances[slot].value || !s.instances[slot].value->visible) return nullptr;
+        const Instance& in = *s.instances[slot].value;
+        return is_black(s.materials[in.material.index].value->emission) ? nullptr : &in;
+    };
+    for (std::size_t slot = 0; slot < std::max(a.instances.size(), b.instances.size()); ++slot) {
+        const Instance *x = light(a, slot), *y = light(b, slot);
+        if (!x && !y) continue;
+        if (!x || !y || x->material != y->material || !(x->transform == y->transform) ||
+            !(y->transform.open == y->transform.close) ||
+            !(a.meshes[x->mesh.index].value == b.meshes[y->mesh.index].value))
+            return false;
+    }
+    return true;
 }
 
 DrawList build_draw_list(const SceneState& state) {
     DrawList list;
     std::vector<double> weights;
-    for (const auto& slot : state.instances) {
+    for (std::uint32_t index = 0; index < state.instances.size(); ++index) {
+        const auto& slot = state.instances[index];
         if (!slot.value || !slot.value->visible) continue;
         const Instance& in = *slot.value;
-        DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform};
+        DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index};
         const Vec3 emission = state.materials[in.material.index].value->emission;
         if (!is_black(emission)) {
             const Mesh& mesh = *state.meshes[in.mesh.index].value->data;

@@ -67,6 +67,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s) {
             .add("shadow", s.stage_ms->shadow)
             .add("accumulate", s.stage_ms->accumulate)
             .add("tonemap", s.stage_ms->tonemap);
+    for (const hal::KernelTime& k : s.kernel_ms) stages.add(k.name, k.ms);
     JsonObject root(0);
     root.add_string("backend", info.backend)
         .add_string("scene", info.scene)
@@ -80,6 +81,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s) {
         .add("seed", info.config.seed)
         .add("total_ms", info.total_ms)
         .add("setup_ms", info.setup_ms)
+        .add("warmup_ms", info.warmup_ms)
         .add("render_ms", s.render_ms)
         .add("sync_ms", sync_ms)
         .add("trace_ms", s.trace_ms)

@@ -1,6 +1,7 @@
 // The fast mode on the GPU: unbiased before the filter, true to the energy after it, free of ghosts when
 // the scene changes, repeatable, and without any influence on the reference mode.
 #include <cstring>
+#include <numeric>
 
 #include "test_util.hpp"
 
@@ -79,7 +80,9 @@ struct FloorScene {
 };
 
 // Without the filter every pixel is an unbiased estimate of its light, no matter what is reused from
-// other pixels and frames, and even if the lights are no longer what they were in those frames.
+// other pixels and frames, and even if the lights are no longer what they were in those frames. With one
+// sample per frame, reservoirs of the chain that has its turn come from two frames ago at the same pixel but
+// from the last one next to it.
 void agrees_with_the_reference() {
     constexpr int kWidth = 96, kHeight = 54, kReplicates = 24;
     for (bool lights_change : {false, true}) {
@@ -87,22 +90,27 @@ void agrees_with_the_reference() {
         auto fast = hal::make_metal_backend(), pt = hal::make_metal_backend();
         const std::array<float, 3> before = {1, 1, 1},
                                    now = lights_change ? std::array<float, 3>{0.3f, 3, 0.8f} : before;
-        const auto a = test::replicate(kReplicates, [&](int i) {
-            auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, 4);
-            config.denoise = false;
-            hal::RenderOutput out;
-            for (int k = 0; k < 4; ++k) {
-                fast->upload_snapshot(floor.at(k, k < 3 ? before : now));
-                config.seed = 1000 + 10 * static_cast<std::uint32_t>(i) + static_cast<std::uint32_t>(k);
-                config.continues = k > 0;
-                fast->render(config, out);
-            }
-            return test::to_image(out);
-        });
         pt->upload_snapshot(floor.at(3, now));
-        const auto b =
+        const auto expected =
             test::replicate_backend(*pt, settings(kWidth, kHeight, hal::RenderMode::kPathTrace, 128), kReplicates, 1);
-        test::compare(lights_change ? "floor, lights change in the last frame" : "floor", kWidth, kHeight, a, b);
+        for (std::uint32_t spp : {1u, 4u}) {
+            const auto image = test::replicate(kReplicates * 4 / static_cast<int>(spp), [&](int i) {
+                auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, spp);
+                config.denoise = false;
+                hal::RenderOutput out;
+                for (int k = 0; k < 4; ++k) {
+                    fast->upload_snapshot(floor.at(k, k < 3 ? before : now));
+                    config.seed = 1000 + 10 * static_cast<std::uint32_t>(i) + static_cast<std::uint32_t>(k);
+                    config.continues = k > 0;
+                    fast->render(config, out);
+                }
+                CHECK(out.stats.samples == std::uint64_t{kWidth} * kHeight * spp);
+                return test::to_image(out);
+            });
+            test::compare("floor, " + std::to_string(spp) + " spp" +
+                              (lights_change ? ", lights change in the last frame" : ""),
+                          kWidth, kHeight, image, expected);
+        }
     }
 }
 
@@ -135,30 +143,34 @@ void filter_keeps_the_energy() {
         hal::RenderOutput reference;
         backend->render(settings(kWidth, kHeight, hal::RenderMode::kPathTrace, 512), reference);
         const auto expected = test::to_image(reference);
-        const auto frames = sequence(*backend, settings(kWidth, kHeight, hal::RenderMode::kFast, 2), 6);
-        test::Image mean(expected.size(), 0.0);
-        for (std::size_t k = 1; k < frames.size(); ++k) {
-            const auto image = test::to_image(frames[k]);
-            for (std::size_t i = 0; i < mean.size(); ++i) mean[i] += image[i] / static_cast<double>(frames.size() - 1);
-            const double spp = static_cast<double>(frames[k].stats.samples) / (kWidth * kHeight);
-            CHECK(spp >= 2 && spp <= 3.51);
+        for (std::uint32_t spp : {1u, 2u}) {
+            const auto frames = sequence(*backend, settings(kWidth, kHeight, hal::RenderMode::kFast, spp), 6);
+            test::Image mean(expected.size(), 0.0);
+            for (std::size_t k = 1; k < frames.size(); ++k) {
+                const auto image = test::to_image(frames[k]);
+                for (std::size_t i = 0; i < mean.size(); ++i)
+                    mean[i] += image[i] / static_cast<double>(frames.size() - 1);
+                const double taken = static_cast<double>(frames[k].stats.samples) / (kWidth * kHeight);
+                CHECK(taken >= spp && taken <= spp + 0.51);
+            }
+            const double level = test::region_mean(kWidth, 0, kWidth, 0, kHeight, 3)(expected);
+            double worst = 0, worst_tile = 0;
+            for (int c = 0; c < 3; ++c) {
+                const auto whole = test::region_mean(kWidth, 0, kWidth, 0, kHeight, c);
+                const double least = std::max(whole(expected), 0.1 * level);
+                worst = std::max(worst, std::abs(whole(mean) - whole(expected)) / least);
+                for (int ty = 0; ty < 6; ++ty)
+                    for (int tx = 0; tx < 8; ++tx) {
+                        const auto tile = test::region_mean(kWidth, tx * 40, tx * 40 + 40, ty * 30, ty * 30 + 30, c);
+                        const double error = std::abs(tile(mean) - tile(expected));
+                        worst_tile = std::max(worst_tile, error / (tile(expected) + 0.1 * level));
+                    }
+            }
+            std::printf("%-14s energy after the filter at %u spp: image %.3f%%  worst tile %.2f%%\n", scene, spp,
+                        100 * worst, 100 * worst_tile);
+            CHECK(worst < 0.01);
+            CHECK(worst_tile < 0.05);
         }
-        const double level = test::region_mean(kWidth, 0, kWidth, 0, kHeight, 3)(expected);
-        double worst = 0, worst_tile = 0;
-        for (int c = 0; c < 3; ++c) {
-            const auto whole = test::region_mean(kWidth, 0, kWidth, 0, kHeight, c);
-            worst = std::max(worst, std::abs(whole(mean) - whole(expected)) / std::max(whole(expected), 0.1 * level));
-            for (int ty = 0; ty < 6; ++ty)
-                for (int tx = 0; tx < 8; ++tx) {
-                    const auto tile = test::region_mean(kWidth, tx * 40, tx * 40 + 40, ty * 30, ty * 30 + 30, c);
-                    worst_tile =
-                        std::max(worst_tile, std::abs(tile(mean) - tile(expected)) / (tile(expected) + 0.1 * level));
-                }
-        }
-        std::printf("%-14s energy after the filter: image %.3f%%  worst tile %.2f%%\n", scene, 100 * worst,
-                    100 * worst_tile);
-        CHECK(worst < 0.01);
-        CHECK(worst_tile < 0.05);
     }
 }
 
@@ -175,36 +187,162 @@ void filter_removes_noise() {
     backend->upload_snapshot(scene::make_builtin_scene("multilight").session.current());
     hal::RenderOutput reference;
     backend->render(settings(320, 180, hal::RenderMode::kPathTrace, 1024), reference);
-    auto config = settings(320, 180, hal::RenderMode::kFast, 2);
-    const double filtered = squared_error(sequence(*backend, config, 6).back(), reference);
-    config.denoise = false;
-    const double raw = squared_error(sequence(*backend, config, 6).back(), reference);
-    std::printf("squared error at 2 spp: %.5f raw, %.5f filtered\n", raw, filtered);
-    CHECK(filtered < raw / 10);
+    for (std::uint32_t spp : {1u, 2u}) {
+        auto config = settings(320, 180, hal::RenderMode::kFast, spp);
+        const double filtered = squared_error(sequence(*backend, config, 6).back(), reference);
+        config.denoise = false;
+        const double raw = squared_error(sequence(*backend, config, 6).back(), reference);
+        std::printf("squared error at %u spp: %.5f raw, %.5f filtered\n", spp, raw, filtered);
+        CHECK(filtered < raw / 10);
+    }
 }
 
-// Lights are seen at full strength and with sharp edges, whatever the filter does around them.
+// With one sample per frame each pixel updates one of its two chains at a time, and its neighbours the other
+// one. If one of them only got the extra samples, the noise of the first frame would never be forgotten where
+// there are none. The noise is what two sequences with different seeds disagree about. It must not get worse
+// either, nor show the checkerboard or the beat of the two frames.
+void chains_take_turns() {
+    constexpr std::uint32_t kWidth = 640, kHeight = 360, kFrames = 240;
+    std::vector<double> noise[2][kFrames];  // [sequence][frame], of the frames that are looked at
+    const auto wanted = [](std::uint32_t k) { return k < 5 || k >= kFrames - 8; };
+    for (std::uint32_t s : {0u, 1u}) {
+        auto backend = hal::make_metal_backend();
+        backend->upload_snapshot(scene::make_builtin_scene("multilight").session.current());
+        auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, 1);
+        for (std::uint32_t k = 0; k < kFrames; ++k) {
+            config.seed = 1 + 1000 * s + k;
+            config.continues = k > 0;
+            hal::RenderOutput out;
+            backend->render(config, out);
+            if (!wanted(k)) continue;
+            for (Vec3 c : out.linear) noise[s][k].push_back(tone(c));
+        }
+    }
+    const auto difference = [&](std::uint32_t k, std::size_t i) { return noise[0][k][i] - noise[1][k][i]; };
+    const auto product = [&](std::uint32_t j, std::uint32_t k) {
+        double sum = 0;
+        for (std::size_t i = 0; i < kWidth * kHeight; ++i) sum += difference(j, i) * difference(k, i);
+        return sum / (2.0 * kWidth * kHeight);
+    };
+    double early = 0, late[2] = {}, remembered = 0, checkerboard = 0;
+    for (std::uint32_t k = 1; k < 5; ++k) early += product(k, k) / 4;
+    for (std::uint32_t k = kFrames - 8; k < kFrames; ++k) {
+        late[k % 2] += product(k, k) / 4;
+        for (std::uint32_t j = 1; j < 5; ++j)
+            remembered += product(j, k) / std::sqrt(product(j, j) * product(k, k)) / 32;
+        double sum = 0, total = 0;
+        for (std::uint32_t i = 0; i < kWidth * kHeight; ++i) {
+            sum += (i % kWidth + i / kWidth) % 2 == 0 ? difference(k, i) : -difference(k, i);
+            total += std::abs(difference(k, i));
+        }
+        checkerboard = std::max(checkerboard, std::abs(sum) / total);
+    }
+    std::printf("one sample per frame: noise %.6f at first, %.6f and %.6f in turn after %u frames, %.0f%% of it known; "
+                "checkerboard %.4f\n", early, late[0], late[1], kFrames, 100 * remembered, checkerboard);
+    CHECK(remembered < 0.1);
+    CHECK(std::max(late[0], late[1]) < 1.2 * early);
+    CHECK(std::abs(late[0] / late[1] - 1) < 0.1);
+    CHECK(checkerboard < 0.02);
+}
+
+// While the camera moves, every frame looks the history up at places between its pixels, and paths end on what
+// the frame before shows. Neither may add up: deep inside a sequence the images have to be as good as at its
+// start, where the first frame has taken far more samples. Frames that nobody sees build up such a history.
+void late_frames_are_as_good_as_early_ones() {
+    constexpr std::uint32_t kWidth = 480, kHeight = 270, kLate = 98;  // the track is back at its start by then
+    auto program = scene::make_builtin_scene("multilight");
+    auto& session = program.session;
+    const scene::Camera base = session.current().state->camera;
+    // Something far below the floor that may move: it changes nothing, but the renderer cannot know that.
+    const auto mesh = session.reserve_mesh();
+    const auto material = session.reserve_material();
+    const auto thing = session.reserve_instance();
+    const auto place = [](std::uint32_t k) {
+        return scene::still(scene::translation({0.01f * static_cast<float>(k), -500, 0}));
+    };
+    session.commit(scene::SceneDelta()
+                       .set_mesh(mesh, scene::make_quad())
+                       .set_material(material, scene::make_material(vec3(0.5f)))
+                       .set_instance(thing, {mesh, material, place(0)}));
+    const auto at = [&](std::uint32_t k, bool moving = false) {
+        return session.commit(
+            scene::SceneDelta().set_camera(scene::track_camera(base, k)).set_transform(thing, place(moving ? k : 0)));
+    };
+    auto pt = hal::make_metal_backend();
+    std::vector<hal::RenderOutput> references(8);
+    for (std::uint32_t k = 0; k < 8; ++k) {
+        pt->upload_snapshot(at(k));
+        pt->render(settings(kWidth, kHeight, hal::RenderMode::kPathTrace, 2048), references[k]);
+    }
+    // Mean squared error of the frames from `first` + 2 on, for each tile of 30 x 30 pixels.
+    constexpr std::uint32_t kTile = 30, kColumns = kWidth / kTile, kTiles = kColumns * (kHeight / kTile);
+    const auto errors = [&](std::uint32_t first, std::uint32_t hidden, bool moving = false) {
+        auto backend = hal::make_metal_backend();
+        std::vector<double> tiles(kTiles);
+        for (std::uint32_t k = first - hidden; k < first + 8; ++k) {
+            auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, 1);
+            config.seed = 1 + k;
+            config.continues = k > first - hidden;
+            config.hidden = k < first;
+            hal::RenderOutput out;
+            backend->upload_snapshot(at(k, moving));
+            backend->render(config, out);
+            CHECK(out.linear.empty() == config.hidden && out.rgba8.empty() == config.hidden);
+            if (k < first + 2) continue;
+            for (std::uint32_t i = 0; i < kWidth * kHeight; ++i) {
+                const double e = tone(out.linear[i]) - tone(references[k - first].linear[i]);
+                tiles[i / kWidth / kTile * kColumns + i % kWidth / kTile] += e * e / (6 * kTile * kTile);
+            }
+        }
+        return tiles;
+    };
+    const auto mean = [](const std::vector<double>& v) { return std::accumulate(v.begin(), v.end(), 0.0) / kTiles; };
+    const auto early = errors(0, 0);
+    const auto compare = [&](const char* name, const std::vector<double>& tiles, double limit) {
+        double worst = 0;
+        for (std::size_t i = 0; i < kTiles; ++i) worst = std::max(worst, (tiles[i] - early[i]) / mean(early));
+        std::printf("%s: squared error %.5f, %.5f at the start; one tile adds up to %.2f times that\n", name,
+                    mean(tiles), mean(early), worst);
+        CHECK(mean(tiles) < 1.25 * mean(early));
+        CHECK(worst < limit);
+    };
+    compare("after 98 frames", errors(kLate, kLate), 3);
+    compare("after 8 hidden frames", errors(kLate, 8), 3);
+    compare("while something moves", errors(0, 0, true), 1.5);
+    CHECK(test::throws([&] {
+        auto config = settings(16, 16, hal::RenderMode::kPathTrace, 1);
+        config.hidden = true;
+        hal::RenderOutput out;
+        pt->render(config, out);
+    }));
+}
+
+// Lights are seen at full strength and with sharp edges, whatever the filter does around them. Their outlines
+// are the hardest part of the image: the pixels there are measured apart.
 void lights_are_not_clamped() {
     for (const char* scene : {"cornell", "multilight"}) {
         auto backend = hal::make_metal_backend();
         backend->upload_snapshot(scene::make_builtin_scene(scene).session.current());
         hal::RenderOutput reference;
-        backend->render(settings(320, 180, hal::RenderMode::kPathTrace, 1024), reference);
-        const auto image = sequence(*backend, settings(320, 180, hal::RenderMode::kFast, 2), 3).back();
+        backend->render(settings(320, 180, hal::RenderMode::kPathTrace, 4096), reference);
+        const auto image = sequence(*backend, settings(320, 180, hal::RenderMode::kFast, 1), 3).back();
         float brightest = 0;
         for (Vec3 c : reference.linear) brightest = std::max(brightest, max_component(c));
         CHECK(brightest > 5);
-        int lit = 0;
-        double worst = 0;
+        int lit = 0, outline = 0;
+        double worst = 0, worst_outline = 0;
         for (std::size_t i = 0; i < image.linear.size(); ++i) {
-            if (max_component(reference.linear[i]) < 0.5f * brightest) continue;
-            ++lit;
-            worst = std::max<double>(worst,
-                                     std::abs(luminance(image.linear[i]) - luminance(reference.linear[i])) / brightest);
+            const float strength = max_component(reference.linear[i]) / brightest;
+            if (strength < 0.1f) continue;
+            const double error = std::abs(luminance(image.linear[i]) - luminance(reference.linear[i])) / brightest;
+            ++(strength > 0.98f ? lit : outline);
+            double& most = strength > 0.98f ? worst : worst_outline;
+            most = std::max(most, error);
         }
-        std::printf("%-14s %d bright pixels, worst error %.3f of the brightest\n", scene, lit, worst);
-        CHECK(lit > 20);
-        CHECK(worst < 0.2);
+        std::printf("%-14s worst error of %d pixels inside lights %.4f, of %d on outlines %.4f of the brightest\n",
+                    scene, lit, worst, outline, worst_outline);
+        CHECK(lit > 5 && outline > 200);
+        CHECK(worst < 0.01 && worst_outline < 0.05);
     }
 }
 
@@ -232,9 +370,18 @@ scene::SceneDelta scale_lights(const scene::Snapshot& s, float factor, int every
     return delta;
 }
 
+// Turns the first box of the plaza into a blind that hangs under the left half of the lights.
+scene::SceneDelta hang_blind(const scene::Snapshot& s) {
+    constexpr std::uint32_t kFloor = 0, kFirstBox = 3;
+    const auto& instances = s.state->instances;
+    CHECK(instances[kFirstBox].value->mesh.index != instances[kFloor].value->mesh.index);
+    Affine blind = scene::scaling({12, 0.02f, 13});
+    blind.t = vec3(-6, 3.1f, 0);
+    return scene::SceneDelta().set_transform({kFirstBox, instances[kFirstBox].generation}, scene::still(blind));
+}
+
 void no_ghosts() {
     constexpr std::uint32_t kWidth = 320, kHeight = 180;
-    const auto fast_config = settings(kWidth, kHeight, hal::RenderMode::kFast, 2);
     auto pt_config = settings(kWidth, kHeight, hal::RenderMode::kPathTrace, 256);
     pt_config.seed = 900;
 
@@ -246,6 +393,7 @@ void no_ghosts() {
     const Event events[] = {
         {"every light dims by 30%", [](const auto& s) { return scale_lights(s, 0.7f, 1); }, 0.1, 0.05},
         {"every other light goes out", [](const auto& s) { return scale_lights(s, 0.0f, 2); }, 0.08, 0.05},
+        {"a blind hides half of them", hang_blind, 0.08, 0.05},  // nothing says that the light has changed
         {"the camera jumps", [](const scene::Snapshot& s) {
              auto camera = s.state->camera;
              camera.position.x += 4;
@@ -253,56 +401,67 @@ void no_ghosts() {
          }, 0.05, 0.05},
     };
     for (const Event& event : events) {
-        auto fast = hal::make_metal_backend(), pt = hal::make_metal_backend();
+        auto pt = hal::make_metal_backend();
         auto program = scene::make_builtin_scene("multilight");
+        const auto still = program.session.current();
         hal::RenderOutput before, now, image;
-        pt->upload_snapshot(program.session.current());
-        fast->upload_snapshot(program.session.current());
+        pt->upload_snapshot(still);
         pt->render(pt_config, before);
-        sequence(*fast, fast_config, 5);
-        const auto changed = program.session.commit(event.change(program.session.current()));
+        const auto changed = program.session.commit(event.change(still));
         pt->upload_snapshot(changed);
-        fast->upload_snapshot(changed);
         pt->render(pt_config, now);
-        double shares[4];
-        for (std::uint32_t k = 0; k < 4; ++k) {
-            auto config = fast_config;
-            config.seed = 6 + k;
-            config.continues = true;
-            fast->render(config, image);
-            shares[k] = stale_share(image, before, now);
+        for (std::uint32_t spp : {1u, 2u}) {
+            auto fast = hal::make_metal_backend();
+            const auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, spp);
+            fast->upload_snapshot(still);
+            sequence(*fast, config, 5);
+            fast->upload_snapshot(changed);
+            double shares[4];
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                auto next = config;
+                next.seed = 6 + k;
+                next.continues = true;
+                fast->render(next, image);
+                shares[k] = stale_share(image, before, now);
+            }
+            std::printf("%-27s %u spp: stale share %.3f %.3f %.3f %.3f\n", event.name, spp, shares[0], shares[1],
+                        shares[2], shares[3]);
+            CHECK(std::abs(shares[0]) < event.at_once);
+            CHECK(std::abs(shares[3]) < event.later);
         }
-        std::printf("%-27s stale share %.3f %.3f %.3f %.3f\n", event.name, shares[0], shares[1], shares[2], shares[3]);
-        CHECK(std::abs(shares[0]) < event.at_once);
-        CHECK(std::abs(shares[3]) < event.later);
     }
 
     // A shadow that slides on over a still floor: compared with one frame earlier, all the time.
-    auto fast = hal::make_metal_backend(), pt = hal::make_metal_backend();
+    std::vector<hal::RenderOutput> references(8);
+    std::vector<scene::Snapshot> snapshots;
+    auto pt = hal::make_metal_backend();
     auto program = scene::make_builtin_scene("moving_shadow");
-    hal::RenderOutput before, now, image;
-    double worst = 0;
     for (int k = 0; k < 8; ++k) {
-        const auto snapshot = program.session.commit(program.evaluate(0.02f * static_cast<float>(k)));
-        fast->upload_snapshot(snapshot);
-        auto config = fast_config;
-        config.seed = 1 + static_cast<std::uint32_t>(k);
-        config.continues = k > 0;
-        fast->render(config, image);
-        CHECK(image.stats.time_mismatch_count == 0);
+        snapshots.push_back(program.session.commit(program.evaluate(0.02f * static_cast<float>(k))));
         if (k < 3) continue;
-        pt->upload_snapshot(snapshot);
-        std::swap(before, now);
-        pt->render(pt_config, now);
-        if (k > 3) worst = std::max(worst, stale_share(image, before, now));
+        pt->upload_snapshot(snapshots.back());
+        pt->render(pt_config, references[static_cast<std::size_t>(k)]);
     }
-    std::printf("a shadow slides             lags by at most %.3f frames\n", worst);
-    CHECK(worst < 0.3);
+    for (std::uint32_t spp : {1u, 2u}) {
+        auto fast = hal::make_metal_backend();
+        hal::RenderOutput image;
+        double worst = 0;
+        for (std::size_t k = 0; k < 8; ++k) {
+            fast->upload_snapshot(snapshots[k]);
+            auto config = settings(kWidth, kHeight, hal::RenderMode::kFast, spp);
+            config.seed = 1 + static_cast<std::uint32_t>(k);
+            config.continues = k > 0;
+            fast->render(config, image);
+            CHECK(image.stats.time_mismatch_count == 0);
+            if (k > 3) worst = std::max(worst, stale_share(image, references[k - 1], references[k]));
+        }
+        std::printf("a shadow slides             %u spp: lags by at most %.3f frames\n", spp, worst);
+        CHECK(worst < 0.3);
+    }
 }
 
 void repeatable() {
     const auto snapshot = scene::make_builtin_scene("multilight").session.current();
-    const auto config = settings(200, 113, hal::RenderMode::kFast, 2);
     auto first = hal::make_metal_backend(), second = hal::make_metal_backend();
     first->upload_snapshot(snapshot);
     second->upload_snapshot(snapshot);
@@ -310,13 +469,17 @@ void repeatable() {
     const auto pt = settings(200, 113, hal::RenderMode::kPathTrace, 4);
     hal::RenderOutput pt_before, pt_after;
     first->render(pt, pt_before);
-    const auto a = sequence(*first, config, 4), b = sequence(*second, config, 4), again = sequence(*first, config, 4);
-    first->render(pt, pt_after);
-    for (std::size_t k = 0; k < a.size(); ++k) {
-        CHECK(same_image(a[k], b[k]));      // depends on nothing but its input
-        CHECK(same_image(a[k], again[k]));  // and a new sequence remembers nothing of the old one
+    for (std::uint32_t spp : {1u, 2u}) {
+        const auto config = settings(200, 113, hal::RenderMode::kFast, spp);
+        const auto a = sequence(*first, config, 4), b = sequence(*second, config, 4);
+        const auto again = sequence(*first, config, 4);
+        for (std::size_t k = 0; k < a.size(); ++k) {
+            CHECK(same_image(a[k], b[k]));      // depends on nothing but its input
+            CHECK(same_image(a[k], again[k]));  // and a new sequence remembers nothing of the old one
+        }
+        CHECK(!same_image(a[1], a[2]));
     }
-    CHECK(!same_image(a[1], a[2]));
+    first->render(pt, pt_after);
     CHECK(same_image(pt_before, pt_after));  // the reference mode does not notice any of this
 }
 
@@ -344,16 +507,35 @@ void uploads_do_not_matter() {
     CHECK(plain[1].stats.samples * 5 < plain[0].stats.samples);
 }
 
+// The history does not smuggle in light that has been scattered more often than allowed.
+void paths_keep_to_their_length() {
+    for (std::uint32_t bounces : {1u, 2u, 5u, 6u}) {
+        auto backend = hal::make_metal_backend();
+        backend->upload_snapshot(scene::make_builtin_scene("cornell").session.current());
+        auto config = settings(320, 180, hal::RenderMode::kFast, 1);
+        config.max_bounces = bounces;
+        const double light = sequence(*backend, config, 12).back().stats.mean_luminance;
+        config.mode = hal::RenderMode::kPathTrace;
+        config.spp = 2048;
+        hal::RenderOutput reference;
+        backend->render(config, reference);
+        const double ratio = light / reference.stats.mean_luminance;
+        std::printf("%u bounces: brightness %.4f of the reference\n", bounces, ratio);
+        CHECK(std::abs(ratio - 1) < 0.0025);
+    }
+}
+
 // Odd sizes, odd and large sample counts, no bounces, other resolutions on the way.
 void unusual_settings() {
     auto backend = hal::make_metal_backend();
     backend->upload_snapshot(scene::make_builtin_scene("cornell").session.current());
-    sequence(*backend, settings(200, 1, hal::RenderMode::kFast, 2), 3);  // too coarse to judge,
+    sequence(*backend, settings(200, 1, hal::RenderMode::kFast, 1), 3);  // too coarse to judge,
     sequence(*backend, settings(1, 200, hal::RenderMode::kFast, 5), 3);  // but it has to survive them
     struct Case {
         std::uint32_t width, height, spp, bounces;
     };
-    for (const Case& c : {Case{61, 37, 3, 8}, Case{61, 37, 65, 0}, Case{128, 72, 7, 8}, Case{128, 72, 2, 1}}) {
+    for (const Case& c : {Case{61, 37, 3, 8}, Case{61, 37, 65, 0}, Case{128, 72, 7, 8}, Case{128, 72, 2, 1},
+                          Case{128, 72, 1, 2}, Case{61, 37, 1, 0}}) {
         auto config = settings(c.width, c.height, hal::RenderMode::kFast, c.spp);
         config.max_bounces = c.bounces;
         const auto frames = sequence(*backend, config, 3);
@@ -368,7 +550,7 @@ void unusual_settings() {
     }
     CHECK(test::throws([&] {
         hal::RenderOutput out;
-        backend->render(settings(64, 64, hal::RenderMode::kFast, 1), out);
+        backend->render(settings(64, 64, hal::RenderMode::kFast, 0), out);
     }));
     CHECK(test::throws([] {
         auto cpu = hal::make_cpu_backend();
@@ -385,10 +567,13 @@ int main() {
     reuse_is_unbiased();
     filter_keeps_the_energy();
     filter_removes_noise();
+    chains_take_turns();
+    late_frames_are_as_good_as_early_ones();
     lights_are_not_clamped();
     no_ghosts();
     repeatable();
     uploads_do_not_matter();
+    paths_keep_to_their_length();
     unusual_settings();
     return test::finish();
 }

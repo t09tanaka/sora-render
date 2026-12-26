@@ -1,6 +1,7 @@
 // Metal 3 backend: the reference wavefront path tracer (kernels: wavefront.metal) and the entry point
 // of the fast mode (metal_fast.mm). ARC is enabled for this file.
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
@@ -10,7 +11,7 @@
 #include "hal/metal/metal_present.hpp"
 #include "hal/metal/metal_scene.hpp"
 #include "hal/render_backend.hpp"
-#include "wavefront_source.h"
+#include "wavefront_shader.h"
 
 namespace sora::hal {
 
@@ -58,10 +59,13 @@ public:
             if (!scene_.state()) throw std::logic_error("render() called before upload_snapshot()");
             const auto start = Clock::now();
             prepare(config);
-            out.stats = {};
+            out = {};  // its images may be the memory for the new ones
             if (config.mode == RenderMode::kFast) fast_.render(config, scene_, presenter_, out.stats);
             else trace_paths(config, out.stats);
-            presenter_.read(config, out);
+            if (!config.hidden) {
+                presenter_.read(config, out);
+                count_invalid_pixels(out);
+            }
             context_.track_memory();
             out.stats.peak_gpu_bytes = context_.peak_bytes();
             out.stats.render_ms = ms_since(start);
@@ -69,11 +73,20 @@ public:
     }
 
 private:
+    // What the kernels count are samples. Whatever else goes wrong shows in the mean of the image, which is known
+    // already, so a sound image costs nothing.
+    static void count_invalid_pixels(RenderOutput& out) {
+        if (std::isfinite(out.stats.mean_luminance)) return;
+        for (Vec3 c : out.linear) {
+            if (std::isnan(c.x) || std::isnan(c.y) || std::isnan(c.z)) ++out.stats.nan_count;
+            else if (std::isinf(c.x) || std::isinf(c.y) || std::isinf(c.z)) ++out.stats.inf_count;
+        }
+    }
+
     void compile(bool moving) {
         Pipelines& p = pipelines_[moving];
         if (p.raygen) return;
-        id<MTLLibrary> library =
-            context_.compile(kWavefrontSource, MetalContext::Math::kStrict, @{@"SORA_MOTION" : moving ? @1 : @0});
+        id<MTLLibrary> library = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
         const auto make = [&](NSString* name) { return context_.pipeline(library, name); };
         p = {make(@"raygen"), make(@"prepare"), make(@"intersect"),
              make(@"shade"),  make(@"shadow"),  make(@"accumulate")};

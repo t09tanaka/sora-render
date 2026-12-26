@@ -25,10 +25,18 @@ MetalContext::MetalContext() {
             if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = set;
 }
 
-id<MTLLibrary> MetalContext::compile(const char* source, Math math, NSDictionary<NSString*, NSObject*>* macros) {
+id<MTLLibrary> MetalContext::compile(const Shader& shader, Math math, bool motion) {
+    NSError* error = nil;
+    if (const auto binary = shader.compiled[motion]; !binary.empty()) {
+        dispatch_data_t data =
+            dispatch_data_create(binary.data(), binary.size(), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+        if (!library) metal_failure("loading the embedded shaders failed", error);
+        return library;
+    }
     MTLCompileOptions* options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion3_0;
-    options.preprocessorMacros = macros;
+    options.preprocessorMacros = @{@"SORA_MOTION" : motion ? @1 : @0};
     const bool strict = math == Math::kStrict;
     if (@available(macOS 15.0, *)) {
         options.mathMode = strict ? MTLMathModeSafe : MTLMathModeRelaxed;
@@ -41,8 +49,7 @@ id<MTLLibrary> MetalContext::compile(const char* source, Math math, NSDictionary
         options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     }
-    NSError* error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:options error:&error];
+    id<MTLLibrary> library = [device newLibraryWithSource:@(shader.source) options:options error:&error];
     if (!library) metal_failure("shader compilation failed", error);
     return library;
 }

@@ -1,6 +1,10 @@
 // Test 3: Scene IR. A transform-only delta must move no vertex data and rebuild no BLAS, and the
 // incrementally updated backend must render exactly what a fresh one does. A camera-only delta must
-// not even rebuild the TLAS, unless a commit in between was never uploaded.
+// not even rebuild the TLAS, unless a commit in between was never uploaded. The camera track has no end.
+#include <algorithm>
+#include <cmath>
+#include <thread>
+
 #include "test_util.hpp"
 
 using namespace sora;
@@ -32,6 +36,58 @@ void session_rules() {
 
     session.commit(scene::SceneDelta().remove_instance(instance));
     CHECK(test::throws([&] { session.commit(scene::SceneDelta().set_visible(instance, true)); }));  // stale
+}
+
+void worlds_are_compared_by_content() {
+    auto program = scene::make_builtin_scene("moving_shadow");
+    auto& session = program.session;
+    const auto before = session.current().state;
+    scene::Camera camera = before->camera;
+    camera.position.x += 1;
+    CHECK(same_world(*before, *session.commit(scene::SceneDelta().set_camera(camera)).state));
+    CHECK(!same_world(*before, *session.commit(program.evaluate(0.25f)).state));
+    CHECK(same_world(*before, *session.commit(program.evaluate(0.0f)).state));  // moved there and back
+    CHECK(!same_world(*before, *session.commit(scene::SceneDelta().set_environment(vec3(0.5f))).state));
+}
+
+void lights_are_compared_by_themselves() {
+    auto program = scene::make_builtin_scene("moving_shadow");
+    auto& session = program.session;
+    const auto before = session.current().state;
+    CHECK(same_lighting(*before, *session.commit(program.evaluate(0.25f)).state));  // moves things that do not shine
+    std::uint32_t slot = 0;
+    while (is_black(before->materials[before->instances[slot].value->material.index].value->emission)) ++slot;
+    const scene::Handle<scene::Instance> light{slot, before->instances[slot].generation};
+    const auto material = before->instances[slot].value->material;
+    const auto transform = before->instances[slot].value->transform;
+    const auto shines_alike = [&](const scene::SceneDelta& there, const scene::SceneDelta& back) {
+        const bool alike = same_lighting(*before, *session.commit(there).state);
+        CHECK(same_lighting(*before, *session.commit(back).state));
+        return alike;
+    };
+    using Delta = scene::SceneDelta;
+    CHECK(!shines_alike(Delta().set_environment(vec3(0.5f)), Delta().set_environment(before->environment)));
+    CHECK(!shines_alike(Delta().set_visible(light, false), Delta().set_visible(light, true)));
+    CHECK(!shines_alike(Delta().set_transform(light, scene::still(scene::translation({0, 5, 0}))),
+                        Delta().set_transform(light, transform)));
+    CHECK(!shines_alike(Delta().set_material(material, scene::make_emitter(vec3(1.0f))),
+                        Delta().set_material(material, *before->materials[material.index].value)));
+}
+
+// The camera turns round at both ends of the track, without a stop and without a jump.
+void track_goes_back_and_forth() {
+    const scene::Camera base = scene::make_builtin_scene("multilight").session.current().state->camera;
+    const auto position = [&](std::uint32_t frame) { return scene::track_camera(base, frame).position; };
+    const auto target = [&](std::uint32_t frame) { return scene::track_camera(base, frame).target; };
+    constexpr std::uint32_t kLast = scene::kTrackFrames - 1, kPeriod = 2 * kLast;
+    const float step = length(position(1) - position(0));
+    CHECK(step > 0);
+    for (std::uint32_t k = 0; k < 3 * kPeriod; ++k) {
+        CHECK(std::abs(length(position(k + 1) - position(k)) - step) < 1e-4f);
+        const std::uint32_t phase = k % kPeriod, same = phase <= kLast ? phase : kPeriod - phase;
+        CHECK(length(position(k) - position(same)) == 0 && length(target(k) - target(same)) == 0);
+    }
+    CHECK(std::abs(length(position(kLast) - position(0)) - step * kLast) < 1e-4f);
 }
 
 double difference(const hal::RenderOutput& a, const hal::RenderOutput& b) {
@@ -140,10 +196,64 @@ void view_only_updates(const char* name) {
     CHECK(backend->upload_snapshot(foreign).tlas_builds == 0);  // the very same state again
 }
 
+// Two sessions that name their only mesh alike. A worker that stays alive and renders one after the other
+// must not mistake the second mesh for the first, neither its topology nor its points.
+void sessions_do_not_share_meshes(const char* name) {
+    const auto build = [](const scene::Mesh& mesh) {
+        scene::SceneSession session;
+        const auto m = session.reserve_mesh();
+        const auto material = session.reserve_material();
+        session.commit(scene::SceneDelta()
+                           .set_mesh(m, mesh)
+                           .set_material(material, scene::make_emitter(vec3(1.0f)))
+                           .set_instance(session.reserve_instance(), {m, material, scene::still(scene::identity())})
+                           .set_camera({{1, 2, 3}, {0, 0, 0}, {0, 1, 0}, 40}));
+        return session.current();
+    };
+    scene::Mesh raised = scene::make_box();
+    for (Vec3& p : raised.positions) p.y += 0.4f;
+    const auto box = build(scene::make_box()), ball = build(scene::make_sphere(2)), other_box = build(raised);
+    const auto version = [](const scene::Snapshot& s) { return s.state->meshes[0].value->topology_version; };
+    CHECK(version(box) != version(ball) && version(ball) != version(other_box) && version(box) != version(other_box));
+
+    hal::RenderConfig config;
+    config.width = 64;
+    config.height = 36;
+    config.spp = 1;
+    hal::RenderOutput image, expected, previous;
+    auto worker = hal::make_backend(name);
+    for (const auto& snapshot : {box, ball, other_box, box}) {
+        CHECK(worker->upload_snapshot(snapshot).blas_builds == 1);
+        worker->render(config, image);
+        auto fresh = hal::make_backend(name);
+        fresh->upload_snapshot(snapshot);
+        fresh->render(config, expected);
+        CHECK(difference(image, expected) == 0);
+        if (!previous.linear.empty()) CHECK(difference(image, previous) > 1e-3);
+        previous = image;
+    }
+
+    // Sessions on different threads draw from the same numbers.
+    std::vector<std::uint64_t> versions(64);
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < 8; ++t)
+        threads.emplace_back([&, t] {
+            for (std::size_t i = t; i < versions.size(); i += 8) versions[i] = version(build(scene::make_quad()));
+        });
+    for (auto& thread : threads) thread.join();
+    std::sort(versions.begin(), versions.end());
+    CHECK(std::adjacent_find(versions.begin(), versions.end()) == versions.end());
+}
+
 }  // namespace
 
 int main() {
     session_rules();
+    worlds_are_compared_by_content();
+    lights_are_compared_by_themselves();
+    track_goes_back_and_forth();
+    sessions_do_not_share_meshes("cpu");
+    sessions_do_not_share_meshes("metal");
     view_only_updates("cpu");
     view_only_updates("metal");
     backend_sync("cpu");

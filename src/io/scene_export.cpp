@@ -13,7 +13,7 @@ namespace sora::io {
 static_assert(std::endian::native == std::endian::little, "the HDR dump is little-endian");
 static_assert(sizeof(Vec3) == 3 * sizeof(float), "the HDR dump assumes packed float3");
 
-void write_hdr(const std::string& path, const std::vector<Vec3>& linear) {
+void write_hdr(const std::string& path, std::span<const Vec3> linear) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
     std::ofstream file(path, std::ios::binary);

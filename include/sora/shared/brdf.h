@@ -17,6 +17,10 @@ struct Material {
     float pad0, pad1;
 };
 static_assert(sizeof(Material) == 48, "Material layout");
+SORA_HD bool operator==(Material a, Material b) {
+    return a.base_color == b.base_color && a.roughness == b.roughness && a.emission == b.emission &&
+           a.metallic == b.metallic && a.specular == b.specular && a.ior == b.ior;
+}
 
 struct BrdfEval {
     Vec3 f;     // BRDF value, without the cosine
@@ -80,15 +84,17 @@ SORA_HD Vec3 sample_ggx_vndf(Vec3 wo, float alpha, Sample2 u) {
     return normalize(vec3(alpha * nh.x, alpha * nh.y, f_max(1e-6f, nh.z)));
 }
 
-// Probability of choosing the specular lobe, from the two lobes' approximate albedos.
-SORA_HD float specular_probability(Material m, float cos_o) {
+// Probability of choosing the specular lobe, from the two lobes' approximate albedos, but at least `least`.
+SORA_CONSTANT float kLeastSpecular = 0.1f;
+SORA_HD float specular_probability(Material m, float cos_o, float least) {
     float spec = luminance(fresnel_specular(m, cos_o));
     float diff = (1.0f - m.metallic) * luminance(m.base_color) *
                  (1.0f - fresnel_dielectric(m, cos_o));
     if (spec <= 0.0f) return 0.0f;
     if (diff <= 0.0f) return 1.0f;
-    return f_clamp(spec / (spec + diff), 0.1f, 0.9f);
+    return f_clamp(spec / (spec + diff), least, 0.9f);
 }
+SORA_HD float specular_probability(Material m, float cos_o) { return specular_probability(m, cos_o, kLeastSpecular); }
 
 SORA_HD BrdfEval eval_brdf(Material m, Vec3 wo, Vec3 wi) {
     BrdfEval r;
@@ -153,14 +159,21 @@ struct BrdfTerms {
     float pdf;  // as in BrdfEval
 };
 
-SORA_HD BrdfPoint brdf_point(Material m, Vec3 wo) {
+SORA_HD BrdfPoint brdf_point(Material m, Vec3 wo, float least_specular) {
     BrdfPoint b;
     b.wo = wo;
     b.alpha = ggx_alpha(m.roughness);
     b.lambda_o = wo.z > 0.0f ? ggx_lambda(wo, b.alpha) : 0.0f;
     b.diffuse = (1.0f - m.metallic) * (1.0f - fresnel_dielectric(m, wo.z)) * kInvPi;
-    b.p_spec = specular_probability(m, wo.z);
+    b.p_spec = specular_probability(m, wo.z, least_specular);
     return b;
+}
+
+// Direction of a scattered ray, distributed with the density that eval_brdf_terms() returns.
+SORA_HD Vec3 sample_direction(BrdfPoint b, float u_lobe, Sample2 u) {
+    if (u_lobe >= b.p_spec) return sample_cosine_hemisphere(u);
+    Vec3 h = sample_ggx_vndf(b.wo, b.alpha, u);
+    return normalize(h * (2.0f * dot(b.wo, h)) - b.wo);
 }
 
 SORA_HD BrdfTerms eval_brdf_terms(Material m, BrdfPoint b, Vec3 wi) {
@@ -181,6 +194,12 @@ SORA_HD BrdfTerms eval_brdf_terms(Material m, BrdfPoint b, Vec3 wi) {
         r.pdf += b.p_spec * d / ((1.0f + b.lambda_o) * 4.0f * b.wo.z);
     }
     return r;
+}
+
+// Density of the scattered rays that are left when only a share `survival` of those from the diffuse lobe
+// is traced: `pdf` is the density of all of them in a direction with the cosine `cos_i`.
+SORA_HD float thinned_pdf(BrdfPoint b, float pdf, float cos_i, float survival) {
+    return pdf - (1.0f - survival) * (1.0f - b.p_spec) * cos_i * kInvPi;
 }
 
 // How much each part of the BRDF changes with the viewing direction alone. Signals are divided by

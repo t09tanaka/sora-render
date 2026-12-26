@@ -58,6 +58,14 @@ struct LightItem {
 };
 static_assert(sizeof(LightItem) == 16, "LightItem layout");
 
+// Alias table (Vose 1991) over the lights' pick_pdf: a uniform slot, then the slot's own light with
+// probability `threshold`, else its alias. Constant time per draw for any number of lights.
+struct AliasEntry {
+    float threshold;
+    u32 alias;
+};
+static_assert(sizeof(AliasEntry) == 8, "AliasEntry layout");
+
 struct FrameParams {
     CameraBasis camera;
     Vec3 environment;

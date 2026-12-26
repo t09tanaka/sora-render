@@ -445,16 +445,17 @@ class Harness(unittest.TestCase):
         self.assertEqual(code, 0, output)
         export, render = self.calls()[-2:]
         self.assertNotIn("--mode", export)
-        self.assertEqual([render[f] for f in ("--mode", "--spp", "--restir", "--denoise")], ["fast", "2", "off", "on"])
+        self.assertEqual([render[f] for f in ("--mode", "--spp", "--restir", "--denoise")], ["fast", "1", "off", "on"])
         record, = self.history()
         self.assertEqual((record["mode"], record["spp"], record["cli_args"]),
-                         ("fast", 2, ["--restir", "off", "--denoise", "on"]))
+                         ("fast", 1, ["--restir", "off", "--denoise", "on"]))
         self.run_bench("--label", "pt")
         self.assertEqual([self.calls()[-1][f] for f in ("--mode", "--spp")], ["pt", "64"])
 
     def test_options_of_the_harness_cannot_be_overridden(self):
         before = self.files(), len(self.calls())
-        for extra in ("--spp 4096", "--seed 100000", "--out-hdr x.bin", "--scene=furnace", "--lut a.cube", "--mode pt"):
+        for extra in ("--spp 4096", "--seed 100000", "--out-hdr x.bin", "--scene=furnace", "--lut a.cube", "--mode pt",
+                      "--frame-range 0:8", "--warmup 8"):
             with self.subTest(extra=extra):
                 code, output = self.run_bench("--label", "x", "--mode", "fast", "--cli-args=" + extra)
                 self.assertEqual(code, 2)
@@ -777,6 +778,43 @@ class Cli(unittest.TestCase):
         self.assertEqual((self.dir / "seq_0002.bin").read_bytes(), (self.dir / "one.bin").read_bytes())
         self.assertNotEqual((self.dir / "seq_0000.bin").read_bytes(), (self.dir / "seq_0002.bin").read_bytes())
 
+    def test_a_range_is_a_part_of_the_sequence(self):
+        self.cli("--frames", 5, "--out-hdr", self.dir / "all.bin")
+        part = json.loads(self.cli("--frame-range", "3:2", "--out-hdr", self.dir / "part.bin"))
+        self.assertEqual((part["first_frame"], len(part["frame_ms"])), (3, 2))
+        self.assertEqual([f["seed"] for f in part["frames"]], [4, 5])
+        self.assertEqual(sorted(p.name for p in self.dir.glob("part_*")), ["part_0003.bin", "part_0004.bin"])
+        for k in (3, 4):
+            part, whole = (self.dir / f"{name}_{k:04d}.bin" for name in ("part", "all"))
+            self.assertEqual(part.read_bytes(), whole.read_bytes())
+
+    def test_sequences_may_be_long(self):
+        # Frame 9 sees what frame 5 did: the camera has turned round at frame 7. The seeds are made equal.
+        self.cli("--frame", 9, "--seed", 1, "--out-hdr", self.dir / "back.bin")
+        self.cli("--frame", 5, "--seed", 5, "--out-hdr", self.dir / "forth.bin")
+        self.assertEqual((self.dir / "back.bin").read_bytes(), (self.dir / "forth.bin").read_bytes())
+        far = json.loads(self.cli("--frame-range", "123456:2", "--out-hdr", self.dir / "far.bin"))
+        self.assertEqual(far["first_frame"], 123456)
+        self.assertEqual(sorted(p.name for p in self.dir.glob("far_*")), ["far_123456.bin", "far_123457.bin"])
+
+    def test_warm_up_replaces_the_expensive_first_frame(self):
+        def part(name, *extra):
+            run = json.loads(self.cli("--mode", "fast", "--spp", 1, "--frame-range", "6:2", *extra,
+                                      "--out-hdr", self.dir / f"{name}.bin"))
+            files = sorted(self.dir.glob(f"{name}_*"))
+            self.assertEqual([p.name for p in files], [f"{name}_0006.bin", f"{name}_0007.bin"])
+            return run, [p.read_bytes() for p in files]
+
+        cold, _ = part("cold")
+        warm, image = part("warm", "--warmup", 6)
+        self.assertGreater(cold["frames"][0]["mean_spp"], 32)
+        self.assertLess(warm["frames"][0]["mean_spp"], 8)
+        first, second = warm["frames"]
+        self.assertGreater(first["warmup_ms"], 0)
+        self.assertGreater(first["total_ms"], first["warmup_ms"] + warm["frame_ms"][0])
+        self.assertEqual((second["warmup_ms"], cold["frames"][0]["warmup_ms"]), (0, 0))
+        self.assertEqual(part("more", "--warmup", 100)[1], image)  # there are only six frames before frame 6
+
     def test_startup_work_is_charged_to_the_first_frame_only(self):
         for backend in ("metal", "cpu"):
             run = json.loads(self.cli("--backend", backend, "--frames", 3, "--out-hdr", self.dir / "t.bin"))
@@ -851,11 +889,14 @@ class Cli(unittest.TestCase):
     def test_usage_errors(self):
         for extra in (("--restir", "on"), ("--denoise", "off"), ("--mode", "best"),
                       ("--mode", "fast", "--restir", "maybe"), ("--grain", "-1"), ("--grain", "lots"),
-                      ("--out", "x.qoi", "--out-qoi", "y.qoi")):
+                      ("--out", "x.qoi", "--out-qoi", "y.qoi"), ("--frames", "0"), ("--frame-range", "3"),
+                      ("--frame-range", "3:0"), ("--frame-range", "x:2"), ("--frame-range", "3:2:1"),
+                      ("--frame-range", "4294967295:2"), ("--frames", "2", "--frame-range", "0:2"),
+                      ("--frame", "1", "--frames", "2"), ("--warmup", "3")):
             with self.subTest(extra=extra), self.assertRaises(subprocess.CalledProcessError) as caught:
                 self.cli(*extra)
             self.assertEqual(caught.exception.returncode, 2, extra)
-        for extra in (("--mode", "fast", "--spp", "1"), ("--mode", "fast", "--backend", "cpu"),
+        for extra in (("--mode", "fast", "--spp", "0"), ("--mode", "fast", "--backend", "cpu"),
                       ("--lut", self.dir / "missing.cube"), ("--out", self.dir / "plain.bin" / "x.png")):
             (self.dir / "plain.bin").touch()
             with self.subTest(extra=extra), self.assertRaises(subprocess.CalledProcessError) as caught:

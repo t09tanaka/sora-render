@@ -18,12 +18,18 @@ void validate(const RenderConfig& c) {
     if (c.width == 0 || c.height == 0 || c.width > 16384 || c.height > 16384)
         throw std::invalid_argument("width and height must be in [1, 16384]");
     if (c.spp == 0 || c.spp > (1u << 20)) throw std::invalid_argument("spp must be in [1, 1048576]");
-    if (c.mode == RenderMode::kFast && c.spp < 2)
-        throw std::invalid_argument("the fast mode needs at least 2 spp, one for each half of its noise estimate");
+    if (c.mode == RenderMode::kFast) {
+        if (c.spp > kMaxFastSpp) throw std::invalid_argument("the fast mode takes at most 1024 spp");
+        // Paths are numbered with 32 bits, up to one extra sample per pixel included.
+        if (std::uint64_t{c.width} * c.height * (std::uint64_t{c.spp} + 1) > UINT32_MAX)
+            throw std::invalid_argument("too many samples in a frame of the fast mode");
+    }
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
     if (c.max_wave_rays == 0 || c.max_wave_rays > kMaxWaveRays)
         throw std::invalid_argument("max_wave_rays must be in [1, 1048576]");
     if (!std::isfinite(c.exposure_ev)) throw std::invalid_argument("exposure must be finite");
+    if (c.hidden && c.mode != RenderMode::kFast)
+        throw std::invalid_argument("only the fast mode makes use of frames that nobody sees");
     if (!(c.look.grain >= 0.0f && c.look.grain <= 1.0f)) throw std::invalid_argument("grain must be in [0, 1]");
     if (c.look.lut) validate(*c.look.lut);
 }
@@ -54,7 +60,7 @@ std::vector<WaveParams> plan_waves(const RenderConfig& c) {
     return waves;
 }
 
-double mean_luminance(const std::vector<Vec3>& linear) {
+double mean_luminance(std::span<const Vec3> linear) {
     double sum = 0.0;
     for (Vec3 c : linear) sum += luminance(c);
     return linear.empty() ? 0.0 : sum / static_cast<double>(linear.size());

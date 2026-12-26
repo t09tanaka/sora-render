@@ -26,10 +26,11 @@ public:
     FrameWriter(const FrameWriter&) = delete;
     FrameWriter& operator=(const FrameWriter&) = delete;
 
-    // An output to render into, with the memory of a frame already written. If files take longer than
-    // frames, this waits until fewer than kPending of them are left. Throws the first error of the
-    // writing thread.
+    // An output to render into. If files take longer than frames, this waits until fewer than kPending of
+    // them are left. Throws the first error of the writing thread.
     hal::RenderOutput acquire();
+    // Lets go of an image as soon as it is written, or at once if no file wants it, so that a backend can
+    // render the next frame into the same memory.
     void submit(hal::RenderOutput output, Files files);
     // Waits for all files and returns the milliseconds that each submitted frame took, in order. Throws
     // the first error of the writing thread.
@@ -48,7 +49,6 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<Job> jobs_;  // the first one is being written
-    std::vector<hal::RenderOutput> spare_;
     std::vector<double> milliseconds_;
     std::exception_ptr error_;
     bool stop_ = false;

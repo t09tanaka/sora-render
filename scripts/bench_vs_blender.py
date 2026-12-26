@@ -3,7 +3,7 @@
 
     python3 scripts/bench_vs_blender.py --lock                      # golden + Blender baseline, once
     python3 scripts/bench_vs_blender.py --label <tag> --spp <n>     # render, score, gate
-    python3 scripts/bench_vs_blender.py --label <tag> --mode fast   # the same for the fast mode, 2 spp
+    python3 scripts/bench_vs_blender.py --label <tag> --mode fast   # the same for the fast mode, 1 spp
     python3 scripts/bench_vs_blender.py --lock --rescore            # new metrics for the saved Cycles frames
 
 Exit codes: 0 QUALITY_PASS, 1 quality gate failed, 2 the benchmark itself could not run.
@@ -50,11 +50,11 @@ GOLDEN_STILL_SPP = 8192
 
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-DEFAULT_SPP = {"pt": 64, "fast": 2}
+DEFAULT_SPP = {"pt": 64, "fast": 1}
 # Options of sora-cli that the harness sets itself, and those that change the image on purpose.
 RESERVED_OPTIONS = {"--scene", "--backend", "--mode", "--width", "--height", "--spp", "--max-bounces", "--seed",
-                    "--frame", "--frames", "--out", "--out-qoi", "--out-hdr", "--export-scene-json",
-                    "--diagnostics-json", "--shot-json", "--lut", "--grain"}
+                    "--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
+                    "--export-scene-json", "--diagnostics-json", "--shot-json", "--lut", "--grain"}
 # Parts of a frame as sora-cli reports them. fixed_ms is what remains without trace and restir, the
 # cost that fewer samples cannot reduce; io_ms runs beside the next frame and is not part of its time.
 BREAKDOWN = ("sync_ms", "trace_ms", "restir_ms", "denoise_ms", "post_ms", "fixed_ms", "io_ms")
@@ -757,7 +757,7 @@ def parse_args(argv=None):
                         help="with --lock: accept a busy machine and mark the baseline as unofficial")
     parser.add_argument("--label", help="name of the run to score")
     parser.add_argument("--mode", choices=sorted(DEFAULT_SPP), default="pt", help="integrator under test, default: pt")
-    parser.add_argument("--spp", type=int, help="default: 64, or 2 with --mode fast")
+    parser.add_argument("--spp", type=int, help="default: 64, or 1 with --mode fast")
     parser.add_argument("--cli-args", type=shlex.split, default=[], metavar="ARGS",
                         help="more options for the run under test, as in --cli-args='--restir off'")
     parser.add_argument("--seed", type=int, default=1)

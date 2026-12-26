@@ -1,4 +1,8 @@
 // Records and binding slots shared by metal_fast.mm and the fast_*.metal kernels.
+//
+// All of this is read and written once or more per pixel and frame, so its size is what the memory bus
+// has to carry. Colours are in half precision, scaled by FastParams::signal_scale so that the brightest
+// light of the scene has room above it; the image itself is assembled in single precision.
 #ifndef SORA_HAL_FAST_TYPES_H
 #define SORA_HAL_FAST_TYPES_H
 
@@ -17,38 +21,48 @@
 
 namespace sora {
 
-// --- G-buffer: the surface behind the centre of each pixel, four planes of 16 bytes -------------
-
-struct SurfacePosition {
-    Vec3 position;  // world space
-    float depth;    // along the view axis; zero where the ray left the scene
+#if defined(__METAL_VERSION__)
+typedef half Half;
+typedef metal::ushort u16;
+typedef metal::packed_half3 Half3;
+typedef metal::half4 Half4;
+typedef metal::half2 Half2;
+#else  // the host only needs their sizes
+typedef std::uint16_t Half;
+typedef std::uint16_t u16;
+struct Half3 {
+    Half bits[3];
 };
-struct SurfaceIdentity {
+struct alignas(8) Half4 {
+    Half bits[4];
+};
+struct alignas(4) Half2 {
+    Half bits[2];
+};
+#endif
+
+// --- G-buffer: the surface behind the centre of each pixel ----------------------------------------
+
+struct SurfacePoint {
+    float depth;  // along the view axis, which gives the position; zero where the ray left the scene
     u32 shading_normal, geometric_normal;  // octahedral, towards the viewer
-    u32 instance;
-    u32 material;  // kSeenFromFront is set on the front side
+    u32 instance;                          // with kSeenFromFront on the front side
 };
-struct SurfaceMaterial {
-    Vec3 albedo;
-    u32 roughness_metallic;  // two unorm16
-};
-struct SurfaceMotion {
-    float x, y;            // film position of the same surface point in the previous frame
-    float previous_depth;  // its depth there; zero when it has no previous position
-    float shutter_t;       // time at which the surface was hit, or kAnyTime if it stands still
-};
-static_assert(sizeof(SurfacePosition) == 16 && sizeof(SurfaceIdentity) == 16, "G-buffer layout");
-static_assert(sizeof(SurfaceMaterial) == 16 && sizeof(SurfaceMotion) == 16, "G-buffer layout");
+static_assert(sizeof(SurfacePoint) == 16, "SurfacePoint layout");
 SORA_CONSTANT u32 kSeenFromFront = 0x80000000u;
-SORA_CONSTANT float kAnyTime = -1.0f;
 
-// Where the surface of a pixel was in the previous frame's buffers.
+// Where the surface of a pixel was one frame ago, and what the pixel needs now.
 struct Track {
-    u32 nearest;    // pixel whose centre is closest, kNoHit when the surface was not visible
-    u32 taps;       // which of the four surrounding pixels show the same surface, one bit each
-    float samples;  // accumulated there, both chains together
-    float wanted;   // samples this pixel needs on top of the regular ones
+    float x, y;       // film position in the previous frame
+    float shutter_t;  // time at which the surface was hit, or kAnyTime if it stands still
+    Half wanted;      // samples for this frame, the regular ones included
+    u16 taps;         // which of the four pixels around (x, y) show the same surface, one bit each;
+                      // kHasPrevious is set if there is a previous position at all
 };
+static_assert(sizeof(Track) == 16, "Track layout");
+SORA_CONSTANT float kAnyTime = -1.0f;
+SORA_CONSTANT u32 kAllTaps = 15u;
+SORA_CONSTANT u32 kHasPrevious = 16u;
 
 // --- Light transport ----------------------------------------------------------------------------
 
@@ -64,50 +78,47 @@ struct LightMotion {
 // Result of one path. Radiance that arrives along the first scattered ray is multiplied by the two
 // weights, which split it into the diffuse signal (without albedo) and the specular signal.
 struct PathSlot {
-    Vec3 diffuse;
-    float diffuse_weight;
-    Vec3 specular;
-    float specular_nearness;  // sum of luminance times nearness() of what is reflected
-    Vec3 specular_weight;
+    Half3 diffuse, specular;
+    Half3 specular_weight;
+    Half3 arrived;  // radiance that came along the first scattered ray
+    Half diffuse_weight;
+    Half nearness;  // of what that ray hits
     u32 pixel;
-    u32 sample;           // number of the sample within the pixel, over the whole sequence
-    float first_nearness;  // of the first scattered ray's hit
-    Vec3 arrived;          // radiance that came along the first scattered ray
-    float shutter_t;       // every ray of the path sees the world at this time
+    u32 sample;       // ChainSample, packed
+    float shutter_t;  // every ray of the path sees the world at this time
 };
-static_assert(sizeof(PathSlot) == 72, "PathSlot layout");
+static_assert(sizeof(PathSlot) == 40, "PathSlot layout");
 
 struct PathRay {
     Vec3 origin;
     u32 slot;
-    Vec3 direction;
+    u32 direction;  // octahedral
     float brdf_pdf;
-    Vec3 throughput;  // since the first scattered ray
-    u32 key;          // seed of the path's random numbers
+    Half3 throughput;  // since the first scattered ray
+    Half pad0;
 };
-static_assert(sizeof(PathRay) == 48, "PathRay layout");
+static_assert(sizeof(PathRay) == 32, "PathRay layout");
 
-// Where a PathRay ended.
-struct PathHit {
+// Where a ray ended.
+struct RayHit {
     float distance;
     u32 instance;  // kNoHit on a miss
     u32 primitive;
     float b1, b2;
-    u32 pad0, pad1, pad2;
 };
-static_assert(sizeof(PathHit) == 32, "PathHit layout");
+static_assert(sizeof(RayHit) == 20, "RayHit layout");
 
 // A light sample waiting for its visibility; if nothing is in the way, its radiance arrives along the
 // first scattered ray of the path in `slot`.
 struct ShadowRay {
     Vec3 origin;
     u32 slot;
-    Vec3 direction;
-    float distance;
-    Vec3 radiance;
+    Vec3 to_light;  // all the way
     float shutter_t;
+    Half3 radiance;
+    Half pad0;
 };
-static_assert(sizeof(ShadowRay) == 48, "ShadowRay layout");
+static_assert(sizeof(ShadowRay) == 40, "ShadowRay layout");
 
 struct SlotRange {
     u32 first, count;
@@ -118,91 +129,127 @@ struct SlotRange {
 // The samples form two independent chains, A and B, that never exchange data. Half their difference
 // is an unbiased estimate of the noise in their mean, however correlated each chain is in time.
 struct ChainPair {
-    Vec3 a;
-    float count_a;
-    Vec3 b;
-    float count_b;
+    Vec3 a, b;
+    float count_a, count_b;
 };
-struct Accumulated {
-    ChainPair diffuse, specular;
-    float nearness;         // of what the surface reflects, weighted by luminance
-    float nearness_weight;
-    float pad0, pad1;
-};
-static_assert(sizeof(Accumulated) == 80, "Accumulated layout");
 
-// One pixel of both signals while they are filtered. The chains stay apart until the end: only what
-// both agree on counts as an edge. In half precision, scaled by FastParams::signal_scale so that the
-// brightest light of the scene has room above it; the result is assembled in single precision.
+// The samples of this frame: their means, which stay in range however many there are, and their numbers.
+struct ChainMeans {
+    Half3 diffuse_a, diffuse_b, specular_a, specular_b;
+    Half count_a, count_b;
+};
+static_assert(sizeof(ChainMeans) == 28, "ChainMeans layout");
+
+// Means over all frames, for one signal; kNoColor in a chain that has no samples yet. The two signals are looked up
+// at different places, and what they are worth in samples decides where to sample next, so all three have planes
+// of their own.
+struct History {
+    Half3 a, b;
+};
+struct HistoryCounts {
+    Half diffuse_a, diffuse_b, specular_a, specular_b;
+};
+static_assert(sizeof(History) == 12 && sizeof(HistoryCounts) == 8, "History layout");
+SORA_CONSTANT float kNoColor = -1.0f;
+
+// Of what a surface reflects: weighted sum of nearness(), and the sum of the weights.
+struct Nearness {
+    Half sum, weight;
+};
+
+// One pixel of both signals while they are filtered: the mean of the two chains, and in w half the
+// difference of their brightness. Only what both chains agree on counts as an edge.
 struct FilteredSignal {
-#if defined(__METAL_VERSION__)
-    metal::packed_half3 diffuse_a;
-    half diffuse_deviation;  // noise of one chain: root of the variance summed over RGB
-    metal::packed_half3 diffuse_b;
-    half specular_deviation;
-    metal::packed_half3 specular_a;
-    half share_a;  // of chain A in the final mean
-    metal::packed_half3 specular_b;
-    half pad0;
-#else
-    std::uint16_t bits[16];
-#endif
+    Half4 diffuse, specular;
 };
-static_assert(sizeof(FilteredSignal) == 32, "FilteredSignal layout");
+static_assert(sizeof(FilteredSignal) == 16, "FilteredSignal layout");
 
-// How hard a pixel is: relative variance that one sample would leave after filtering, for each signal.
-// Divided by the variance that is acceptable it gives the number of samples the pixel needs.
-struct Demand {
-    float diffuse, specular;
+// What the filter has to know about a surface.
+struct FilterGuide {
+    float depth;  // zero marks pixels that have nothing to filter
+    u32 surface;  // octahedral normal, 11 bits per axis, and 10 bits that tell instances and sides apart
 };
+static_assert(sizeof(FilterGuide) == 8, "FilterGuide layout");
+SORA_CONSTANT float kMaxLobe = 256.0f;  // pixels
 
-// Difference between the new and the accumulated diffuse light over one tile, relative to the latter.
+// The new light of one tile compared with the accumulated one, for one signal; sums over the pixels.
+struct SignalChange {
+    float level;       // old light
+    float difference;  // new minus old
+    float squares;     // of the differences
+    float old_noise;   // variance that the history expects of the differences
+    float step;        // by which the light samples of the previous frame would come out differently now
+    float step_squares;
+};
 struct TileChange {
-    float count;      // pixels compared
-    float sum;        // of their differences
-    float new_noise;  // variance of that sum, judged by the new samples
-    float old_noise;  // the same judged by the history, which has met the rare bright paths as well
-    float samples;    // new ones per chain, summed over the pixels
-    float pad0, pad1, pad2;
+    SignalChange diffuse, specular;
+    float count;    // of pixels
+    float samples;  // new ones per chain
 };
 SORA_CONSTANT u32 kChangeTile = 8u;  // pixels along one side, one threadgroup
 
-struct FilterGuide {
-    float depth;  // zero marks pixels that have nothing to filter
-    u32 normal;
-    u32 surface;  // instance and side; signals never mix across different values
-    u32 lobe;     // two unorm16: roughness, and the size of the reflection's own blur, see kMaxLobe
+// Samples per chain that the history of a tile may still stand for.
+struct HistoryLimit {
+    float diffuse, specular;
 };
-SORA_CONSTANT float kMaxLobe = 256.0f;  // pixels
 
 // --- Settings -------------------------------------------------------------------------------------
 
 // Light samples. RIS picks one of many candidates by its unshadowed contribution. One BRDF sample
 // competes with the light samples for the same light; its weight must not depend on where the
-// candidates come from, so all of them count as kLightShare samples.
-SORA_CONSTANT u32 kLightCandidates = 16u;   // of each reservoir at the first hit
-SORA_CONSTANT u32 kBounceCandidates = 32u;  // of the extra samples, and at every later hit
+// candidates come from, so all of them count as k...LightShare samples.
+SORA_CONSTANT u32 kLightCandidates = 16u;  // of each reservoir at the first hit
+SORA_CONSTANT u32 kExtraCandidates = 32u;  // of each extra sample there
 SORA_CONSTANT float kLightShare = 32.0f;
-SORA_CONSTANT u32 kSpatialNeighbors = 2u;
-SORA_CONSTANT float kSpatialRadius = 20.0f;  // pixels
-SORA_CONSTANT float kReservoirCap = 20.0f;   // M_max, candidates that a reused reservoir may stand for
+SORA_CONSTANT u32 kBounceCandidates = 16u;  // at every later hit
+SORA_CONSTANT float kBounceLightShare = 16.0f;
+SORA_CONSTANT float kSpatialRadiusMin = 6.0f;  // pixels
+SORA_CONSTANT float kSpatialRadiusMax = 8.0f;
+SORA_CONSTANT float kReservoirCap = 20.0f;  // M_max, candidates that a reused reservoir may stand for
 
-// Accumulated samples that the history may stand for, in each chain. Reflections keep almost none:
-// they move in ways that motion vectors only approximate.
+// Scattering events that get a dispatch of their own, before the rest of all paths is traced in one.
+SORA_CONSTANT u32 kSingleBounces = 3u;
+
+// Diffuse light only comes from the previous frame if it has travelled at least this far, in pixels of the surface
+// that sent it. The filter has blurred it, and in the corner between two surfaces, where each would light the other
+// with it, the error would add up from frame to frame.
+SORA_CONSTANT float kCachedReach = 16.0f;
+// Such light has been scattered any number of times. So it is only taken by paths that may be scattered at least
+// this often, for which the difference is small.
+SORA_CONSTANT u32 kUncutBounces = 6u;
+
+// Russian roulette never ends a path with a smaller chance than this. The first scattered ray plays it too,
+// where the history needs no news and the ray goes to the diffuse lobe.
+SORA_CONSTANT float kLeastSurvival = 0.25f;
+
+// Accumulated samples that the diffuse history may stand for, in each chain; see also specular_memory().
 SORA_CONSTANT float kDiffuseMemory = 32.0f;
-SORA_CONSTANT float kSpecularMemory = 1.0f;
 
 // Adaptive sampling. A pixel gets as many samples as bring its relative variance after filtering down
 // to kGoodVariance, judged by what the previous frame left there.
-SORA_CONSTANT float kGoodVariance = 0.0005f;
-SORA_CONSTANT float kMaxExtraSamples = 32.0f;
+SORA_CONSTANT float kGoodVariance = 0.001f;
+SORA_CONSTANT float kMaxExtraSamples = 8.0f;
 SORA_CONSTANT u32 kFirstFrameSamples = 64u;  // without any history
-SORA_CONSTANT u32 kRevealedSamples = 16u;    // for a surface that has just come into view
+SORA_CONSTANT u32 kRevealedSamples = 4u;     // for a surface that has just come into view
+SORA_CONSTANT float kReflectionSamples = 6.0f;  // that the history of a visible reflection should stand for
+
+// After a change of the scene, the new light is compared with the history for this many frames. Until then the
+// history may still show the old light somewhere. Paths take light only from pixels where it has been left alone
+// for long enough to stand for at least the second number of samples.
+SORA_CONSTANT u32 kSettlingFrames = 8u;
+SORA_CONSTANT float kUndisturbedSamples = 8.0f;
+// Standard deviations by which the two have to differ to pass for a change: over one tile, and less by the
+// second number for every ring of tiles around it.
+SORA_CONSTANT float kChangeDeviations = 5.0f;
+SORA_CONSTANT float kChangeDeviationsPerRing = 0.5f;
+// The same for light samples that are taken a second time, where nothing but a change makes a difference. The
+// lag that is left counts this many times as much as noise does.
+SORA_CONSTANT float kStepDeviations = 1.0f;
+SORA_CONSTANT float kLagWeight = 2.0f;
 
 // Edge-stopping functions of the wavelet filter.
-SORA_CONSTANT u32 kWaveletPasses = 5u;
-SORA_CONSTANT float kDiffuseEdge = 3.0f;    // colour difference, in standard deviations of the noise
-SORA_CONSTANT float kSpecularEdge = 2.5f;
+SORA_CONSTANT u32 kWaveletPasses = 4u;
+SORA_CONSTANT float kColorEdge = 1.75f;  // colour difference, in standard deviations of the noise
 SORA_CONSTANT float kNormalPower = 64.0f;
 SORA_CONSTANT float kPlaneTolerance = 0.005f;  // distance from the tangent plane, relative to the depth
 SORA_CONSTANT float kFilteredPixels = 200.0f;  // that the filter averages, roughly
@@ -210,7 +257,10 @@ SORA_CONSTANT float kFilteredPixels = 200.0f;  // that the filter averages, roug
 // Primary rays for pixels that show more than one surface.
 SORA_CONSTANT u32 kEdgeRays = 8u;
 SORA_CONSTANT u32 kMovingEdgeRays = 32u;  // in scenes with motion blur
-SORA_CONSTANT u32 kOutlineRays = 128u;    // where the outline of a light passes
+SORA_CONSTANT u32 kOutlineRays = 64u;     // where something covers a part of a light's outline
+SORA_CONSTANT u32 kEdgeThreads = 8u;      // that share the rays of a pixel
+SORA_CONSTANT u32 kLightSteps = 16u;      // positions of a moving light over the shutter interval
+SORA_CONSTANT u32 kLightThreads = 65536u;  // that draw lights, roughly; those of one light share its rows
 
 // --- Parameters -----------------------------------------------------------------------------------
 
@@ -218,19 +268,24 @@ SORA_CONSTANT u32 kFastTemporalReuse = 1u;
 SORA_CONSTANT u32 kFastSpatialReuse = 2u;
 SORA_CONSTANT u32 kFastHistory = 4u;  // the buffers of the previous frame are valid
 SORA_CONSTANT u32 kFastDenoise = 8u;  // accumulate, filter and take extra samples
+SORA_CONSTANT u32 kFastSettled = 16u;       // nothing but the camera has changed for kSettlingFrames
+SORA_CONSTANT u32 kFastSameLights = 32u;    // the reservoirs of the previous frame name the lights as this one does
+SORA_CONSTANT u32 kFastKnownLight = 64u;    // paths may take light from what the previous frame shows
 
 struct FastParams {
     CameraBasis camera, previous_camera;
     Vec3 environment;
-    float signal_scale;  // from radiance to the units of FilteredSignal
+    float signal_scale;           // from radiance to the units of the half precision records
+    float previous_signal_scale;  // of the history
     u32 width, height;
     u32 seed;
-    u32 frame;  // within the sequence
-    // Numbers of the first regular and the first extra sample of this frame. Even numbers belong to
-    // chain A, odd ones to chain B; none is used twice in a sequence.
-    u32 first_sample, first_extra;
+    u32 frame;                  // within the sequence
+    u32 first_sample;           // number of this frame's first regular one, over the whole sequence
+    u32 previous_first_sample;  // the same for the frame before,
+    u32 previous_layers;        // and how many reservoirs its pixels have
     u32 spp, max_bounces;
     u32 light_count;
+    u32 light_bands;  // threads for each light, and for each of its steps if anything moves
     u32 flags;
     u32 fresh_samples;   // that a pixel without history gets
     u32 extra_capacity;  // path slots for the extra samples of a frame with history
@@ -247,8 +302,9 @@ struct FastPass {
     u32 depth;  // scattering events so far
     u32 in_queue;
 
-    u32 step;    // of the wavelet filter
-    u32 source;  // which of the two signal buffers is read
+    u32 step;           // of the wavelet filter
+    u32 source;         // which of the two signal buffers is read
+    float correlation;  // see pass_correlation()
 };
 
 struct FastCounters {
@@ -261,7 +317,7 @@ struct FastCounters {
     u32 extra_groups[3];
     u32 edge_count;
     u32 edge_groups[3];
-    u32 wanted_samples;  // sum of Track::wanted
+    u32 wanted_samples;  // extra ones, over all pixels
     u32 path_rays, shadow_rays;
     u32 nan_count, inf_count;
     u32 time_mismatch_count;
@@ -288,37 +344,53 @@ struct FastBindings {
     SORA_GPU_POINTER(Material) materials;
     SORA_GPU_POINTER(LightItem) light_items;
     SORA_GPU_POINTER(LightTriangle) lights;
+    SORA_GPU_POINTER(AliasEntry) light_table;
     SORA_GPU_POINTER(LightMotion) light_motion;
 
-    SORA_GPU_BUFFER(SurfacePosition) positions;
-    SORA_GPU_BUFFER(SurfaceIdentity) identities;
-    SORA_GPU_BUFFER(SurfaceMaterial) surface_materials;
-    SORA_GPU_BUFFER(SurfaceMotion) motion;
+    SORA_GPU_BUFFER(SurfacePoint) surfaces;
+    SORA_GPU_POINTER(SurfacePoint) previous_surfaces;
     SORA_GPU_BUFFER(Track) tracks;
-    SORA_GPU_POINTER(SurfacePosition) previous_positions;
-    SORA_GPU_POINTER(SurfaceIdentity) previous_identities;
 
-    SORA_GPU_BUFFER(Reservoir) initial_reservoirs;  // chain A, then chain B
-    SORA_GPU_BUFFER(Reservoir) reservoirs;
-    SORA_GPU_POINTER(Reservoir) previous_reservoirs;
+    SORA_GPU_BUFFER(PackedReservoir) reservoirs;  // of the first regular sample, then of the second
+    SORA_GPU_POINTER(PackedReservoir) previous_reservoirs;
+    SORA_GPU_BUFFER(Half2) direct;  // luminance of what the first of them turned out to be worth, for both signals
+    SORA_GPU_POINTER(Half2) previous_direct;
 
     SORA_GPU_BUFFER(PathSlot) slots;  // spp per pixel, then the extra samples
     SORA_GPU_BUFFER(SlotRange) extra_ranges;
     SORA_GPU_BUFFER(PathRay) rays[2];
-    SORA_GPU_BUFFER(PathHit) hits;
+    SORA_GPU_BUFFER(RayHit) hits;
     SORA_GPU_BUFFER(ShadowRay) shadow_rays;
 
-    SORA_GPU_BUFFER(Accumulated) sums;
-    SORA_GPU_BUFFER(Accumulated) history;
-    SORA_GPU_POINTER(Accumulated) previous_history;
+    SORA_GPU_BUFFER(ChainMeans) means;
+    SORA_GPU_BUFFER(Nearness) sum_nearness;
+    SORA_GPU_BUFFER(History) diffuse_history;
+    SORA_GPU_BUFFER(History) specular_history;
+    SORA_GPU_POINTER(History) previous_diffuse_history;
+    SORA_GPU_POINTER(History) previous_specular_history;
+    SORA_GPU_BUFFER(HistoryCounts) counts;
+    SORA_GPU_POINTER(HistoryCounts) previous_counts;
+    SORA_GPU_BUFFER(Nearness) nearness;
+    SORA_GPU_POINTER(Nearness) previous_nearness;
     SORA_GPU_BUFFER(TileChange) tiles;
-    SORA_GPU_BUFFER(float) history_limits;  // per tile, in samples per chain
-    SORA_GPU_BUFFER(Demand) demand;
-    SORA_GPU_POINTER(Demand) previous_demand;
+    SORA_GPU_BUFFER(HistoryLimit) history_limits;
+    // Filtered diffuse light, for paths of the next frame that end here. In w: one if the 3 x 3 pixels around show a
+    // single surface, else zero.
+    SORA_GPU_BUFFER(Half4) light;
+    SORA_GPU_POINTER(Half4) previous_light;
+    SORA_GPU_BUFFER(Half) needed;  // samples that each pixel could still use, for the next frame
+    SORA_GPU_POINTER(Half) previous_needed;
+
     SORA_GPU_BUFFER(FilterGuide) guides;
+    SORA_GPU_BUFFER(u32) lobes;  // two unorm16: roughness, and the size of a reflection's own blur, see kMaxLobe
     SORA_GPU_BUFFER(FilteredSignal) signals[2];
-    SORA_GPU_BUFFER(u32) edges;  // pixels that show more than one surface
-    SORA_GPU_BUFFER(u32) marks;
+    // Of both signals: root of the variance summed over RGB, then the samples that a pixel stands for.
+    SORA_GPU_BUFFER(Half4) deviations[2];
+
+    // Pixels that show more than one surface. While the outlines of lights are drawn, one word for each pixel
+    // instead: which points in it a light covers.
+    SORA_GPU_BUFFER(u32) edges;
+    SORA_GPU_BUFFER(u32) marks;  // of light outlines, see fast_mark_lights()
     SORA_GPU_BUFFER(Vec3) linear;
 };
 

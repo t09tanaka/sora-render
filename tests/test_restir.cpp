@@ -1,9 +1,12 @@
-// Arithmetic behind the fast mode, on the CPU: light selection, resampled importance sampling with its
-// MIS weights, the screen-space sampler, and the helpers of the denoiser.
+// Arithmetic behind the light transport of the fast mode, on the CPU: light selection, resampled importance
+// sampling with its MIS weights, thinned paths, and the random numbers of the two sample chains.
+#include <complex>
+#include <numbers>
 #include <random>
+#include <set>
+#include <utility>
 
 #include "core/scene.hpp"
-#include "sora/shared/filter.h"
 #include "sora/shared/restir.h"
 #include "test_util.hpp"
 
@@ -75,36 +78,52 @@ void weighted_selection() {
     CHECK(contribution_weight(3.0f, 0.0f) == 0.0f);
 }
 
-// --- A small lit scene: two shading points and lights that face them, turn away or dip below them ---
+// Records keep what is put into them.
+void packed_records() {
+    for (int i = 0; i < 1000; ++i) {
+        Reservoir r = empty_reservoir();
+        r.light = i == 0 ? kNoLight : i == 1 ? kNoPackedLight - 1u : static_cast<u32>(rng()) % 100000u;
+        r.b1 = uniform();
+        r.b2 = uniform();
+        r.weight = 1e6f * uniform();
+        r.target = 1e-6f * uniform();
+        r.count = static_cast<float>(rng() % 256u);
+        const Reservoir u = unpack_reservoir(pack_reservoir(r));
+        CHECK(u.light == r.light && u.b1 == r.b1 && u.b2 == r.b2 && u.weight == r.weight && u.target == r.target &&
+              u.count == r.count);
+    }
+    const Reservoir none = unpack_reservoir(pack_reservoir(empty_reservoir()));
+    CHECK(none.light == kNoLight && none.count == 0 && none.weight == 0);
 
-LightTriangle light(Vec3 v0, Vec3 e1, Vec3 e2, Vec3 emission) {
-    LightTriangle l{};
-    l.v0 = v0;
-    l.edge1 = e1;
-    l.edge2 = e2;
-    l.emission = emission;
-    l.area = 0.5f * length(cross(e1, e2));
-    return l;
+    // The corner of a light is set off a little to its bright side, by enough to matter where it is.
+    for (float far : {0.0f, 300.0f}) {
+        const Vec3 corner = vec3(far + 1, 2, 3), e1 = vec3(0.3f, 0, 0.1f), e2 = vec3(0, 0.2f, 0.1f);
+        const LightTriangle l = light_triangle(corner, e1, e2, vec3(1.0f), 1.0f);
+        const Vec3 normal = normalize(cross(e1, e2));
+        CHECK(std::abs(length(l.area_normal) - 0.5f * length(cross(e1, e2))) < 1e-6f);
+        CHECK(dot(l.v0 - corner, normal) > 0.5e-4f && dot(l.v0 - corner, normal) < 4e-4f * std::max(far, 1.0f));
+        CHECK(length(light_corner(l) - corner) < 1e-6f * std::max(far, 4.0f));
+    }
 }
+
+// --- A small lit scene: two shading points and lights that face them, turn away or dip below them ---
 
 struct Lighting {
     std::vector<LightTriangle> lights;
+    std::vector<AliasEntry> table;
 
     Lighting() {
-        lights = {light({-1, 2, -1}, {0.5f, 0, 0}, {0, 0, 0.5f}, vec3(10, 8, 5)),
-                  light({1, 1, 0}, {0, 0.7f, 0.1f}, {0, 0, 0.8f}, vec3(1, 4, 9)),
-                  light({0.3f, 0.5f, 0.2f}, {0.05f, 0, 0}, {0, 0, 0.05f}, vec3(200, 200, 200)),
-                  light({2, -0.3f, -1}, {0, 0, 2}, {0, 1.5f, 0}, vec3(3, 3, 3)),       // half below the floor
-                  light({-0.5f, 1, 0}, {0, 0, 0.5f}, {0.5f, 0, 0}, vec3(50, 50, 50))};  // faces away
+        lights = {
+            light_triangle({-1, 2, -1}, {0.5f, 0, 0}, {0, 0, 0.5f}, vec3(10, 8, 5), 0),
+            light_triangle({1, 1, 0}, {0, 0.7f, 0.1f}, {0, 0, 0.8f}, vec3(1, 4, 9), 0),
+            light_triangle({0.3f, 0.5f, 0.2f}, {0.05f, 0, 0}, {0, 0, 0.05f}, vec3(200, 200, 200), 0),
+            light_triangle({2, -0.3f, -1}, {0, 0, 2}, {0, 1.5f, 0}, vec3(3, 3, 3), 0),         // half below the floor
+            light_triangle({-0.5f, 1, 0}, {0, 0, 0.5f}, {0.5f, 0, 0}, vec3(50, 50, 50), 0)};  // faces away
         std::vector<double> power;
-        for (const LightTriangle& l : lights) power.push_back(luminance(l.emission) * l.area);
+        for (const LightTriangle& l : lights) power.push_back(luminance(l.emission) * length(l.area_normal));
         const auto items = lights_with(power);
-        const auto table = scene::build_alias_table(items);
-        for (std::size_t i = 0; i < lights.size(); ++i) {
-            lights[i].pick_pdf = items[i].pick_pdf;
-            lights[i].alias = table[i].alias;
-            lights[i].alias_threshold = table[i].threshold;
-        }
+        table = scene::build_alias_table(items);
+        for (std::size_t i = 0; i < lights.size(); ++i) lights[i].pick_pdf = items[i].pick_pdf;
     }
 
     static Vec3 color(const ShadingPoint& x, const LightTriangle& l, const LightContribution& c) {
@@ -128,16 +147,19 @@ struct Lighting {
         return sum;
     }
 
-    // RIS over `count` candidates, as in choose_light().
+    // RIS over `count` candidates, as in choose_light(): stratified over the table, with the points of an R2
+    // set, and judged by the approximate target.
     Reservoir choose(const ShadingPoint& x, int count, float share) const {
-        Reservoir r = empty_reservoir(0);
-        Selection s = begin_selection(uniform());
+        Reservoir r = empty_reservoir();
+        const Sample2 pick = uniform2(), point = uniform2();
+        const TargetPoint at = target_point(x);
+        Selection s = begin_selection(pick.y);
         for (int i = 0; i < count; ++i) {
-            const LightSlot slot = light_slot(uniform(), static_cast<u32>(lights.size()));
-            const u32 index =
-                slot.fraction < lights[slot.index].alias_threshold ? slot.index : lights[slot.index].alias;
-            const Sample2 b = sample_triangle(uniform2());
-            const float target = light_contribution(x, lights[index], b.x, b.y, share).target;
+            const LightSlot slot = light_slot((static_cast<float>(i) + pick.x) / static_cast<float>(count),
+                                              static_cast<u32>(lights.size()));
+            const u32 index = slot.fraction < table[slot.index].threshold ? slot.index : table[slot.index].alias;
+            const Sample2 b = sample_triangle(rotate_r2(point, static_cast<u32>(i)));
+            const float target = light_target(at, lights[index], b.x, b.y, share);
             s = select(s, target / (lights[index].pick_pdf * static_cast<float>(count)));
             if (s.taken) {
                 r.light = index;
@@ -152,7 +174,7 @@ struct Lighting {
     }
 
     float target(const ShadingPoint& x, const Reservoir& r, float share) const {
-        return r.light == kNoLight ? 0.0f : light_contribution(x, lights[r.light], r.b1, r.b2, share).target;
+        return r.light == kNoLight ? 0.0f : light_target(target_point(x), lights[r.light], r.b1, r.b2, share);
     }
     Vec3 value(const ShadingPoint& x, const Reservoir& r, float share) const {
         if (r.light == kNoLight) return vec3(0.0f);
@@ -197,54 +219,59 @@ void resampling_is_unbiased() {
             const ShadingPoint x = point_at({0, 0, 0}, up, roughness, metallic);
             const ShadingPoint y = point_at({0.4f, 0.1f, 0.2f}, tilted, roughness, metallic);
             const auto expected = lit.reference(x, share);
-            Mean one, many, temporal, spatial;
+            Mean one, many, reused;
             constexpr int kTrials = 200000;
             for (int i = 0; i < kTrials; ++i) {
                 one.add(lit.value(x, lit.choose(x, 1, share), share));
                 const Reservoir own = lit.choose(x, 16, share), other = lit.choose(y, 16, share);
                 many.add(lit.value(x, own, share));
 
-                // Two reservoirs of different surface points with the balance heuristic, the older one
-                // standing for more candidates than it has.
-                {
-                    const float count = 20;
-                    Selection s = begin_selection(uniform());
-                    Reservoir kept = own;
-                    s = select(s, mis_balance(own.count * own.target, count * lit.target(y, own, share)) * own.target *
-                                      own.weight);
-                    const float here = lit.target(x, other, share);
-                    s = select(s, mis_balance(count * other.target, own.count * here) * here * other.weight);
-                    if (s.taken) {
-                        kept = other;
-                        kept.target = here;
-                    }
-                    kept.weight = contribution_weight(s.sum, kept.target);
-                    temporal.add(lit.value(x, kept, share));
+                // The reservoir of a different surface point, an earlier one that stands for more candidates
+                // than it has, joined to that of the point itself as in fast_reservoirs().
+                const float count = 20;
+                Reservoir kept = own;
+                Selection s = begin_selection(uniform());
+                s = select(s, mis_balance(own.count * own.target, count * lit.target(y, own, share)) * own.target *
+                                  own.weight);
+                const float here = lit.target(x, other, share);
+                s = select(s, mis_balance(count * lit.target(y, other, share), own.count * here) * here * other.weight);
+                if (s.taken) {
+                    kept = other;
+                    kept.target = here;
                 }
-                // Pairwise MIS with one usable neighbour and one that was rejected.
-                {
-                    const float n = 2;
-                    Selection s = begin_selection(uniform());
-                    Reservoir kept = own;
-                    const float here = lit.target(x, other, share);
-                    float own_share = 1 / n;  // of the rejected one
-                    own_share += mis_canonical_term(other.count, lit.target(y, own, share), own.count, own.target, n);
-                    s = select(s, mis_neighbor(other.count, other.target, own.count, here, n) * here * other.weight);
-                    if (s.taken) {
-                        kept = other;
-                        kept.target = here;
-                    }
-                    s = select(s, own_share * own.target * own.weight);
-                    if (s.taken) kept = own;
-                    kept.weight = contribution_weight(s.sum, kept.target);
-                    spatial.add(lit.value(x, kept, share));
-                }
+                kept.weight = contribution_weight(s.sum, kept.target);
+                reused.add(lit.value(x, kept, share));
             }
-            std::printf("roughness %.1f metallic %.0f: z = %.2f (1 candidate) %.2f (16) %.2f (temporal) %.2f (spatial)\n",
-                        roughness, metallic, one.z(expected), many.z(expected), temporal.z(expected), spatial.z(expected));
-            for (const Mean* m : {&one, &many, &temporal, &spatial}) CHECK(m->z(expected) < 4.5);
+            std::printf("roughness %.1f metallic %.0f: z = %.2f (1 candidate) %.2f (16) %.2f (reuse)\n", roughness,
+                        metallic, one.z(expected), many.z(expected), reused.z(expected));
+            for (const Mean* m : {&one, &many, &reused}) CHECK(m->z(expected) < 4.5);
             CHECK(many.sum2[1] < one.sum2[1]);  // and it is worth the effort
         }
+}
+
+// Reservoirs choose by an approximation. It may be off, but must not be blind to any light that counts.
+void cheap_target_sees_every_light() {
+    const Lighting lit;
+    std::vector<double> ratios;
+    for (int i = 0; i < 200000; ++i) {
+        const Vec3 normal = normalize(vec3(0.6f * uniform() - 0.3f, 1, 0.6f * uniform() - 0.3f));
+        const ShadingPoint x = point_at({2 * uniform() - 1, 0.3f * uniform(), 2 * uniform() - 1}, normal,
+                                        0.05f + 0.95f * uniform(), static_cast<float>(rng() % 3) * 0.5f);
+        const LightTriangle& l = lit.lights[rng() % lit.lights.size()];
+        const Sample2 b = sample_triangle(uniform2());
+        const float exact = light_contribution(x, l, b.x, b.y, 32).target,
+                    cheap = light_target(target_point(x), l, b.x, b.y, 32);
+        CHECK((exact > 0) == (cheap > 0) && std::isfinite(cheap));
+        if (exact > 0) ratios.push_back(cheap / exact);
+    }
+    std::sort(ratios.begin(), ratios.end());
+    const auto at = [&](double share) { return ratios[static_cast<std::size_t>(share * double(ratios.size() - 1))]; };
+    std::printf("approximate target over the exact one: least %.2f  1%% %.2f  median %.2f  99%% %.2f\n", at(0),
+                at(0.01), at(0.5), at(0.99));
+    CHECK(ratios.size() > 50000);
+    // Where it is too low, a sample that is chosen after all gets a weight as much too high. The opposite
+    // only wastes samples.
+    CHECK(at(0) > 0.2 && at(0.01) > 0.7 && std::abs(at(0.5) - 1) < 0.1 && at(0.99) < 10);
 }
 
 // Light samples and BRDF samples split every direction between them without a gap or an overlap.
@@ -259,9 +286,9 @@ void light_and_brdf_shares_add_up() {
         const LightContribution alone = light_contribution(x, l, b.x, b.y, 1e18f),
                                 shared = light_contribution(x, l, b.x, b.y, 32);
         if (!(alone.target > 0)) continue;
-        const float cos_light = -dot(normalize(cross(l.edge1, l.edge2)), shared.direction);
-        const float light_pdf = area_to_solid_angle(l.pick_pdf / l.area, shared.distance * shared.distance, cos_light);
-        const float brdf_pdf = eval_brdf(x.material, x.brdf.wo, to_local(x.basis, shared.direction)).pdf;
+        const float area = length(l.area_normal), cos_light = -dot(l.area_normal, shared.direction) / area;
+        const float light_pdf = area_to_solid_angle(l.pick_pdf / area, shared.distance * shared.distance, cos_light);
+        const float brdf_pdf = eval_brdf_terms(x.material, x.brdf, to_local(x.basis, shared.direction)).pdf;
         worst = std::max<double>(
             worst, std::abs(shared.target / alone.target + light_share_of_brdf(brdf_pdf, light_pdf, 32) - 1));
     }
@@ -269,16 +296,8 @@ void light_and_brdf_shares_add_up() {
     CHECK(worst < 1e-3);
 
     for (int i = 0; i < 1000; ++i) {
-        const float own_count = 1 + 30 * uniform(), own_target = uniform();
-        const int n = 1 + static_cast<int>(rng() % 4);
-        float sum = 0;
-        for (int k = 0; k < n; ++k) {
-            const bool rejected = rng() % 3 == 0;
-            const float count = rejected ? 0 : 1 + 30 * uniform(), target = rng() % 4 == 0 ? 0 : uniform();
-            sum += mis_neighbor(count, target, own_count, own_target, static_cast<float>(n)) +
-                   mis_canonical_term(count, target, own_count, own_target, static_cast<float>(n));
-        }
-        CHECK(std::abs(sum - 1) < 1e-5f);
+        const float mine = i % 5 == 0 ? 0 : 30 * uniform(), other = i % 7 == 0 ? 0 : 30 * uniform();
+        CHECK(std::abs(mis_balance(mine, other) + mis_balance(other, mine) - (mine + other > 0 ? 1 : 0)) < 1e-6f);
     }
 }
 
@@ -295,7 +314,7 @@ void split_brdf() {
                 wo = normalize(wo);
                 wi = normalize(wi);
                 const BrdfEval whole = eval_brdf(m, wo, wi);
-                const BrdfTerms parts = eval_brdf_terms(m, brdf_point(m, wo), wi);
+                const BrdfTerms parts = eval_brdf_terms(m, brdf_point(m, wo, kLeastSpecular), wi);
                 const Vec3 f = m.base_color * parts.diffuse + parts.specular;
                 worst = std::max<double>(worst, std::abs(f.y - whole.f.y) / whole.f.y);
                 worst = std::max<double>(worst, std::abs(parts.pdf - whole.pdf) / whole.pdf);
@@ -303,6 +322,45 @@ void split_brdf() {
         }
     std::printf("split BRDF: worst relative difference %.1e\n", worst);
     CHECK(worst < 1e-5);
+}
+
+// Leaving out rays of the diffuse lobe and dividing the rest by thinned_pdf() changes no mean, whatever the
+// share and however small the chance of a reflection is.
+void thinned_paths_are_unbiased() {
+    const auto light = [](Vec3 wi) { return 1.0f + 3.0f * wi.x * wi.x + (wi.y > 0.8f ? 5.0f : 0.0f); };
+    for (float metallic : {0.0f, 0.5f})
+        for (float roughness : {0.2f, 0.7f}) {
+            const Material m = scene::make_material({0.8f, 0.6f, 0.4f}, roughness, metallic);
+            const BrdfPoint b = brdf_point(m, normalize(vec3(0.5f, -0.2f, 0.7f)), kLeastReflected);
+            CHECK(b.p_spec >= kLeastReflected);
+            const auto run = [&](float survival, int count, Mean& mean) {
+                double traced = 0;
+                for (int i = 0; i < count; ++i) {
+                    const float u_lobe = uniform();
+                    Vec3 value = vec3(0.0f);
+                    if (u_lobe < b.p_spec || uniform() < survival) {
+                        ++traced;
+                        const Vec3 wi = sample_direction(b, u_lobe, uniform2());
+                        if (wi.z > 0) {
+                            const BrdfTerms f = eval_brdf_terms(m, b, wi);
+                            const Vec3 sum = m.base_color * f.diffuse + f.specular;
+                            value = sum * (light(wi) * wi.z / thinned_pdf(b, f.pdf, wi.z, survival));
+                        }
+                    }
+                    mean.add(value);
+                }
+                return traced / count;
+            };
+            Mean all, some;
+            const double full = run(1.0f, 2000000, all), share = run(0.25f, 2000000, some);
+            const double n = all.n;
+            const std::array<double, 3> expected = {all.sum[0] / n, all.sum[1] / n, all.sum[2] / n};
+            const double z = some.z(expected) / std::sqrt(2.0);  // the expectation is as noisy at best
+            std::printf("metallic %.1f roughness %.1f: %.0f%% of the rays, z = %.2f\n", metallic, roughness,
+                        100 * share, z);
+            CHECK(full == 1 && std::abs(share - (b.p_spec + 0.25 * (1 - b.p_spec))) < 0.01);
+            CHECK(z < 4.5);
+        }
 }
 
 void samplers() {
@@ -333,34 +391,161 @@ void samplers() {
     CHECK(morton_code(0xffff, 0) == 0x55555555u && morton_code(0, 0xffff) == 0xaaaaaaaau && morton_code(5, 3) == 27u);
 }
 
-void filter_helpers() {
-    double worst_angle = 0;
-    for (int i = 0; i < 100000; ++i) {
-        const float side = i % 2 == 0 ? 1.0f : -1.0f;
-        const Vec3 n = i >= 6 ? direction() : i < 2 ? vec3(side, 0, 0) : i < 4 ? vec3(0, side, 0) : vec3(0, 0, side);
-        worst_angle = std::max<double>(worst_angle, length(unpack_normal(pack_normal(n)) - n));
+// Regular and extra samples share the sequences of their chain. Nobody may use a number twice, neither within
+// a frame nor in a later one, or the same noise would enter the history again and pass for a second opinion.
+void sample_numbers_are_unique() {
+    for (u32 spp : {1u, 2u, 3u, 5u})
+        for (u32 parity : {0u, 1u}) {
+            std::set<std::pair<u32, u32>> used;
+            std::array<u32, 2> counts{};
+            u32 taken = 0;
+            for (u32 frame = 0; frame < 300; ++frame) {
+                std::array<u32, 2> in_frame{};
+                const auto take = [&](ChainSample s) {
+                    CHECK(s.chain < 2u && s.index < 1u << 31);  // packed into one word together
+                    CHECK(used.emplace(s.chain, s.index).second);
+                    ++counts[s.chain];
+                    ++in_frame[s.chain];
+                    ++taken;
+                };
+                for (u32 k = 0; k < spp; ++k) take(regular_sample(frame * spp + k, parity));
+                const u32 extra = frame % 7 == 0 ? kMaxExtraPerFrame : frame % 3;
+                for (u32 k = 0; k < extra; ++k) take(extra_sample(frame, (frame + 1u) * spp, k, parity));
+                // Within a frame the chains take turns, extra samples included.
+                CHECK(std::max(in_frame[0], in_frame[1]) - std::min(in_frame[0], in_frame[1]) <= 1u);
+            }
+            CHECK(used.size() == taken);
+        }
+    // One sample per frame: a pixel updates one chain at a time, its four neighbours the other one, and the
+    // next frame has it the other way round.
+    for (u32 frame = 0; frame < 16; ++frame)
+        for (u32 parity : {0u, 1u}) {
+            const u32 chain = regular_sample(frame, parity).chain;
+            CHECK(regular_sample(frame, parity ^ 1u).chain != chain);
+            CHECK(regular_sample(frame + 1, parity).chain != chain);
+            CHECK(regular_sample(frame + 2, parity).index == regular_sample(frame, parity).index + 1u);
+        }
+}
+
+// With one sample per frame, the pixels that belong to a chain form one colour of a checkerboard. Every block
+// of 16 neighbours on that lattice fills all elementary intervals of each decision.
+void checkerboards_are_stratified() {
+    for (u32 parity : {0u, 1u})
+        for (u32 dimension = 0; dimension < 4; ++dimension)
+            for (u32 block = 0; block < 16; ++block)
+                for (u32 columns : {1u, 2u, 4u, 8u, 16u}) {
+                    u32 seen = 0;
+                    std::set<u32> codes;
+                    for (u32 k = 0; k < 16; ++k) {
+                        // x + y = 2u + parity and x - y = 2v + parity - 2^15 with (u, v) in an aligned square.
+                        const u32 u = 0x4000u + 4 * (block % 4) + k % 4, v = 0x4000u + 4 * (block / 4) + k / 4;
+                        const u32 x = u + v - 0x4000u + parity, y = u + 0x4000u - v;
+                        CHECK(((x + y) & 1u) == parity);
+                        codes.insert(morton_code_checkerboard(x, y));
+                        const Sample2 s = sample_2d_chain(3, x, y, regular_sample(5, parity), 1, dimension);
+                        seen |= 1u << (static_cast<u32>(s.x * static_cast<float>(columns)) * (16 / columns) +
+                                       static_cast<u32>(s.y * static_cast<float>(16 / columns)));
+                    }
+                    CHECK(codes.size() == 16 && seen == 0xffffu);
+                }
+}
+
+// Length of the mean of exp(2 pi i phase): near zero if the phases fill the circle, one if they all agree.
+class Phases {
+public:
+    void add(double phase) {
+        sum_ += std::polar(1.0, 2 * std::numbers::pi * phase);
+        ++count_;
     }
-    std::printf("packed normals: worst error %.1e rad\n", worst_angle);
-    CHECK(worst_angle < 1e-4);
-    const u32 packed = pack_unorm16x2(0.25f, 2.0f);
-    CHECK(std::abs(unpack_unorm16(packed) - 0.25f) < 1e-5f && unpack_unorm16(packed >> 16) == 1.0f);
+    double length() const { return std::abs(sum_) / count_; }
 
-    for (float d : {0.1f, 1.0f, 30.0f}) CHECK(std::abs(distance_from_nearness(2, nearness(2, d)) / d - 1) < 1e-4f);
-    // Mirror equation: 1 / image = 1 / object + 2 / radius.
-    CHECK(mirror_image_distance(3, 0, 1) == 3);
-    CHECK(std::abs(mirror_image_distance(3, 1 / 0.5f, 1) - 1 / (1 / 3.0f + 2 / 0.5f)) < 1e-6f);
-    CHECK(mirror_image_distance(3, -10, 1) > 1000);  // a concave mirror past its focus
+private:
+    std::complex<double> sum_;
+    double count_ = 0;
+};
 
-    CHECK(color_weight(vec3(0.0f), 0, 3) == 1 && color_weight(vec3(1.0f), 0, 3) == 0);
-    CHECK(color_weight(vec3(0.1f), 1, 3) > color_weight(vec3(0.5f), 1, 3));
-    CHECK(color_weight(vec3(0.5f), 4, 3) > color_weight(vec3(0.5f), 1, 3));
+// Whatever one decision is, the others have to be free: over the frames of one pixel as well as over the
+// pixels of one frame, within a chain and between the two. Sequences that moved in step, such as rotations
+// of all dimensions by the same increments, would give two uniforms a constant difference or sum.
+void decisions_are_independent() {
+    constexpr u32 kCount = 4096, kDimensions = 5;
+    const double bound = 6 / std::sqrt(double(kCount));  // six standard deviations for independent numbers
+    double worst = 0;
+    for (u32 per_frame : {1u, 2u})
+        for (bool over_time : {true, false}) {
+            std::vector<std::vector<double>> values;  // [chain, dimension, component][sample]
+            for (u32 chain = 0; chain < 2; ++chain)
+                for (u32 dimension = 0; dimension < kDimensions; ++dimension) {
+                    std::vector<double> xs, ys;
+                    for (u32 i = 0; i < kCount; ++i) {
+                        const u32 x = over_time ? 77 : 100 + i % 64, y = over_time ? 40 : 200 + i / 64;
+                        const Sample2 s =
+                            sample_2d_chain(9, x, y, {chain, over_time ? i : 12u}, per_frame, dimension);
+                        xs.push_back(s.x);
+                        ys.push_back(s.y);
+                    }
+                    values.push_back(std::move(xs));
+                    values.push_back(std::move(ys));
+                }
+            for (std::size_t a = 0; a < values.size(); ++a) {
+                Phases alone;
+                for (double v : values[a]) alone.add(v);
+                CHECK(alone.length() < bound);
+                for (std::size_t b = 0; b < a; ++b) {
+                    Phases difference, sum;
+                    for (std::size_t i = 0; i < kCount; ++i) {
+                        difference.add(values[a][i] - values[b][i]);
+                        sum.add(values[a][i] + values[b][i]);
+                    }
+                    worst = std::max({worst, difference.length(), sum.length()});
+                }
+            }
+        }
+    std::printf("decisions in step: worst %.3f, bound %.3f\n", worst, bound);
+    CHECK(worst < bound);
 
-    // Noise and tiny differences leave the history alone; a real change shortens it, a bigger one more.
-    const float variance = 0.25f, pixels = 64, sigma = f_sqrt(variance / pixels);
-    const auto limit = [&](float difference) { return history_limit(difference, variance, pixels, 4, 200, 2); };
-    CHECK(limit(0) > 1e8f && limit(3.9f * sigma) > 1e8f && limit(-3.9f * sigma) > 1e8f);
-    CHECK(history_limit(0.02f, 1e-8f, pixels, 4, 200, 2) > 1e8f);
-    CHECK(limit(6 * sigma) < 1 && limit(-6 * sigma) == limit(6 * sigma) && limit(12 * sigma) < limit(6 * sigma));
+    // The points of an R2 set around one random offset fill the square.
+    Phases difference, sum;
+    for (u32 k = 0; k < 32; ++k) {
+        const Sample2 p = rotate_r2({0.3f, 0.6f}, k);
+        CHECK(p.x >= 0 && p.x < 1 && p.y >= 0 && p.y < 1);
+        difference.add(p.x - p.y);
+        sum.add(p.x + p.y);
+    }
+    CHECK(difference.length() < 0.1 && sum.length() < 0.1);
+}
+
+// The rays of a pixel on an edge: each has a row and a column of its own, whatever the offset, and the times
+// are spread evenly without following either coordinate.
+void points_in_a_pixel_are_stratified() {
+    double worst = 0;
+    for (u32 count : {4u, 8u, 32u, 64u})
+        for (int trial = 0; trial < 200; ++trial) {
+            const Sample3 u = {uniform(), uniform(), uniform()};
+            std::set<int> rows, columns;
+            std::vector<double> times;
+            Phases steps[4];
+            for (u32 k = 0; k < count; ++k) {
+                const Sample3 p = sample_in_pixel(u, k);
+                CHECK(p.x >= 0 && p.x < 1 && p.y >= 0 && p.y < 1 && p.z >= 0 && p.z < 1);
+                columns.insert(static_cast<int>(p.x * static_cast<float>(count)));
+                rows.insert(static_cast<int>(p.y * static_cast<float>(count)));
+                times.push_back(p.z);
+                steps[0].add(p.x - p.z);
+                steps[1].add(p.x + p.z);
+                steps[2].add(p.y - p.z);
+                steps[3].add(p.y + p.z);
+            }
+            CHECK(rows.size() == count && columns.size() == count);
+            std::sort(times.begin(), times.end());
+            double gap = 1 - times.back() + times.front();
+            for (std::size_t k = 1; k < count; ++k) gap = std::max(gap, times[k] - times[k - 1]);
+            CHECK(gap < 2.0 / count);
+            if (count >= 32)
+                for (const Phases& p : steps) worst = std::max(worst, p.length());
+        }
+    std::printf("times in step with places: worst %.2f\n", worst);  // one if they were
+    CHECK(worst < 0.5);
 }
 
 }  // namespace
@@ -368,10 +553,16 @@ void filter_helpers() {
 int main() {
     alias_table();
     weighted_selection();
+    packed_records();
     resampling_is_unbiased();
+    cheap_target_sees_every_light();
     light_and_brdf_shares_add_up();
     split_brdf();
+    thinned_paths_are_unbiased();
     samplers();
-    filter_helpers();
+    sample_numbers_are_unique();
+    checkerboards_are_stratified();
+    decisions_are_independent();
+    points_in_a_pixel_are_stratified();
     return test::finish();
 }

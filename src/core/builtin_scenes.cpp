@@ -10,7 +10,9 @@ namespace sora::scene {
 Camera track_camera(const Camera& base, std::uint32_t frame) {
     constexpr float kStep = 0.1f;    // world units per frame
     constexpr float kFollow = 0.6f;  // fraction of the eye's motion that the target follows
-    const float offset = (static_cast<float>(frame) - 0.5f * static_cast<float>(kTrackFrames - 1)) * kStep;
+    constexpr std::uint32_t kTurn = kTrackFrames - 1;
+    const std::uint32_t phase = frame % (2 * kTurn), step = phase <= kTurn ? phase : 2 * kTurn - phase;
+    const float offset = (static_cast<float>(step) - 0.5f * static_cast<float>(kTurn)) * kStep;
     const Vec3 right = normalize(cross(base.target - base.position, base.up));
     Camera camera = base;
     camera.position = base.position + right * offset;

@@ -1,6 +1,7 @@
 #include "hal/metal/metal_scene.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace sora::hal {
 
@@ -12,6 +13,15 @@ UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
         stats.build_ms = ms_since(start);
         return stats;
     }
+    // Built aside: if an allocation fails, this one still is what state() says.
+    MetalScene next = *this;
+    next.replace(snapshot, stats);
+    *this = std::move(next);
+    stats.build_ms = ms_since(start);
+    return stats;
+}
+
+void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::SceneState& state = *snapshot.state;
     const scene::DrawList list = scene::build_draw_list(state);
     meshes_.resize(state.meshes.size());
@@ -19,7 +29,7 @@ UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
     std::vector<Material> values(state.materials.size());
     for (std::size_t i = 0; i < values.size(); ++i)
         if (state.materials[i].value) values[i] = *state.materials[i].value;
-    materials = context_.shared_buffer(values);
+    materials = context_->shared_buffer(values);
     moving_ = std::any_of(list.instances.begin(), list.instances.end(), [](const scene::DrawInstance& in) {
         return !(in.transform.open == in.transform.close);
     });
@@ -27,10 +37,7 @@ UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
     build_instances(list);
     build_tlas(list);
     stats.tlas_builds = 1;
-    ++revision_;
     state_ = snapshot.state;
-    stats.build_ms = ms_since(start);
-    return stats;
 }
 
 void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger index) const {
@@ -39,13 +46,13 @@ void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger inde
 }
 
 id<MTLAccelerationStructure> MetalScene::build(MTLAccelerationStructureDescriptor* descriptor) {
-    const MTLAccelerationStructureSizes sizes = [context_.device accelerationStructureSizesWithDescriptor:descriptor];
+    const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:descriptor];
     id<MTLAccelerationStructure> structure =
-        [context_.device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-    id<MTLBuffer> scratch = context_.buffer(sizes.buildScratchBufferSize, MTLResourceStorageModePrivate);
+        [context_->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = context_->buffer(sizes.buildScratchBufferSize, MTLResourceStorageModePrivate);
     if (!structure) throw std::runtime_error("acceleration structure allocation failed");
-    context_.track_memory();
-    id<MTLCommandBuffer> commands = [context_.queue commandBuffer];
+    context_->track_memory();
+    id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
     id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
     [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
     [encoder endEncoding];
@@ -66,12 +73,12 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
 
     const scene::Mesh& mesh = *src.data;
     std::uint64_t& vertex_bytes = known ? stats.vertex_reupload_bytes : stats.vertex_upload_bytes;
-    dst.positions = context_.shared_buffer(mesh.positions);
+    dst.positions = context_->shared_buffer(mesh.positions);
     vertex_bytes += mesh.positions.size() * sizeof(Vec3);
-    dst.normals = mesh.normals.empty() ? nil : context_.shared_buffer(mesh.normals);
+    dst.normals = mesh.normals.empty() ? nil : context_->shared_buffer(mesh.normals);
     vertex_bytes += mesh.normals.size() * sizeof(Vec3);
     if (new_topology) {
-        dst.indices = context_.shared_buffer(mesh.indices);
+        dst.indices = context_->shared_buffer(mesh.indices);
         stats.index_bytes += mesh.indices.size() * sizeof(std::uint32_t);
     }
 
@@ -99,7 +106,7 @@ void MetalScene::build_instances(const scene::DrawList& list) {
         data.push_back({in.transform.open, in.transform.close, m.positions.gpuAddress,
                         m.normals ? m.normals.gpuAddress : 0, m.indices.gpuAddress, in.material, in.first_light});
     }
-    instances = context_.shared_buffer(data);
+    instances = context_->shared_buffer(data);
 }
 
 void MetalScene::build_tlas(const scene::DrawList& list) {
@@ -137,9 +144,9 @@ void MetalScene::build_tlas(const scene::DrawList& list) {
             keys.push_back(in.transform.close);
         }
         descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
-        descriptor.instanceDescriptorBuffer = context_.shared_buffer(descriptors);
+        descriptor.instanceDescriptorBuffer = context_->shared_buffer(descriptors);
         descriptor.instanceDescriptorStride = sizeof descriptors[0];
-        descriptor.motionTransformBuffer = context_.shared_buffer(keys);
+        descriptor.motionTransformBuffer = context_->shared_buffer(keys);
         descriptor.motionTransformCount = keys.size();
     } else {
         std::vector<MTLAccelerationStructureInstanceDescriptor> descriptors;
@@ -151,21 +158,24 @@ void MetalScene::build_tlas(const scene::DrawList& list) {
             std::memcpy(&d.transformationMatrix, &in.transform.open, sizeof(Affine));
             descriptors.push_back(d);
         }
-        descriptor.instanceDescriptorBuffer = context_.shared_buffer(descriptors);
+        descriptor.instanceDescriptorBuffer = context_->shared_buffer(descriptors);
         descriptor.instanceDescriptorStride = sizeof descriptors[0];
     }
     tlas_ = build(descriptor);
 }
 
 void MetalScene::build_lights(const scene::SceneState& state, const scene::DrawList& list) {
-    const bool same_lights = std::equal(
-        list.lights.begin(), list.lights.end(), light_items_.begin(), light_items_.end(),
-        [](const LightItem& a, const LightItem& b) { return a.instance == b.instance && a.primitive == b.primitive; });
-    if (!same_lights) ++light_revision_;
-    light_items_ = list.lights;
+    std::vector<LightKey> keys;
+    for (const LightItem& item : list.lights) {
+        const scene::DrawInstance& in = list.instances[item.instance];
+        keys.push_back({in.slot, state.instances[in.slot].generation, state.meshes[in.mesh].value->topology_version,
+                        item.primitive});
+    }
+    if (keys != light_keys_) ++light_revision_;
+    light_keys_ = std::move(keys);
     light_count_ = static_cast<std::uint32_t>(list.lights.size());
-    lights = context_.shared_buffer(list.lights);
-    const std::vector<scene::AliasEntry> table = scene::build_alias_table(list.lights);
+    lights = context_->shared_buffer(list.lights);
+    light_table = context_->shared_buffer(scene::build_alias_table(list.lights));
     std::vector<LightTriangle> triangles;
     std::vector<LightMotion> motion;
     brightest_light_ = 0.0f;
@@ -176,19 +186,18 @@ void MetalScene::build_lights(const scene::SceneState& state, const scene::DrawL
         const auto corner = [&](const Affine& m, std::uint32_t k) {
             return transform_point(m, mesh.positions[mesh.indices[item.primitive * 3 + k]]);
         };
-        const auto edges = [&](const Affine& m) {
+        const auto light = [&](const Affine& m) {
             const Vec3 v0 = corner(m, 0);
-            return LightMotion{v0, corner(m, 1) - v0, corner(m, 2) - v0};
+            return light_triangle(v0, corner(m, 1) - v0, corner(m, 2) - v0,
+                                  state.materials[in.material].value->emission, item.pick_pdf);
         };
-        const LightMotion open = edges(in.transform.open), close = edges(in.transform.close);
-        triangles.push_back({open.v0, item.pick_pdf, open.edge1, table[i].threshold, open.edge2, table[i].alias,
-                             state.materials[in.material].value->emission,
-                             0.5f * length(cross(open.edge1, open.edge2))});
+        const LightTriangle open = light(in.transform.open), close = light(in.transform.close);
+        triangles.push_back(open);
         motion.push_back({close.v0 - open.v0, close.edge1 - open.edge1, close.edge2 - open.edge2});
         brightest_light_ = std::max(brightest_light_, max_component(triangles.back().emission));
     }
-    light_triangles = context_.shared_buffer(triangles);
-    light_motion = context_.shared_buffer(motion);
+    light_triangles = context_->shared_buffer(triangles);
+    light_motion = context_->shared_buffer(motion);
 }
 
 }  // namespace sora::hal

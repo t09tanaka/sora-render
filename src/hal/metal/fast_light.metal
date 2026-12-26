@@ -1,16 +1,8 @@
 // Fast pipeline, first half: G-buffer, direct light with reservoir reuse, and indirect light by path
-// tracing. Every estimate here is unbiased; all filtering happens in fast_filter.metal.
+// tracing. All filtering happens in fast_filter.metal. The estimates here are unbiased, with one exception
+// while the filter is on: a path may end on what the previous frame shows, see cached_light().
 
 // --- G-buffer -------------------------------------------------------------------------------------
-
-static bool same_surface(SurfacePosition p, SurfaceIdentity id, SurfacePosition q, SurfaceIdentity other,
-                         u32 instance) {
-    if (q.depth <= 0.0f || other.instance != instance) return false;
-    if (((id.material ^ other.material) & kSeenFromFront) != 0u) return false;
-    const Vec3 n = unpack_normal(id.geometric_normal);
-    return on_same_plane(p.position, n, q.position, p.depth, 0.01f) &&
-           dot(unpack_normal(id.shading_normal), unpack_normal(other.shading_normal)) > 0.9f;
-}
 
 kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
@@ -20,288 +12,180 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
     const u32 pixel = g.y * f.width + g.x;
     const float width = float(f.width), height = float(f.height);
     const Vec3 direction = camera_direction(f.camera, float(g.x) + 0.5f, float(g.y) + 0.5f, width, height);
-    const float t = screen_sample(f, g, f.frame, kDimShutter).x;
+    const float t = frame_sample(f, g, kDimSurfaceTime).x;
     const RayHit hit = trace_closest(tlas, f.camera.position, direction, t);
 
-    SurfacePosition position;
-    SurfaceIdentity identity;
-    SurfaceMaterial material;
-    SurfaceMotion motion;
+    SurfacePoint surface;
+    surface.depth = 0.0f;
+    surface.shading_normal = surface.geometric_normal = 0u;
+    surface.instance = kNoHit;
     Track track;
-    position.position = direction;  // where the ray left to
-    position.depth = 0.0f;
-    identity.shading_normal = identity.geometric_normal = 0u;
-    identity.instance = kNoHit;
-    identity.material = 0u;
-    material.albedo = vec3(0.0f);
-    material.roughness_metallic = 0u;
-    motion.x = float(g.x) + 0.5f;
-    motion.y = float(g.y) + 0.5f;
-    motion.previous_depth = 0.0f;
-    motion.shutter_t = kAnyTime;
-    track.nearest = kNoHit;
-    track.taps = 0u;
-    track.samples = track.wanted = 0.0f;
+    track.x = float(g.x) + 0.5f;
+    track.y = float(g.y) + 0.5f;
+    track.shutter_t = kAnyTime;
+    float wanted = float(f.spp);
+    u32 taps = 0u;
 
     if (hit.instance != kNoHit) {
         const Surface s = surface_at(r, hit, -direction, t);
-        const Material m = r.materials[s.material];
-        position.position = s.position;
-        position.depth = dot(s.position - f.camera.position, f.camera.forward);
-        identity.shading_normal = pack_normal(s.ns);
-        identity.geometric_normal = pack_normal(s.ng);
-        identity.instance = hit.instance;
-        identity.material = s.material | (s.cos_front > 0.0f ? kSeenFromFront : 0u);
-        material.albedo = m.base_color;
-        material.roughness_metallic = pack_unorm16x2(m.roughness, m.metallic);
+        const u32 side = s.cos_front > 0.0f ? kSeenFromFront : 0u;
+        surface.depth = dot(s.position - f.camera.position, f.camera.forward);
+        surface.shading_normal = pack_normal(s.ns);
+        surface.geometric_normal = pack_normal(s.ng);
+        surface.instance = hit.instance | side;
+        if (moves(r.instances[hit.instance])) track.shutter_t = t;
 
-        if (moves(r.instances[hit.instance])) motion.shutter_t = t;
         const PreviousTransform before = r.previous_transforms[hit.instance];
         if ((f.flags & kFastHistory) != 0u && before.instance != kNoHit) {
-            SurfacePosition old = position;
-            old.position = transform_point(lerp(before.open, before.close, t), s.object_position);
-            const FilmPoint film = camera_project(f.previous_camera, old.position, width, height);
-            old.depth = film.depth;
+            const Vec3 old = transform_point(lerp(before.open, before.close, t), s.object_position);
+            const FilmPoint film = camera_project(f.previous_camera, old, width, height);
             if (film.depth > 0.0f) {
-                motion.x = film.x;
-                motion.y = film.y;
-                motion.previous_depth = film.depth;
-                const int x0 = int(f_floor(film.x - 0.5f)), y0 = int(f_floor(film.y - 0.5f));
-                const float fx = film.x - 0.5f - float(x0), fy = film.y - 0.5f - float(y0);
-                float best = 0.0f, total = 0.0f;
-                for (int k = 0; k < 4; ++k) {
-                    const int x = x0 + (k & 1), y = y0 + (k >> 1);
-                    if (x < 0 || y < 0 || x >= int(f.width) || y >= int(f.height)) continue;
-                    const u32 q = u32(y) * f.width + u32(x);
-                    if (!same_surface(old, identity, r.previous_positions[q], r.previous_identities[q],
-                                      before.instance))
-                        continue;
-                    const float weight = ((k & 1) != 0 ? fx : 1.0f - fx) * ((k >> 1) != 0 ? fy : 1.0f - fy);
-                    const Accumulated h = r.previous_history[q];
-                    track.taps |= 1u << u32(k);
-                    track.samples += weight * (h.diffuse.count_a + h.diffuse.count_b);
-                    total += weight;
-                    if (weight >= best) {
-                        best = weight;
-                        track.nearest = q;
-                    }
-                }
-                track.samples = total > 1e-3f ? track.samples / total : 0.0f;
-                if (total <= 1e-3f) track.taps = 0u;
+                track.x = film.x;
+                track.y = film.y;
+                taps = kHasPrevious |
+                       matching_taps(f, r, film.x, film.y, old, film.depth, surface, before.instance | side);
             }
         }
-        if ((f.flags & kFastDenoise) != 0u && scatters(m)) {
-            float needed = float(f.fresh_samples);
-            if (track.taps != 0u) {
-                const Demand left = r.previous_demand[track.nearest];
-                needed = f_min(f_max(left.diffuse / kGoodVariance - track.samples,
-                                     left.specular / kGoodVariance - 2.0f * kSpecularMemory),
-                               kMaxExtraSamples);
-            }
-            track.wanted = f_max(needed - float(f.spp), 0.0f);
+        if ((f.flags & kFastDenoise) != 0u) {
+            const bool known = (taps & kAllTaps) != 0u;
+            wanted = known ? float(r.previous_needed[nearest_tap(f, track.x, track.y, taps & kAllTaps)])
+                           : float(f.fresh_samples);
+            if (!scatters(r.materials[s.material])) wanted = 0.0f;
         }
     }
-    r.positions[pixel] = position;
-    r.identities[pixel] = identity;
-    r.surface_materials[pixel] = material;
-    r.motion[pixel] = motion;
+    track.wanted = half(wanted);
+    track.taps = u16(taps);
+    r.surfaces[pixel] = surface;
     r.tracks[pixel] = track;
-    r.marks[pixel] = 0u;
-    const u32 wanted = u32(metal::simd_sum(track.wanted));
-    if (metal::simd_is_first() && wanted > 0u)
-        atomic_fetch_add_explicit(&counters[kWantedSamples], wanted, memory_order_relaxed);
+    r.marks[pixel] = r.edges[pixel] = 0u;
+    r.linear[pixel] = vec3(0.0f);
+    const u32 extra = u32(metal::simd_sum(f_max(wanted - float(f.spp), 0.0f)));
+    if (metal::simd_is_first() && extra > 0u)
+        atomic_fetch_add_explicit(&counters[kWantedSamples], extra, memory_order_relaxed);
 }
 
 // --- Direct light ---------------------------------------------------------------------------------
 
 static PathSlot empty_slot(u32 pixel, u32 sample) {
     PathSlot s;
-    s.diffuse = s.specular = s.specular_weight = s.arrived = vec3(0.0f);
-    s.diffuse_weight = s.specular_nearness = s.first_nearness = s.shutter_t = 0.0f;
+    s.diffuse = s.specular = s.specular_weight = s.arrived = metal::half3(0.0h);
+    s.diffuse_weight = s.nearness = 0.0h;
+    s.shutter_t = 0.0f;
     s.pixel = pixel;
     s.sample = sample;
     return s;
 }
 
-static float target_at(ShadingPoint x, LightTriangle l, Reservoir s) {
-    return light_contribution(x, l, s.b1, s.b2, kLightShare).target;
+static float target_at(TargetPoint x, LightTriangle l, Reservoir s) {
+    return light_target(x, l, s.b1, s.b2, kLightShare);
+}
+
+// A reservoir of `chain` in the previous frame that this surface may go on with, kNoHit if there is none.
+// With one sample per frame each pixel has a reservoir of one chain only, and the chains alternate like
+// the colours of a checkerboard. The reservoir is not that of the same surface point but of one in a ring
+// around it, so reuse across frames spreads samples over the surface as well: neighbours that all kept
+// their own would share their noise over time, and noise that pixels inside the core of the wavelet filter
+// have in common would survive it.
+static u32 previous_reservoir(constant FastParams& f, constant FastBindings& r, Track track, u32 chain, Sample2 u) {
+    const u32 taps = u32(track.taps) & kAllTaps, pixels = f.width * f.height;
+    if ((f.flags & kFastTemporalReuse) == 0u || taps == 0u) return kNoHit;
+    const Footprint p = footprint(track.x, track.y);
+    float best = -1.0f;
+    u32 place = kNoHit, best_layer = 0u;
+    metal::int2 at;
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((taps & (1u << k)) == 0u) continue;
+        const metal::int2 q = tap(p, k);
+        const u32 layer = (chain + f.previous_first_sample + parity_of(metal::uint2(q))) & 1u;
+        const float weight = tap_weight(p, k);
+        if (layer >= f.previous_layers || weight <= best) continue;
+        best = weight;
+        at = q;
+        best_layer = layer;
+    }
+    if (best < 0.0f) return kNoHit;
+    place = u32(at.y) * f.width + u32(at.x);
+    if ((f.flags & kFastSpatialReuse) == 0u) return best_layer * pixels + place;
+    const float radius = f_lerp(kSpatialRadiusMin, kSpatialRadiusMax, u.x), angle = 2.0f * kPi * u.y;
+    metal::int2 q = at + metal::int2(metal::round(radius * metal::float2(f_cos(angle), f_sin(angle))));
+    q.x ^= int(u32(q.x + q.y + at.x + at.y) & 1u);  // the same colour of the checkerboard
+    if (q.x >= 0 && q.y >= 0 && q.x < int(f.width) && q.y < int(f.height)) {
+        const u32 other = u32(q.y) * f.width + u32(q.x);
+        const SurfacePoint here = r.previous_surfaces[place], there = r.previous_surfaces[other];
+        if (same_surface(view_position(f.previous_camera, f, at, here.depth), here, here.depth,
+                         view_position(f.previous_camera, f, q, there.depth), there, here.instance))
+            place = other;
+    }
+    return best_layer * pixels + place;
 }
 
 // Fresh candidates, merged with what the same surface point kept from the previous frame.
 kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
                             constant FastBindings& r [[buffer(kFastBufBindings)]],
                             metal::uint2 g [[thread_position_in_grid]]) {
-    const u32 pixel = g.y * f.width + g.x, pixels = f.width * f.height;
-    const SurfacePosition p = r.positions[pixel];
-    if (p.depth <= 0.0f || f.light_count == 0u) {
-        for (u32 chain = 0; chain < 2u; ++chain) r.initial_reservoirs[chain * pixels + pixel] = empty_reservoir(0.0f);
+    const u32 pixel = g.y * f.width + g.x, pixels = f.width * f.height, layers = metal::min(f.spp, 2u);
+    const SurfacePoint surface = r.surfaces[pixel];
+    // Nothing has been looked for where nothing is reflected, so the count is zero there: otherwise the next frame
+    // would leave a share of its light to samples that do not exist.
+    if (surface.depth <= 0.0f || f.light_count == 0u || !scatters(material_of(r, surface))) {
+        for (u32 layer = 0; layer < layers; ++layer)
+            r.reservoirs[layer * pixels + pixel] = pack_reservoir(empty_reservoir());
         return;
     }
-    const SurfaceIdentity id = r.identities[pixel];
-    const ShadingPoint x = stored_point(r, p, id, f.camera.position);
-    const float candidates = float(kLightCandidates);
     const Track track = r.tracks[pixel];
-    const bool reuse = (f.flags & kFastTemporalReuse) != 0u && track.nearest != kNoHit;
-    ShadingPoint old = x;
-    if (reuse)
-        old = stored_point(r, r.previous_positions[track.nearest], r.previous_identities[track.nearest],
-                           f.previous_camera.position);
-
-    for (u32 chain = 0; chain < 2u; ++chain) {
-        const u32 sample = f.first_sample + chain;
-        const float t = path_time(f, r, g, pixel, sample);
-        const LightChoice fresh = choose_light(f, r, x, kLightCandidates, screen_sample(f, g, sample, kDimLightPick),
+    const Material material = material_of(r, surface);
+    const ShadingPoint x = stored_point(f.camera, f, g, surface, material);
+    const float candidates = float(kLightCandidates);
+    for (u32 layer = 0; layer < layers; ++layer) {
+        const ChainSample sample = regular_sample(f, g, layer);
+        const float t = path_time(f, r, g, sample);
+        const LightChoice fresh = choose_light(f, r, x, kLightCandidates, kLightShare,
+                                               screen_sample(f, g, sample, kDimLightPick),
                                                screen_sample(f, g, sample, kDimLightPoint), t);
-        Reservoir kept = empty_reservoir(t);
+        Reservoir kept;
         kept.light = fresh.light;
         kept.b1 = fresh.b1;
         kept.b2 = fresh.b2;
         kept.weight = fresh.weight;
-        kept.target = fresh.value.target;
+        kept.target = fresh.target;
         kept.count = candidates;
-        if (reuse) {
-            const Reservoir before = r.previous_reservoirs[chain * pixels + track.nearest];
-            const float count = f_min(before.count, kReservoirCap);
-            if (count > 0.0f) {
-                const float u = path_sample(pixel ^ (sample * 0x9e3779b9u), kDimReuse + chain).x;
-                Selection s = begin_selection(u);
-                float mine = 0.0f, theirs = 0.0f;
-                if (fresh.light != kNoLight) {
-                    const float there = target_at(old, light_at(r, fresh.light, t), kept);
-                    mine = mis_balance(candidates * kept.target, count * there) * kept.target * kept.weight;
-                }
-                float target = 0.0f;
-                if (before.light != kNoLight) {
-                    // Both weights have to judge a sample by the same light, or they would not add up to
-                    // one after it has moved or dimmed. So the stored target is of no use here.
-                    const LightTriangle l = light_at(r, before.light, t);
-                    target = target_at(x, l, before);
-                    theirs =
-                        mis_balance(count * target_at(old, l, before), candidates * target) * target * before.weight;
-                }
-                s = select(s, mine);
-                s = select(s, theirs);
-                if (s.taken) {
-                    kept.light = before.light;
-                    kept.b1 = before.b1;
-                    kept.b2 = before.b2;
-                    kept.target = target;
-                }
-                kept.weight = contribution_weight(s.sum, kept.target);
-                kept.count = candidates + count;
-            }
-        }
-        r.initial_reservoirs[chain * pixels + pixel] = kept;
-    }
-}
-
-// Reuse across neighbouring pixels of the same frame.
-kernel void fast_spatial(constant FastParams& f [[buffer(kFastBufParams)]],
-                         constant FastBindings& r [[buffer(kFastBufBindings)]],
-                         metal::uint2 g [[thread_position_in_grid]]) {
-    const u32 pixel = g.y * f.width + g.x, pixels = f.width * f.height;
-    const SurfacePosition p = r.positions[pixel];
-    const SurfaceIdentity id = r.identities[pixel];
-    const bool reuse = p.depth > 0.0f && f.light_count > 0u && (f.flags & kFastSpatialReuse) != 0u;
-    ShadingPoint x;
-    if (reuse) x = stored_point(r, p, id, f.camera.position);
-
-    for (u32 chain = 0; chain < 2u; ++chain) {
-        const Reservoir own = r.initial_reservoirs[chain * pixels + pixel];
-        Reservoir kept = own;
-        if (reuse) {
-            const float t = own.shutter_t;
-            LightTriangle own_light;
-            if (own.light != kNoLight) own_light = light_at(r, own.light, t);
-            const u32 key = pcg3d(pixel, f.first_sample + chain, f.seed).x;
-            const float n = float(kSpatialNeighbors);
+        const u32 key = pcg3d(pixel, pack_sample(sample), f.seed).z;
+        const u32 place = previous_reservoir(f, r, track, sample.chain, path_sample(key, 1u));
+        Reservoir before = empty_reservoir();
+        if (place != kNoHit) before = unpack_reservoir(r.previous_reservoirs[place]);
+        const float count = f_min(before.count, kReservoirCap);
+        if (count > 0.0f) {
+            const u32 q = place % pixels;
+            const TargetPoint old = target_point(stored_point(
+                f.previous_camera, f, metal::uint2(q % f.width, q / f.width), r.previous_surfaces[q], material));
+            const TargetPoint here = target_point(x);
             Selection s = begin_selection(path_sample(key, 0u).x);
-            float own_share = 0.0f, count = own.count;
-            const float turn = path_sample(key, 1u).x;
-            for (u32 k = 0; k < kSpatialNeighbors; ++k) {
-                // Points of a rotated spiral: evenly spread, different in every pixel and frame.
-                const float radius = kSpatialRadius * f_sqrt((float(k) + path_sample(key, 2u + k).x) / n) + 1.0f;
-                const float angle = 2.0f * kPi * (turn + float(k) * 0.61803399f);
-                const int qx = int(g.x) + int(metal::round(radius * f_cos(angle)));
-                const int qy = int(g.y) + int(metal::round(radius * f_sin(angle)));
-                bool usable = qx >= 0 && qy >= 0 && qx < int(f.width) && qy < int(f.height);
-                u32 q = 0;
-                if (usable) {
-                    q = u32(qy) * f.width + u32(qx);
-                    usable = same_surface(p, id, r.positions[q], r.identities[q], id.instance);
-                }
-                if (!usable) {
-                    own_share += 1.0f / n;
-                    continue;
-                }
-                const Reservoir other = r.initial_reservoirs[chain * pixels + q];
-                const ShadingPoint y = stored_point(r, r.positions[q], r.identities[q], f.camera.position);
-                const float own_there =
-                    own.light != kNoLight ? target_at(y, light_at(r, own.light, other.shutter_t), own) : 0.0f;
-                own_share += mis_canonical_term(other.count, own_there, own.count, own.target, n);
-                float target = 0.0f, weight = 0.0f;
-                if (other.light != kNoLight) {
-                    target = target_at(x, light_at(r, other.light, t), other);
-                    weight = mis_neighbor(other.count, other.target, own.count, target, n) * target * other.weight;
-                }
-                s = select(s, weight);
-                if (s.taken) {
-                    kept = other;
-                    kept.target = target;
-                }
-                count += other.count;
+            float mine = 0.0f, theirs = 0.0f;
+            if (fresh.light != kNoLight) {
+                const float there = target_at(old, light_at(r, fresh.light, t), kept);
+                mine = mis_balance(candidates * kept.target, count * there) * kept.target * kept.weight;
             }
-            s = select(s, own_share * own.target * own.weight);
-            if (s.taken) kept = own;
+            float target = 0.0f;
+            if (before.light != kNoLight) {
+                // Both weights have to judge a sample by the same light, or they would not add up to
+                // one after it has moved or dimmed. So the stored target is of no use here.
+                const LightTriangle l = light_at(r, before.light, t);
+                target = target_at(here, l, before);
+                theirs = mis_balance(count * target_at(old, l, before), candidates * target) * target * before.weight;
+            }
+            s = select(s, mine);
+            s = select(s, theirs);
+            if (s.taken) {
+                kept.light = before.light;
+                kept.b1 = before.b1;
+                kept.b2 = before.b2;
+                kept.target = target;
+            }
             kept.weight = contribution_weight(s.sum, kept.target);
-            kept.count = count;
-            kept.shutter_t = t;
+            kept.count = candidates + count;
         }
-        r.reservoirs[chain * pixels + pixel] = kept;
+        r.reservoirs[layer * pixels + pixel] = pack_reservoir(kept);
     }
-}
-
-// Shading and visibility of two reservoirs: the pixel's own and the one chosen among the neighbours.
-// Both are unbiased estimates of the same light, so their mean is one too, and in a penumbra it is
-// half as noisy. The outcome is not written back: a light hidden from here may well light the pixels
-// that reuse the reservoir, and the weights that divide the work between pixels ignore shadows, so a
-// weight set to zero here would be missing there.
-kernel void fast_direct(constant FastParams& f [[buffer(kFastBufParams)]],
-                        constant FastBindings& r [[buffer(kFastBufBindings)]],
-                        Tlas tlas [[buffer(kFastBufTlas)]],
-                        device atomic_uint* counters [[buffer(kFastBufCounters)]],
-                        metal::uint3 g [[thread_position_in_grid]]) {
-    const u32 pixel = g.y * f.width + g.x, at = g.z * f.width * f.height + pixel;
-    PathSlot slot = empty_slot(pixel, f.first_sample + g.z);
-    slot.shutter_t = path_time(f, r, g.xy, pixel, slot.sample);
-    const SurfacePosition p = r.positions[pixel];
-    u32 rays = 0, mismatches = 0;
-    if (p.depth > 0.0f && f.light_count > 0u && f.max_bounces > 0u) {
-        const Reservoir reused = r.reservoirs[at], own = r.initial_reservoirs[at];
-        const ShadingPoint x = stored_point(r, p, r.identities[pixel], f.camera.position);
-        const bool same = own.light == reused.light && own.b1 == reused.b1 && own.b2 == reused.b2;
-        for (u32 i = 0; i < (same ? 1u : 2u); ++i) {
-            Reservoir s = reused;
-            if (i == 1u) s = own;
-            if (s.light == kNoLight) continue;
-            const LightTriangle l = light_at(r, s.light, s.shutter_t);
-            const LightContribution c = light_contribution(x, l, s.b1, s.b2, kLightShare);
-            if (!(c.target > 0.0f)) continue;
-            ++rays;
-            mismatches += slot.shutter_t != s.shutter_t ? 1u : 0u;
-            if (!visible(tlas, x.origin, c.direction, c.distance, s.shutter_t)) continue;
-            // Two reservoirs that hold the same sample still weigh it differently.
-            const float weight = 0.5f * (same ? reused.weight + own.weight : s.weight);
-            const Vec3 shine = c.specular * l.emission * weight;
-            slot.diffuse = slot.diffuse + l.emission * (c.diffuse * weight);
-            slot.specular = slot.specular + shine;
-            slot.specular_nearness += luminance(shine) * nearness(p.depth, c.distance);
-        }
-    }
-    r.slots[pixel * f.spp + g.z] = slot;
-    rays = metal::simd_sum(rays);
-    if (metal::simd_is_first()) atomic_fetch_add_explicit(&counters[kShadowRays], rays, memory_order_relaxed);
-    if (mismatches > 0u) atomic_fetch_add_explicit(&counters[kTimeMismatchCount], mismatches, memory_order_relaxed);
 }
 
 // --- Extra samples where the regular ones are not enough ----------------------------------------------
@@ -316,7 +200,7 @@ kernel void fast_top_up(constant FastParams& f [[buffer(kFastBufParams)]],
                         u32 lane [[thread_index_in_threadgroup]],
                         metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
-    float wanted = r.tracks[pixel].wanted;
+    float wanted = f_max(float(r.tracks[pixel].wanted) - float(f.spp), 0.0f);
     u32 capacity = f.width * f.height * pass.at_most;
     if ((f.flags & kFastHistory) != 0u) {
         // One round has to do. If the pixels ask for more than fits, all of them get a smaller share.
@@ -324,7 +208,7 @@ kernel void fast_top_up(constant FastParams& f [[buffer(kFastBufParams)]],
         const float total = float(atomic_load_explicit(&counters[kWantedSamples], memory_order_relaxed));
         wanted *= f_min(0.95f * float(capacity) / f_max(total, 1.0f), 1.0f);
         // Fractions of a sample are dithered, or a small demand would never be met.
-        wanted += screen_sample(f, g, f.frame, kDimReuse).x;
+        wanted += frame_sample(f, g, kDimDither).x;
     }
     const u32 count = u32(metal::clamp(int(wanted) - int(pass.earlier), 0, int(pass.at_most)));
     const u32 first = append({&group_total, &group_base, lane}, &counters[kExtraCount], count);
@@ -334,7 +218,8 @@ kernel void fast_top_up(constant FastParams& f [[buffer(kFastBufParams)]],
     r.extra_ranges[pixel] = range;
     for (u32 k = 0; k < range.count; ++k) {
         r.slots[range.first + k].pixel = pixel;
-        r.slots[range.first + k].sample = f.first_extra + pass.earlier + k;
+        r.slots[range.first + k].sample =
+            pack_sample(extra_sample(f.frame, f.first_sample + f.spp, pass.earlier + k, parity_of(g)));
     }
 }
 
@@ -349,54 +234,77 @@ kernel void fast_prepare_extra(constant FastParams& f [[buffer(kFastBufParams)]]
 
 // --- Paths ------------------------------------------------------------------------------------------
 
-// Direct light of a sample that has no reservoir, and its first scattered ray.
-static PathSlot start_path(constant FastParams& f, constant FastBindings& r, Tlas tlas, PathSlot slot, bool with_direct,
-                           thread PathRay& ray, thread bool& alive, thread u32& shadow_rays) {
+static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, Vec3 throughput) {
+    PathRay ray;
+    ray.origin = origin;
+    ray.slot = slot;
+    ray.direction = pack_normal(direction);
+    ray.brdf_pdf = pdf;
+    ray.throughput = to_half(throughput, 1.0f);
+    ray.pad0 = 0.0h;
+    return ray;
+}
+
+// Starts a path: direct light, taken from `reservoir` if there is one and from new candidates otherwise, and
+// the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`.
+static PathSlot start_path(constant FastParams& f, constant FastBindings& r, Tlas tlas, u32 pixel, u32 packed,
+                           u32 index, u32 reservoir, float survival, thread PathRay& ray, thread bool& alive,
+                           thread u32& shadow_rays) {
+    PathSlot slot = empty_slot(pixel, packed);
     alive = false;
-    const metal::uint2 g(slot.pixel % f.width, slot.pixel / f.width);
-    const SurfacePosition p = r.positions[slot.pixel];
-    if (p.depth <= 0.0f) return slot;
-    const SurfaceIdentity id = r.identities[slot.pixel];
-    const ShadingPoint x = stored_point(r, p, id, f.camera.position);
-    if (!scatters(x.material)) return slot;
-    const float t = path_time(f, r, g, slot.pixel, slot.sample);
+    const metal::uint2 g(pixel % f.width, pixel / f.width);
+    const SurfacePoint surface = r.surfaces[pixel];
+    if (surface.depth <= 0.0f || f.max_bounces == 0u) return slot;
+    const Material material = material_of(r, surface);
+    if (!scatters(material)) return slot;
+    const ShadingPoint x = stored_point(f.camera, f, g, surface, material);
+    const ChainSample sample = unpack_sample(packed);
+    const float t = path_time(f, r, g, sample);
     slot.shutter_t = t;
 
-    if (with_direct && f.light_count > 0u && f.max_bounces > 0u) {
-        const LightChoice c = choose_light(f, r, x, kBounceCandidates, screen_sample(f, g, slot.sample, kDimLightPick),
-                                           screen_sample(f, g, slot.sample, kDimLightPoint), t);
-        if (c.light != kNoLight) {
+    LightChoice c;
+    c.light = kNoLight;
+    if (f.light_count > 0u && reservoir != kNoHit) {
+        const Reservoir s = unpack_reservoir(r.reservoirs[reservoir]);
+        c = {s.light, s.b1, s.b2, s.target, s.weight};
+    } else if (f.light_count > 0u) {
+        c = choose_light(f, r, x, kExtraCandidates, kLightShare, screen_sample(f, g, sample, kDimLightPick),
+                         screen_sample(f, g, sample, kDimLightPoint), t);
+    }
+    // The outcome of the shadow ray is not written back to the reservoir: a light hidden from here may well
+    // light the pixels that go on with it, and the weights that divide the work between pixels ignore
+    // shadows, so a weight set to zero here would be missing there.
+    if (c.light != kNoLight) {
+        const LightTriangle l = light_at(r, c.light, t);
+        const LightContribution value = light_contribution(x, l, c.b1, c.b2, kLightShare);
+        if (value.target > 0.0f) {
             ++shadow_rays;
-            if (visible(tlas, x.origin, c.value.direction, c.value.distance, t)) {
-                slot.diffuse = c.emission * (c.value.diffuse * c.weight);
-                slot.specular = c.value.specular * c.emission * c.weight;
-                slot.specular_nearness = luminance(slot.specular) * nearness(p.depth, c.value.distance);
+            if (visible(tlas, x.origin, value.direction, value.distance, t)) {
+                slot.diffuse = to_half(l.emission * (value.diffuse * c.weight), f.signal_scale);
+                slot.specular = to_half(value.specular * l.emission * c.weight, f.signal_scale);
             }
         }
     }
 
-    const Sample2 lobe = screen_sample(f, g, slot.sample, kDimLobe);
-    const BrdfSample s = sample_brdf(x.material, x.brdf.wo, lobe.x, screen_sample(f, g, slot.sample, kDimScatter));
-    if (s.pdf <= 0.0f || f.max_bounces == 0u) return slot;
-    const Vec3 direction = to_world(x.basis, s.wi);
-    if (dot(x.normal, direction) <= 0.0f) return slot;
-    const BrdfTerms terms = eval_brdf_terms(x.material, x.brdf, s.wi);
-    // Russian roulette from the start: every surviving path is worth about the same.
-    const float survival = f_clamp(max_component(s.weight), 0.05f, 1.0f);
-    if (lobe.y >= survival) return slot;
-    const float scale = s.wi.z / (s.pdf * survival);
-    slot.diffuse_weight = terms.diffuse * scale;
-    slot.specular_weight = terms.specular * scale;
-    ray.origin = x.origin;
-    ray.direction = direction;
-    ray.brdf_pdf = s.pdf;
-    ray.throughput = vec3(1.0f);
-    ray.key = pcg3d(slot.pixel, slot.sample, f.seed).y;
+    // Reflections have a shorter memory, so only the diffuse lobe is thinned out. The weights against light
+    // samples do not have to know, as long as both sides use the same.
+    const Sample2 lobe = screen_sample(f, g, sample, kDimLobe);
+    if ((lobe.x >= x.brdf.p_spec && lobe.y >= survival) || x.brdf.wo.z <= 0.0f) return slot;
+    const Vec3 wi = sample_direction(x.brdf, lobe.x, screen_sample(f, g, sample, kDimScatter));
+    const Vec3 direction = to_world(x.basis, wi);
+    if (!(wi.z > 0.0f && dot(x.normal, direction) > 0.0f)) return slot;
+    const BrdfTerms terms = eval_brdf_terms(x.material, x.brdf, wi);
+    if (!(terms.pdf > 0.0f)) return slot;
+    const float scale = wi.z / thinned_pdf(x.brdf, terms.pdf, wi.z, survival);
+    slot.diffuse_weight = to_half(terms.diffuse * scale);
+    slot.specular_weight = to_half(terms.specular, scale);
+    ray = scattered_ray(x.origin, index, direction, terms.pdf, vec3(1.0f));
     alive = true;
     return slot;
 }
 
-// First scattered ray of the regular samples: one thread per pixel and sample.
+// The regular samples: one thread per pixel and sample. Where the history leaves little to do, only some of
+// the scattered rays are traced; the others stand for black, and the traced ones for more.
 kernel void fast_scatter(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
                          Tlas tlas [[buffer(kFastBufTlas)]],
@@ -406,14 +314,17 @@ kernel void fast_scatter(constant FastParams& f [[buffer(kFastBufParams)]],
                          u32 lane [[thread_index_in_threadgroup]],
                          metal::uint3 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x, index = pixel * f.spp + g.z;
-    PathSlot slot = empty_slot(pixel, f.first_sample + g.z);
-    if (g.z < 2u) slot = r.slots[index];  // holds the direct light already
     PathRay ray;
     bool alive;
     u32 shadow_rays = 0;
-    slot = start_path(f, r, tlas, slot, g.z >= 2u, ray, alive, shadow_rays);
-    ray.slot = index;
+    const float survival = f_clamp(float(r.tracks[pixel].wanted) / float(f.spp), kLeastSurvival, 1.0f);
+    const PathSlot slot = start_path(f, r, tlas, pixel, pack_sample(regular_sample(f, g.xy, g.z)), index,
+                                     g.z < 2u ? g.z * f.width * f.height + pixel : kNoHit, survival, ray, alive,
+                                     shadow_rays);
     r.slots[index] = slot;
+    if (g.z == 0u)
+        r.direct[pixel] = metal::half2(to_half(luminance(from_half(slot.diffuse, 1.0f))),
+                                       to_half(luminance(from_half(slot.specular, 1.0f))));
     const u32 at = append({&group_total, &group_base, lane}, &counters[kRayCount], alive ? 1u : 0u);
     if (alive) r.rays[0][at] = ray;
     shadow_rays = metal::simd_sum(shadow_rays);
@@ -436,10 +347,8 @@ kernel void fast_scatter_extra(constant FastParams& f [[buffer(kFastBufParams)]]
     u32 shadow_rays = 0;
     if (i < atomic_load_explicit(&counters[kExtraCount], memory_order_relaxed)) {
         const u32 index = pass.first_slot + i;
-        PathSlot slot = empty_slot(r.slots[index].pixel, r.slots[index].sample);
-        slot = start_path(f, r, tlas, slot, true, ray, alive, shadow_rays);
-        ray.slot = index;
-        r.slots[index] = slot;
+        r.slots[index] = start_path(f, r, tlas, r.slots[index].pixel, r.slots[index].sample, index, kNoHit, 1.0f, ray,
+                                    alive, shadow_rays);
     }
     const u32 at = append({&group_total, &group_base, lane}, &counters[kRayCount], alive ? 1u : 0u);
     if (alive) r.rays[0][at] = ray;
@@ -478,16 +387,117 @@ kernel void fast_trace(constant FastBindings& r [[buffer(kFastBufBindings)]],
 #else
     const float t = 0.0f;
 #endif
-    const RayHit hit = trace_closest(tlas, ray.origin, ray.direction, t);
-    device PathHit& out = r.hits[i];
-    out.distance = hit.distance;
-    out.instance = hit.instance;
-    out.primitive = hit.primitive;
-    out.b1 = hit.b1;
-    out.b2 = hit.b2;
+    r.hits[i] = trace_closest(tlas, ray.origin, unpack_normal(ray.direction), t);
 }
 
-// One scattering event: collect emission, choose one light sample, continue.
+// Diffuse light that the previous frame shows at a surface point, if it shows the point at all, without
+// the part of the BRDF that turns with the view. Where the light has not changed lately, that is as good as what
+// the image itself is made of, and far less noisy than another path. `mirrored` tells that it ends up in a
+// reflection, which is never taken for cached light itself.
+static bool cached_light(constant FastParams& f, constant FastBindings& r, Surface s, RayHit hit, bool mirrored,
+                         thread Vec3& light) {
+    if ((f.flags & kFastKnownLight) == 0u) return false;
+    const FilmPoint film = camera_project(f.previous_camera, s.position, float(f.width), float(f.height));
+    const float pixel_size = film.depth * 2.0f * length(f.previous_camera.up) / float(f.height);
+    if (!mirrored && hit.distance < kCachedReach * pixel_size) return false;
+    if (!(film.depth > 0.0f && film.x >= 0.0f && film.y >= 0.0f && film.x < float(f.width) && film.y < float(f.height)))
+        return false;
+    const metal::int2 q = metal::int2(int(film.x), int(film.y));
+    const u32 pixel = u32(q.y) * f.width + u32(q.x);
+    if ((f.flags & kFastSettled) == 0u) {
+        const HistoryCounts n = r.previous_counts[pixel];
+        if (float(n.diffuse_a) + float(n.diffuse_b) < kUndisturbedSamples) return false;
+    }
+    const SurfacePoint seen = r.previous_surfaces[pixel];
+    if (seen.depth <= 0.0f || seen.instance != (hit.instance | (s.cos_front > 0.0f ? kSeenFromFront : 0u)))
+        return false;
+    const Vec3 at = f.previous_camera.position + view_position(f.previous_camera, f, q, seen.depth);
+    if (!on_same_plane(s.position, s.ng, at, film.depth, 0.01f) || dot(unpack_normal(seen.shading_normal), s.ns) < 0.9f)
+        return false;
+    light = from_half(metal::half3(r.previous_light[pixel].xyz), 1.0f / f.signal_scale);
+    return true;
+}
+
+// A light sample that waits for its visibility.
+struct PendingLight {
+    bool valid;
+    Vec3 to_light;  // all the way
+    Vec3 radiance;  // that arrives if nothing is in between
+};
+
+// A path makes four decisions at every scattering event, numbered from 4 * depth on. Whether it goes on for the
+// sake of a reflection is a fifth one, out of the reach of the others at any depth.
+SORA_CONSTANT u32 kDimGoOn = 1024u;
+
+// One scattering event at the end of a ray: returns the light that the surface itself sends back, chooses
+// one light sample, and replaces the ray by the scattered one. `alive` tells whether there is one.
+static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHit hit, u32 depth, bool mirrored,
+                         u32 key, float t, thread Vec3& origin, thread Vec3& direction, thread float& pdf,
+                         thread Vec3& throughput, thread PendingLight& sample, thread bool& alive) {
+    alive = sample.valid = false;
+    if (hit.instance == kNoHit) return throughput * f.environment;
+    const Vec3 wo = -direction;
+    const Surface s = surface_at(r, hit, wo, t);
+    const Material m = r.materials[s.material];
+    Vec3 light = vec3(0.0f);
+    if (s.cos_front > 0.0f && s.first_light != kNoLight) {
+        light = throughput * m.emission *
+                light_share_of_brdf(pdf, light_pdf_of_hit(r, s, hit), depth == 1u ? kLightShare : kBounceLightShare);
+    }
+    const u32 dim = depth * 4u;
+    // What the previous frame knows covers the diffuse part. The path goes on for the sake of the reflection
+    // alone, and as rarely as that is weak.
+    Vec3 known;
+    float share = 1.0f;
+    bool reflection_only = false;
+    if (m.metallic < 1.0f && !is_black(m.base_color) && cached_light(f, r, s, hit, mirrored, known)) {
+        const float cos_o = dot(s.ns, wo);
+        light = light + throughput * m.base_color * known * diffuse_transmission(m, cos_o);
+        reflection_only = true;
+        share = f_clamp(max_component(throughput * specular_albedo(m, cos_o)), kLeastSurvival, 1.0f);
+        if (m.metallic <= 0.0f && m.specular <= 0.0f) share = 0.0f;
+    }
+    if (depth >= f.max_bounces || !scatters(m) || path_sample(key, kDimGoOn + depth).x >= share) return light;
+    ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
+    if (reflection_only) {
+        x.brdf.diffuse = 0.0f;
+        x.brdf.p_spec = 1.0f;
+    }
+    origin = x.origin;
+    const LightChoice c = choose_light(f, r, x, kBounceCandidates, kBounceLightShare, path_sample(key, dim),
+                                       path_sample(key, dim + 1u), t);
+    if (c.light != kNoLight) {
+        const LightTriangle l = light_at(r, c.light, t);
+        const LightContribution value = light_contribution(x, l, c.b1, c.b2, kBounceLightShare);
+        sample.valid = value.target > 0.0f;
+        sample.to_light = value.direction * value.distance;
+        sample.radiance =
+            throughput * (m.base_color * value.diffuse + value.specular) * l.emission * (c.weight / share);
+    }
+    const Sample2 lobe = path_sample(key, dim + 2u);
+    const Vec3 wi = sample_direction(x.brdf, lobe.x, path_sample(key, dim + 3u));
+    direction = to_world(x.basis, wi);
+    if (!(x.brdf.wo.z > 0.0f && wi.z > 0.0f && dot(s.ng, direction) > 0.0f)) return light;
+    const BrdfTerms terms = eval_brdf_terms(m, x.brdf, wi);
+    const Vec3 carried = throughput * (m.base_color * terms.diffuse + terms.specular) * (wi.z / (terms.pdf * share));
+    const float survival = f_clamp(max_component(carried), kLeastSurvival, 1.0f);
+    if (!(terms.pdf > 0.0f) || is_black(carried) || lobe.y >= survival) return light;
+    pdf = terms.pdf;
+    throughput = carried / survival;
+    alive = true;
+    return light;
+}
+
+// Rounds only once: the sum of two halves may exceed what a half can hold.
+static void add_arrived(device PathSlot& slot, Vec3 light, float scale) {
+    slot.arrived = to_half(from_half(slot.arrived, 1.0f) + light * scale, 1.0f);
+}
+
+static u32 path_key(constant FastParams& f, device const PathSlot& slot) {
+    return pcg3d(slot.pixel, slot.sample, f.seed).y;
+}
+
+// The first scattering events of all paths, one per dispatch.
 kernel void fast_bounce(constant FastParams& f [[buffer(kFastBufParams)]],
                         constant FastBindings& r [[buffer(kFastBufBindings)]],
                         constant FastPass& pass [[buffer(kFastBufPass)]],
@@ -501,69 +511,74 @@ kernel void fast_bounce(constant FastParams& f [[buffer(kFastBufParams)]],
     bool alive = false, lit = false;
     if (i < atomic_load_explicit(&counters[pass.in_queue], memory_order_relaxed)) {
         const PathRay ray = r.rays[pass.in_queue][i];
-        const PathHit found = r.hits[i];
-        RayHit hit;
-        hit.distance = found.distance;
-        hit.instance = found.instance;
-        hit.primitive = found.primitive;
-        hit.b1 = found.b1;
-        hit.b2 = found.b2;
-        const u32 pixel = r.slots[ray.slot].pixel;
-        const float t = r.slots[ray.slot].shutter_t;
-        float first_nearness = 0.0f;
-        Vec3 light = vec3(0.0f);
-        if (hit.instance == kNoHit) {
-            light = ray.throughput * f.environment;
-        } else {
-            const Vec3 wo = -ray.direction;
-            const Surface s = surface_at(r, hit, wo, t);
-            const Material m = r.materials[s.material];
-            if (pass.depth == 1u) first_nearness = nearness(r.positions[pixel].depth, hit.distance);
-            if (s.cos_front > 0.0f && s.first_light != kNoLight) {
-                light = ray.throughput * m.emission *
-                        light_share_of_brdf(ray.brdf_pdf, light_pdf_of_hit(r, s, hit), kLightShare);
-            }
-            if (pass.depth < f.max_bounces && scatters(m)) {
-                const ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
-                const u32 dim = pass.depth * 4u;
-                const LightChoice c = choose_light(f, r, x, kBounceCandidates, path_sample(ray.key, dim),
-                                                   path_sample(ray.key, dim + 1u), t);
-                if (c.light != kNoLight) {
-                    lit = true;
-                    shadow.origin = x.origin;
-                    shadow.slot = ray.slot;
-                    shadow.direction = c.value.direction;
-                    shadow.distance = c.value.distance;
-                    shadow.radiance =
-                        ray.throughput * (m.base_color * c.value.diffuse + c.value.specular) * c.emission * c.weight;
-                    shadow.shutter_t = t;
-                }
-                const Sample2 lobe = path_sample(ray.key, dim + 2u);
-                const BrdfSample b = sample_brdf(m, x.brdf.wo, lobe.x, path_sample(ray.key, dim + 3u));
-                const Vec3 direction = to_world(x.basis, b.wi);
-                if (b.pdf > 0.0f && dot(s.ng, direction) > 0.0f) {
-                    next.throughput = ray.throughput * b.weight;
-                    const float survival = f_clamp(max_component(next.throughput), 0.05f, 1.0f);
-                    if (!is_black(next.throughput) && lobe.y < survival) {
-                        next.throughput = next.throughput / survival;
-                        next.origin = x.origin;
-                        next.direction = direction;
-                        next.brdf_pdf = b.pdf;
-                        next.slot = ray.slot;
-                        next.key = ray.key;
-                        alive = true;
-                    }
-                }
-            }
-        }
+        const RayHit hit = r.hits[i];
         device PathSlot& slot = r.slots[ray.slot];
-        if (pass.depth == 1u) slot.first_nearness = first_nearness;
-        slot.arrived = slot.arrived + light;
+        if (pass.depth == 1u && hit.instance != kNoHit)
+            slot.nearness = to_half(nearness(r.surfaces[slot.pixel].depth, hit.distance));
+        Vec3 origin, direction = unpack_normal(ray.direction), throughput = from_half(ray.throughput, 1.0f);
+        float pdf = ray.brdf_pdf;
+        const float t = slot.shutter_t;
+        PendingLight sample;
+        const bool mirrored = pass.depth == 1u && slot.diffuse_weight == 0.0h;
+        const Vec3 light = scatter_once(f, r, hit, pass.depth, mirrored, path_key(f, slot), t, origin, direction, pdf,
+                                        throughput, sample, alive);
+        lit = sample.valid;
+        if (lit) {
+            shadow.origin = origin;
+            shadow.slot = ray.slot;
+            shadow.to_light = sample.to_light;
+            shadow.shutter_t = t;
+            shadow.radiance = to_half(sample.radiance, f.signal_scale);
+            shadow.pad0 = 0.0h;
+        }
+        if (alive) next = scattered_ray(origin, ray.slot, direction, pdf, throughput);
+        if (!is_black(light))  // most rays end on something that does not shine
+            add_arrived(slot, light, f.signal_scale);
     }
     const u32 at = append({&group_totals[0], &group_bases[0], lane}, &counters[pass.in_queue ^ 1u], alive ? 1u : 0u);
     if (alive) r.rays[pass.in_queue ^ 1u][at] = next;
     const u32 shadow_at = append({&group_totals[1], &group_bases[1], lane}, &counters[kShadowCount], lit ? 1u : 0u);
     if (lit) r.shadow_rays[shadow_at] = shadow;
+}
+
+// All that is left of the paths, in one go. Few get this far, and a dispatch for each scattering event
+// would keep the whole GPU waiting for a handful of rays.
+kernel void fast_finish(constant FastParams& f [[buffer(kFastBufParams)]],
+                        constant FastBindings& r [[buffer(kFastBufBindings)]],
+                        constant FastPass& pass [[buffer(kFastBufPass)]],
+                        Tlas tlas [[buffer(kFastBufTlas)]],
+                        device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                        u32 i [[thread_position_in_grid]]) {
+    u32 path_rays = 0, shadow_rays = 0;
+    if (i < atomic_load_explicit(&counters[pass.in_queue], memory_order_relaxed)) {
+        const PathRay ray = r.rays[pass.in_queue][i];
+        device PathSlot& slot = r.slots[ray.slot];
+        const u32 key = path_key(f, slot);
+        const float t = slot.shutter_t;
+        Vec3 origin = ray.origin, direction = unpack_normal(ray.direction);
+        Vec3 throughput = from_half(ray.throughput, 1.0f), sum = vec3(0.0f);
+        float pdf = ray.brdf_pdf;
+        bool alive = true;
+        for (u32 depth = pass.depth; alive; ++depth) {
+            const RayHit hit = trace_closest(tlas, origin, direction, t);
+            ++path_rays;
+            PendingLight sample;
+            sum = sum +
+                  scatter_once(f, r, hit, depth, false, key, t, origin, direction, pdf, throughput, sample, alive);
+            if (!sample.valid) continue;
+            ++shadow_rays;
+            const float distance = length(sample.to_light);
+            if (visible(tlas, origin, sample.to_light / distance, distance, t)) sum = sum + sample.radiance;
+        }
+        add_arrived(slot, sum, f.signal_scale);
+    }
+    // The first ray of each path has been counted with its queue.
+    path_rays = metal::simd_sum(path_rays - metal::min(path_rays, 1u));
+    shadow_rays = metal::simd_sum(shadow_rays);
+    if (metal::simd_is_first() && path_rays + shadow_rays > 0u) {
+        atomic_fetch_add_explicit(&counters[kPathRays], path_rays, memory_order_relaxed);
+        atomic_fetch_add_explicit(&counters[kShadowRays], shadow_rays, memory_order_relaxed);
+    }
 }
 
 // A path has at most one shadow ray per scattering event, so no two threads write the same slot.
@@ -573,11 +588,13 @@ kernel void fast_shadow(constant FastBindings& r [[buffer(kFastBufBindings)]],
                         u32 i [[thread_position_in_grid]]) {
     if (i >= atomic_load_explicit(&counters[kShadowPending], memory_order_relaxed)) return;
     device const ShadowRay& s = r.shadow_rays[i];
+    const Vec3 to_light = s.to_light;
+    const float distance = length(to_light);
+    if (!visible(tlas, s.origin, to_light / distance, distance, s.shutter_t)) return;
     device PathSlot& slot = r.slots[s.slot];
     if (s.shutter_t != slot.shutter_t)
         atomic_fetch_add_explicit(&counters[kTimeMismatchCount], 1u, memory_order_relaxed);
-    if (!visible(tlas, s.origin, s.direction, s.distance, s.shutter_t)) return;
-    slot.arrived = slot.arrived + s.radiance;
+    add_arrived(slot, from_half(s.radiance, 1.0f), 1.0f);
 }
 
 // --- Per-pixel sums -----------------------------------------------------------------------------------
@@ -588,7 +605,7 @@ static bool finite(Vec3 v) {
 }
 static bool any_nan(Vec3 v) { return is_nan_bits(v.x) || is_nan_bits(v.y) || is_nan_bits(v.z); }
 
-// Adds the finished paths of a round to the sums of their pixel's two chains. Round 0 starts them and
+// Adds the finished paths of a round to the means of their pixel's two chains. Round 0 starts them and
 // holds the regular samples next to the first extra ones.
 kernel void fast_collect(constant FastParams& f [[buffer(kFastBufParams)]],
                          constant FastBindings& r [[buffer(kFastBufBindings)]],
@@ -596,46 +613,58 @@ kernel void fast_collect(constant FastParams& f [[buffer(kFastBufParams)]],
                          device atomic_uint* counters [[buffer(kFastBufCounters)]],
                          metal::uint2 g [[thread_position_in_grid]]) {
     const u32 pixel = g.y * f.width + g.x;
-    Accumulated sum;
     SlotRange range;
     range.first = range.count = 0u;
     if (pass.at_most > 0u) range = r.extra_ranges[pixel];
     const u32 regular = pass.round == 0u ? f.spp : 0u;
-    if (pass.round == 0u) {
-        sum.diffuse.a = sum.diffuse.b = sum.specular.a = sum.specular.b = vec3(0.0f);
-        sum.diffuse.count_a = sum.diffuse.count_b = sum.specular.count_a = sum.specular.count_b = 0.0f;
-        sum.nearness = sum.nearness_weight = sum.pad0 = sum.pad1 = 0.0f;
-    } else {
+    Vec3 diffuse[2] = {vec3(0.0f), vec3(0.0f)}, specular[2] = {vec3(0.0f), vec3(0.0f)};
+    float counts[2] = {0.0f, 0.0f}, near = 0.0f, near_weight = 0.0f;
+    if (pass.round > 0u) {
         if (range.count == 0u) return;
-        sum = r.sums[pixel];
+        const ChainMeans s = r.means[pixel];
+        const Nearness n = r.sum_nearness[pixel];
+        counts[0] = float(s.count_a);
+        counts[1] = float(s.count_b);
+        diffuse[0] = from_half(s.diffuse_a, counts[0]);
+        diffuse[1] = from_half(s.diffuse_b, counts[1]);
+        specular[0] = from_half(s.specular_a, counts[0]);
+        specular[1] = from_half(s.specular_b, counts[1]);
+        near = float(n.sum);
+        near_weight = float(n.weight);
     }
-    const u32 count = r.positions[pixel].depth > 0.0f ? regular + range.count : 0u;
+    const u32 count = r.surfaces[pixel].depth > 0.0f ? regular + range.count : 0u;
     u32 nans = 0, infs = 0;
     for (u32 k = 0; k < count; ++k) {
-        PathSlot s = r.slots[k < regular ? pixel * f.spp + k : range.first + (k - regular)];
-        s.diffuse = s.diffuse + s.arrived * s.diffuse_weight;
-        s.specular_nearness += luminance(s.arrived * s.specular_weight) * s.first_nearness;
-        s.specular = s.specular + s.arrived * s.specular_weight;
-        if (!finite(s.diffuse) || !finite(s.specular)) {
-            if (any_nan(s.diffuse) || any_nan(s.specular)) ++nans;
+        const PathSlot s = r.slots[k < regular ? pixel * f.spp + k : range.first + (k - regular)];
+        const Vec3 arrived = from_half(s.arrived, 1.0f), reflected = arrived * from_half(s.specular_weight, 1.0f);
+        const Vec3 d = from_half(s.diffuse, 1.0f) + arrived * float(s.diffuse_weight);
+        const Vec3 c = from_half(s.specular, 1.0f) + reflected;
+        if (!finite(d) || !finite(c)) {
+            if (any_nan(d) || any_nan(c)) ++nans;
             else ++infs;
             continue;
         }
-        if ((s.sample & 1u) == 0u) {
-            sum.diffuse.a = sum.diffuse.a + s.diffuse;
-            sum.specular.a = sum.specular.a + s.specular;
-            sum.diffuse.count_a += 1.0f;
-        } else {
-            sum.diffuse.b = sum.diffuse.b + s.diffuse;
-            sum.specular.b = sum.specular.b + s.specular;
-            sum.diffuse.count_b += 1.0f;
-        }
-        sum.nearness += s.specular_nearness;
-        sum.nearness_weight += luminance(s.specular);
+        const u32 chain = s.sample & 1u;
+        diffuse[chain] = diffuse[chain] + d;
+        specular[chain] = specular[chain] + c;
+        counts[chain] += 1.0f;
+        const float reach = luminance(from_half(s.specular_weight, 1.0f)), n = float(s.nearness);
+        near += reach * n * n * n * n;
+        near_weight += reach * n * n * n;
     }
-    sum.specular.count_a = sum.diffuse.count_a;
-    sum.specular.count_b = sum.diffuse.count_b;
-    r.sums[pixel] = sum;
+    const float share_a = 1.0f / f_max(counts[0], 1.0f), share_b = 1.0f / f_max(counts[1], 1.0f);
+    ChainMeans mean;
+    mean.diffuse_a = to_half(diffuse[0], share_a);
+    mean.diffuse_b = to_half(diffuse[1], share_b);
+    mean.specular_a = to_half(specular[0], share_a);
+    mean.specular_b = to_half(specular[1], share_b);
+    mean.count_a = to_half(counts[0]);  // whole numbers, see kMaxFastSpp
+    mean.count_b = to_half(counts[1]);
+    r.means[pixel] = mean;
+    Nearness n;
+    n.sum = to_half(near);
+    n.weight = to_half(near_weight);
+    r.sum_nearness[pixel] = n;
     if (nans > 0u) atomic_fetch_add_explicit(&counters[kNanCount], nans, memory_order_relaxed);
     if (infs > 0u) atomic_fetch_add_explicit(&counters[kInfCount], infs, memory_order_relaxed);
 }

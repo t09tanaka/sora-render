@@ -3,25 +3,30 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.2.** Triangles, an opaque PBR material (Lambert + GGX), area lights, instance motion
+**Status: v0.3.** Triangles, an opaque PBR material (Lambert + GGX), area lights, instance motion
 blur, AgX, and a Metal 3 backend with two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
-- `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 2 samples per
-  pixel, about 3 including the adaptive ones, it passes all quality gates of the
+- `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 1 sample per
+  pixel, about 1.3 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
-  with OIDN.
+  with OIDN. A frame of 1280 x 720 takes 13 ms on an M2 Max.
 
 ## Build and test
 
 Requires macOS 13+ on a Metal 3 device with ray tracing, CMake 3.24+ and Xcode. There are no
-third-party dependencies, and the separately downloaded offline Metal toolchain is not needed.
+third-party dependencies.
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+Shaders are compiled when the program starts. macOS keeps the result, so only the first start on a machine
+takes long: about half a second instead of 40 ms. `cmake -DSORA_PRECOMPILE_SHADERS=ON` compiles them at build
+time instead. That needs the offline Metal toolchain, a separate download
+(`xcodebuild -downloadComponent MetalToolchain`).
 
 ## Render
 
@@ -30,16 +35,17 @@ ctest --test-dir build --output-on-failure
   --out out/cornell.png --diagnostics-json out/cornell.json
 
 # a sequence in the fast mode
-./build/sora-cli --scene multilight --mode fast --spp 2 --frames 8 --out out/frame.qoi
+./build/sora-cli --scene multilight --mode fast --spp 1 --frames 8 --out out/frame.qoi
 ```
 
 | Option | Meaning |
 |---|---|
 | `--scene` | `furnace`, `cornell`, `multilight` (64 area lights) or `moving_shadow` |
 | `--backend` | `metal` (default) or `cpu` |
-| `--mode` | `pt` (default) or `fast`; the latter needs Metal and at least 2 spp |
+| `--mode` | `pt` (default) or `fast`; the latter needs Metal and is meant for 1 to 4 spp |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
-| `--width`, `--height`, `--spp` | default 1280 x 720, 16 samples per pixel |
+| `--width`, `--height` | default 1280 x 720 |
+| `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
 | `--max-bounces` | scattering events per path, default 8 |
 | `--out` | AgX tone-mapped image, PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
 | `--out-qoi` | the same image as QOI under any name |
@@ -47,14 +53,17 @@ ctest --test-dir build --output-on-failure
 | `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
 | `--grain <strength>` | film grain that keeps the mean light, 0 (default) to 1; try 0.1 |
 | `--seed` | sampler seed, default 1 |
-| `--frame <k>`, `--frames <n>` | frames of an 8-frame camera track (seed + k); `--frames` adds `_0000` to file names |
+| `--frame <k>` | frame `k` of the camera track, which goes back and forth without end; uses seed + k |
+| `--frames <n>` | frames 0 to n - 1; adds `_0000` and so on to file names |
+| `--frame-range <start>:<n>` | the same for `n` frames from `start` on, see [below](#long-sequences-and-several-machines) |
+| `--warmup <n>` | `fast` mode: up to `n` frames before the first one are rendered, but not written |
 | `--export-scene-json` | scene, materials and camera track for other renderers |
 | `--diagnostics-json` | statistics file; the same JSON always goes to stdout |
-| `--profile on` | `pt` mode: time every stage, which makes the frame a little slower |
+| `--profile on` | time every stage (`pt`) or kernel (`fast`), which makes the frame a little slower |
 | `--shot-json` | overrides, see below. Values in this file win over the command line |
 
 LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 ms at 1280 x 720 on an M2
-Max. QOI files are about as large as PNG and take about 6 ms to write instead of 46.
+Max. QOI files are about as large as PNG and take about 7 ms to write instead of 45.
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / Inf samples or
 inconsistent ray times were found.
@@ -68,20 +77,50 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 }
 ```
 
+### Long sequences and several machines
+
+```sh
+# a part of a long sequence, after 16 frames that only build up the history
+./build/sora-cli --scene multilight --mode fast --spp 1 --frame-range 128:64 --warmup 16 --out out/frame.qoi
+
+# all of it, on this machine and two others
+python3 scripts/distributed_render.py --local 1 --ssh user@node-1 --ssh node-2:/opt/sora/sora-cli \
+  --frame-range 0:1024 --out out/frame.qoi --baseline bench/blender_baseline.json \
+  -- --scene multilight --mode fast --spp 1
+```
+
+The fast mode lives on its history. A sequence that starts without one takes 64 samples per pixel for its first
+frame; `--warmup` replaces that frame, wherever the sequence has earlier ones, by cheap ones that nobody sees. On
+the benchmark scene, 8 of them are enough to pass all quality gates.
+
+`distributed_render.py` cuts the range into chunks of at most 64 frames and hands them to local processes and to
+other machines. Each node fetches the next chunk when it has delivered one. A chunk that fails is tried again, on
+another node if there is one. Only a node that cannot be reached or does not run `sora-cli` is given up, after two
+failures in a row; chunks that fail by themselves, such as those with invalid samples (exit code 3), cost no node.
+Nodes need the same build of `sora-cli` and an SSH login without a password. The frames come back through that
+connection and get the names that a single process would give them. Two processes on one GPU (`--local 2`) save a
+little, because one renders while the other starts or ends.
+
+At the end it reports `effective_ms_per_frame`, the time from the start to the last file in its place per frame,
+with everything that chunks cost, and where the time of the nodes went (`--report` writes it all as JSON). `S_c`
+is the time that one machine with Blender Cycles needs per frame, divided by it. It is null unless the baseline is
+valid and of the same scene, camera and size and no frame is missing; the quotient is then only in
+`raw_S_c_unverified`. `complete` and `missing` tell whether all frames are there. The script does not judge the
+quality of the frames: `S_c` means something for settings that pass the benchmark below.
+
 ### Diagnostics
 
-- `total_ms` is backend setup (including shader compilation) + scene upload + `render_ms`; file
-  output is not included. With `--frames`, setup and the initial upload count towards the first
-  frame only.
+- `total_ms` is backend setup (including shader compilation) + scene upload + `warmup_ms` + `render_ms`;
+  file output is not included. In a sequence, all but `render_ms` count towards the first frame only.
 - A frame is made of `sync_ms` (uploads and acceleration structures, wall-clock) and four GPU times:
   `trace_ms`, `restir_ms`, `denoise_ms` and `post_ms` (tone mapping, look). `fixed_ms` is the frame
   without `trace_ms` and `restir_ms`, the part that fewer samples cannot reduce.
 - `io_ms` is the time spent writing files. A second thread does that while the next frame renders, so
-  it is not part of any other number. With `--frames`, the report also has a list of `frame_ms`, one
-  of `io_ms`, and the wall-clock time of it all in `sequence_ms`.
+  it is not part of any other number. The report of a sequence also has the number of its `first_frame`, a
+  list of `frame_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.
 - GPU times come from hardware time stamps and include whatever other processes run in between.
 - `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path
-  tracer.
+  tracer or every kernel of the fast mode.
 - `mean_spp` counts the extra samples of the fast mode, `spp` does not.
 - `mrays_per_sec` = (`path_rays` + `shadow_rays`) / `render_ms`.
 - `mean_luminance` is linear radiance before tone mapping.
@@ -94,7 +133,7 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 ```sh
 python3 scripts/bench_vs_blender.py --lock                       # once: golden + Cycles baseline
 python3 scripts/bench_vs_blender.py --label my_change --spp 64   # exit 0 only if quality holds
-python3 scripts/bench_vs_blender.py --label my_fast --mode fast  # the fast mode at 2 spp
+python3 scripts/bench_vs_blender.py --label my_fast --mode fast  # the fast mode at 1 spp
 ```
 
 Needs numpy, Pillow and Blender (`--blender`, `$BLENDER` or `PATH`). Both renderers draw the same
@@ -162,30 +201,36 @@ tests/oracle/          Layer B: independent reference path tracer
 ### The fast mode
 
 1. **G-buffer.** One primary ray through each pixel centre: position, normals, material, motion vector.
-2. **ReSTIR DI.** 16 light candidates per reservoir from an alias table, reuse from the previous frame
-   (up to 20 candidates' worth) and from two neighbours with pairwise MIS. Shadow rays test both the
-   pixel's own choice and the reused one. This stage is unbiased, and tested to be, even while lights
-   change.
-3. **Paths.** Indirect light is path traced as in `pt`. Pixels that the previous frame left noisy get
-   extra samples, on average about one, so 2 spp cost about 3.
+2. **ReSTIR DI.** 16 light candidates per pixel from an alias table, merged with a reservoir of the previous
+   frame, up to 20 candidates' worth. That comes from another pixel on the same surface, 6 to 8 pixels away: closer
+   ones would share noise that the filter cannot remove. If a material or the shape of a light has changed, or a light
+   moves within the shutter, there is no merging: this stage is unbiased, and tested to be, even while lights change.
+3. **Paths.** Indirect light is path traced as in `pt`, but where the history is good, only a part of the diffuse
+   rays, each with a larger weight. Paths that reach something the previous frame shows take the diffuse light from
+   there, unless it has just changed. Pixels that the previous frame left noisy get extra samples, 0.3 on average.
 4. **Denoiser.** Diffuse and specular light are separated from the albedo and accumulated along motion
    vectors; reflections follow their mirror image instead of the surface. Samples form two independent
-   chains whose difference measures the noise. Where new samples contradict the history by more than
-   that noise, the history is dropped, which is what keeps moving shadows and switched lights free of
-   ghosts. Five a-trous passes follow.
-5. **Edges.** Pixels that show several surfaces are resolved by 8 to 128 more primary rays, which take
-   their light from the denoised pixels around.
+   chains whose difference measures the noise; with one sample per frame they take turns. Four a-trous passes
+   follow, which know how much noise neighbours already have in common.
+5. **Changes.** After a change of the scene, new samples are compared with the history, and the light samples of
+   the previous frame are taken a second time, which shows a change without any noise. History that does not fit is
+   dropped or shortened. That is what keeps moving shadows and switched lights free of ghosts.
+6. **Edges.** Pixels that show several surfaces are resolved by 8 more primary rays, which take their light from
+   the denoised pixels around. The outlines of lights are not sampled at all: their triangles are clipped to the
+   pixel, which gives the exact area. Only where something hides a part of a light, or where it reflects light as
+   well, 64 rays decide.
 
 Because light is computed at pixel centres, `--denoise off` is not quite the image of `pt`: pixels that
-hold an edge or a small highlight differ, by 0.2% to 0.6% of the mean at 96 x 54 and by less than 0.05%
-at 960 x 540. `tests/test_fast.cpp` therefore tests the light transport against `pt` on a view without
+hold an edge or a small highlight differ, by up to 0.8% of the mean at 96 x 54 and by less than 0.05% at
+960 x 540. `tests/test_fast.cpp` therefore tests the light transport against `pt` on a view without
 edges, reuse against no reuse on the built-in scenes, and the denoised brightness against `pt` on all of
-them. To render sequences through the API, set `RenderConfig::continues` for every frame that follows
-the one rendered before.
+them; `tests/test_fast_changes.cpp` does so for lights that move, turn, overlap or reflect. To render
+sequences through the API, set `RenderConfig::continues` for every frame that follows the one rendered
+before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.2
+### Known limits in v0.3
 
 - Surfaces are opaque: "rough dielectric" means a diffuse base under a dielectric GGX coat.
 - GGX is single-scattering, so rough metals lose some energy.
@@ -193,11 +238,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly.
 - Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
   of `multilight`; scenes with thousands will need a light tree.
-- The fast mode has a filter and is therefore biased: brightness stays within 1% of `pt` in the tests,
-  noise and sub-pixel detail do not. It needs about 1.5 KB of GPU memory per pixel at 2 spp, which
-  makes 13 GB at 4K, and it does not split large frames into tiles.
+- The fast mode has a filter and is therefore biased: brightness stays within about 1% of `pt` in the tests,
+  noise and sub-pixel detail do not. It takes about 0.56 KB of GPU memory per pixel at 1 spp, which makes
+  0.5 GiB at 1280 x 720 and 4.4 GiB at 4K (5.9 GiB at 2 spp), and it does not split large frames into tiles.
+- The benchmark moves only the camera. In a sequence where something else changes in every frame, looking for
+  what has changed takes about 2.5 ms more. Such frames miss the limit for the worst tile now and then: 3 of 36
+  runs did. Light that something suddenly blocks in the middle of such motion fades over a few frames.
 - On the benchmark scene, denoised frames score the same with `--restir off`: adaptive sampling and
-  the denoiser do the work there. Without the denoiser, reuse is worth 2 dB.
+  the denoiser do the work there. Without the denoiser, reuse is worth 0.7 dB at 1 spp.
+- Only stand-ins and local processes have tested `distributed_render.py` so far, not a real cluster. `sora-cli`
+  starts anew for every chunk, which costs about 40 ms.
 
 ## License
 

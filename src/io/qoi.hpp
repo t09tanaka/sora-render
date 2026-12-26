@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -10,7 +11,7 @@ namespace sora::io {
 // Encodes RGBA8 pixels (row 0 at the top). The file gets 3 channels when every pixel is opaque, else
 // 4. Colorspace byte 0 (sRGB with linear alpha). Throws std::invalid_argument on a size mismatch or
 // a zero dimension.
-std::vector<std::uint8_t> encode_qoi(std::uint32_t width, std::uint32_t height, const std::vector<std::uint8_t>& rgba8);
+std::vector<std::uint8_t> encode_qoi(std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> rgba8);
 
 struct QoiImage {
     std::uint32_t width = 0, height = 0;
@@ -21,6 +22,6 @@ struct QoiImage {
 QoiImage decode_qoi(const std::vector<std::uint8_t>& bytes);
 // Creates missing parent directories; throws std::runtime_error("cannot write <path>").
 void write_qoi(const std::string& path, std::uint32_t width, std::uint32_t height,
-               const std::vector<std::uint8_t>& rgba8);
+               std::span<const std::uint8_t> rgba8);
 
 }  // namespace sora::io

@@ -64,14 +64,14 @@ int main() {
     // Byte-exact expectations, worked out by hand from the specification.
     // 2x1 opaque (10,20,30) twice: RGB op for the first pixel (the difference is too large for DIFF
     // and LUMA), then one RUN op repeating it once (bias -1: 0xc0 means one repeat).
-    CHECK((encode_qoi(2, 1, {10, 20, 30, 255, 10, 20, 30, 255}) ==
+    CHECK((encode_qoi(2, 1, Bytes{10, 20, 30, 255, 10, 20, 30, 255}) ==
            concat({header(2, 1, 3), {0xfe, 10, 20, 30, 0xc0}, kEnd})));
     // 1x1 (1,1,1) against the initial previous pixel (0,0,0): DIFF with all deltas +1, tag 0x40|0x3f.
-    CHECK((encode_qoi(1, 1, {1, 1, 1, 255}) == concat({header(1, 1, 3), {0x7f}, kEnd})));
+    CHECK((encode_qoi(1, 1, Bytes{1, 1, 1, 255}) == concat({header(1, 1, 3), {0x7f}, kEnd})));
     // 1x1 (7,5,5): dg = 5 and dr - dg = 2 fit LUMA, so two bytes: 0x80|(5+32), (2+8)<<4 | (0+8).
-    CHECK((encode_qoi(1, 1, {7, 5, 5, 255}) == concat({header(1, 1, 3), {0xa5, 0xa8}, kEnd})));
+    CHECK((encode_qoi(1, 1, Bytes{7, 5, 5, 255}) == concat({header(1, 1, 3), {0xa5, 0xa8}, kEnd})));
     // 1x1 with alpha 254 differs in alpha, so RGBA with 4 channels.
-    CHECK((encode_qoi(1, 1, {9, 8, 7, 254}) == concat({header(1, 1, 4), {0xff, 9, 8, 7, 254}, kEnd})));
+    CHECK((encode_qoi(1, 1, Bytes{9, 8, 7, 254}) == concat({header(1, 1, 4), {0xff, 9, 8, 7, 254}, kEnd})));
 
     // Round trips covering every op.
     round_trip("random rgba noise", 64, 48, generated(64, 48, [&](std::uint32_t, std::uint32_t) {
@@ -148,7 +148,7 @@ int main() {
 
     // Corrupt headers and tails.
     {
-        const Bytes good = encode_qoi(2, 1, {10, 20, 30, 255, 10, 20, 30, 255});
+        const Bytes good = encode_qoi(2, 1, Bytes{10, 20, 30, 255, 10, 20, 30, 255});
         Bytes bad = good;
         bad[0] = 'x';
         CHECK(test::throws([&] { decode_qoi(bad); }));  // magic
@@ -177,7 +177,7 @@ int main() {
 
     // Encoder argument checks.
     CHECK(test::throws([] { encode_qoi(0, 1, {}); }));
-    CHECK(test::throws([] { encode_qoi(2, 1, {1, 2, 3, 4}); }));
+    CHECK(test::throws([] { encode_qoi(2, 1, Bytes{1, 2, 3, 4}); }));
 
     // File output: missing parent directories are created.
     {

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +22,13 @@ inline double ms_since(Clock::time_point start) {
 [[noreturn]] void metal_failure(const std::string& what, NSError* error);
 void wait_for(id<MTLCommandBuffer> commands);  // throws if the commands failed
 
+// Kernels as the build embeds them, see cmake/EmbedShader.cmake.
+struct Shader {
+    const char* source;
+    // Compiled for SORA_MOTION = 0 and 1. Empty unless the build was told to do so.
+    std::span<const unsigned char> compiled[2];
+};
+
 class MetalContext {
 public:
     MetalContext();
@@ -29,7 +37,8 @@ public:
         kStrict,   // IEEE semantics, comparable bit for bit with the CPU backend up to libm
         kRelaxed,  // may reassociate and fuse, but still honours NaN and infinity
     };
-    id<MTLLibrary> compile(const char* source, Math math, NSDictionary<NSString*, NSObject*>* macros = nil);
+    // `motion` is the value of the macro SORA_MOTION.
+    id<MTLLibrary> compile(const Shader& shader, Math math, bool motion = false);
     id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString* function);
 
     id<MTLBuffer> buffer(std::size_t bytes, MTLResourceOptions options);

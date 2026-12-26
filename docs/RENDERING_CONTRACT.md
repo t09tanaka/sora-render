@@ -1,4 +1,4 @@
-# Rendering contract (v0.2)
+# Rendering contract (v0.3)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
@@ -88,23 +88,42 @@ stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
 `--mode fast` estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
 
-- **Pixels.** Light is computed for the surface at the pixel centre only. Pixels that show several
-  surfaces then average 8 more primary rays (32 with motion blur, 128 on the outline of a light), each
-  of which takes the light of its own surface from the pixel centres around. Detail of the light
-  itself below the size of a pixel is lost.
-- **Reuse.** A light sample may come from another pixel or an earlier frame. Weights that sum to one
-  (balance heuristic between frames, pairwise MIS between pixels) keep the estimate unbiased. For that
-  - the stored target of an old sample is evaluated again with the lights of today, or the weights
-    would not match after a light has changed;
+- **Pixels.** Light is computed for the surface at the pixel centre only. Pixels that show several surfaces
+  then average 8 more primary rays (32 with motion blur), each of which takes the light of its own surface
+  from the pixel centres around; where none of them shows that surface, it is computed for the ray, with up
+  to two scattering events. A light covers exactly the part of a pixel that its projection covers, averaged
+  over 16 times if it moves. There are two exceptions, in which 64 rays decide: the pixels around show
+  something in front of the light, be it a part of its own mesh, or another light; or the light also
+  scatters light, so that both have to be seen together. Detail of the light on a surface below the size of
+  a pixel is lost.
+- **Reuse.** A light sample may come from the previous frame, where another pixel of the same surface has
+  used it. Weights that sum to one (balance heuristic) keep the estimate unbiased, provided that whatever can
+  be chosen now could have been chosen then. For that
+  - nothing is reused in a frame in which a material or the shape or place of a light has changed, nor while
+    a light moves within the shutter;
+  - a surface that scatters nothing leaves an empty reservoir, which stands for no candidates;
   - an occluded sample is not removed from its reservoir: it may be visible from the pixel that
     reuses it, and the weights, which ignore visibility, count on finding it there.
+- **Thinning.** Of the scattered rays that sample the diffuse lobe, only a part may be traced, at least a
+  quarter. The others count as black and the traced ones for more, so this is Russian roulette. The density
+  that weighs them against light samples stays that of all rays.
 
   With `--denoise off` the result is therefore an unbiased estimate of the light at pixel centres.
+- **Light from the previous frame.** A path that meets a surface point the previous frame shows may end there
+  and take its filtered diffuse light. Not if the ray was shorter than 16 pixels, except in mirrors: in corners
+  the error of the filter would feed itself. After a change of anything but the camera it must be a pixel whose
+  history has reached 8 samples since. In the first frame of a change, or if a light has changed, none will do.
+  Such light has been scattered any number of times, so the limit of section 6 only holds approximately where it
+  is used. With `max_bounces` below 6 it is not.
 - **Filter.** The denoiser averages over pixels and frames, which is a bias. It must not change the
   brightness of an image by more than 1%. Signals never mix across instances or across the two sides
   of a surface. An instance has one material, so this includes every edge of the albedo.
 - **Length of the history.** An image may depend on earlier frames only as far as those agree with the
-  new samples. History is cut where the difference is statistically significant (4.5 standard
-  deviations in 8 x 8 pixels, 3 in 40 x 40).
-- **Samples.** `spp` is a lower limit. Noisy pixels get up to 32 more, the first frame of a sequence
-  64 in total and surfaces that have just come into view 16.
+  new samples. For 8 frames after a change of the scene, both are compared in every tile of 8 x 8 pixels:
+  - History is cut where they differ significantly (5 standard deviations in one tile, 4 in 5 x 5).
+  - The light samples of the previous frame are evaluated a second time, shadow rays included. Any
+    difference is due to the change, and shortens the history to where lag and noise together are least.
+- **Settings.** A change of `max_bounces` or of `--denoise` starts a new sequence.
+- **Samples.** `spp`, at most 1024, is a lower limit. Noisy pixels get up to 8 more, the first frame of a sequence
+  64 in total and surfaces that have just come into view 4. A hidden frame (`--warmup`) starts a sequence
+  with 4 instead.
