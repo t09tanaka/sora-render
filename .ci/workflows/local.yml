@@ -1,0 +1,92 @@
+name: local-ci
+on:
+  push:
+  pull_request:
+
+env:
+  SORA_MAX_GPU_MIB: "4096"
+
+jobs:
+  cpu-and-cuda-host:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore CMake build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-sora-build-cpu-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sora-build-cpu-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-
+            ${{ runner.os }}-sora-build-cpu-
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run CPU, syntax, and CUDA-host tests (17/33)
+        run: >
+          ctest --test-dir build --output-on-failure -R
+          '^(shared|restir|filter|qoi|frame_writer|scene_export|cuda_bvh|skinning|oracle_independence|cuda_compile_only|cuda_backend_syntax|cuda_bvh_syntax|cuda_wavefront_syntax|cuda_fast_syntax|cuda_backend|cuda_fast|cli_usage_error)$'
+
+  metal-core:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore CMake build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-sora-build-metal-core-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sora-build-metal-core-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-
+            ${{ runner.os }}-sora-build-metal-core-
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run Metal core, cinema, and memory guard tests (11/33)
+        run: >
+          ctest --test-dir build --output-on-failure -R
+          '^(film|furnace|statistics|parity|scene_sync|time|memory_guard|cinema|scene_file|gltf_loader|cli_scene_file)$'
+
+  metal-fast:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore CMake build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-sora-build-metal-fast-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sora-build-metal-fast-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-
+            ${{ runner.os }}-sora-build-metal-fast-
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run Metal FastRenderer tests (2/33)
+        run: ctest --test-dir build --output-on-failure -R '^(fast|fast_changes)$'
+
+  python-scripts:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore CMake build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-sora-build-py-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sora-build-py-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'cmake/**') }}-
+            ${{ runner.os }}-sora-build-py-
+      - name: Configure and build sora-cli
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j --target sora-cli
+      - name: Run Python script and harness tests (3/33)
+        run: ctest --test-dir build --output-on-failure -R '^(distributed_render|export_blender|bench_harness)$'
