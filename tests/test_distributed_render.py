@@ -91,6 +91,11 @@ class Chunks(unittest.TestCase):
         self.assertEqual(distributed.split(Chunk(0, 128), 64), [(0, 64), (64, 64)])
         self.assertEqual(distributed.split(Chunk(10, 65), 64), [(10, 32), (42, 33)])
 
+    def test_long_ranges_get_long_chunks(self):
+        for count, nodes, size in ((8, 1, 64), (384, 1, 64), (768, 2, 64), (769, 2, 65), (1200, 2, 100),
+                                   (100_000, 3, 256)):
+            self.assertEqual(distributed.chunk_size(Chunk(5, count), nodes), size)
+
 
 class Distribute(unittest.TestCase):
     """The queue alone, with functions in place of renderers."""
@@ -262,7 +267,7 @@ class Runs(unittest.TestCase):
         for files, arguments in self.calls():
             self.assertEqual(files, ["look.cube", "shot.json"])
             self.assertEqual(arguments[:2], ["--mode", "fast"])
-            self.assertEqual(arguments[arguments.index("--warmup") + 1], "16")
+            self.assertEqual(arguments[arguments.index("--warmup") + 1], "8")
         summary = json.loads((self.out / "report.json").read_text())
         self.assertEqual(sum(node["frames"] for node in summary["nodes"]), 10)
         self.assertEqual(sorted(c["first_frame"] for c in summary["chunks"]), [9995, 9997, 10000, 10002])
@@ -354,7 +359,7 @@ class Runs(unittest.TestCase):
         self.assertIn("timed out after 1 seconds", output)
 
     def test_warm_up_is_for_the_fast_mode(self):
-        for cli_args, extra, expected in ((("--mode", "fast"), (), "16"), (("--mode", "fast"), ("--warmup", 0), None),
+        for cli_args, extra, expected in ((("--mode", "fast"), (), "8"), (("--mode", "fast"), ("--warmup", 0), None),
                                           (("--mode", "pt"), (), None), ((), ("--warmup", 5), "5")):
             (self.tools / "calls").unlink(missing_ok=True)
             code, output = self.run_script("--frame-range", "0:1", "--out", self.out / "f.png", *extra,

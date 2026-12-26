@@ -80,8 +80,8 @@ A shot file may contain any subset of these keys; unknown keys are errors.
 ### Long sequences and several machines
 
 ```sh
-# a part of a long sequence, after 16 frames that only build up the history
-./build/sora-cli --scene multilight --mode fast --spp 1 --frame-range 128:64 --warmup 16 --out out/frame.qoi
+# a part of a long sequence, after 8 frames that only build up the history
+./build/sora-cli --scene multilight --mode fast --spp 1 --frame-range 128:64 --warmup 8 --out out/frame.qoi
 
 # all of it, on this machine and two others
 python3 scripts/distributed_render.py --local 1 --ssh user@node-1 --ssh node-2:/opt/sora/sora-cli \
@@ -90,16 +90,18 @@ python3 scripts/distributed_render.py --local 1 --ssh user@node-1 --ssh node-2:/
 ```
 
 The fast mode lives on its history. A sequence that starts without one takes 64 samples per pixel for its first
-frame; `--warmup` replaces that frame, wherever the sequence has earlier ones, by cheap ones that nobody sees. On
-the benchmark scene, 8 of them are enough to pass all quality gates.
+frame; `--warmup` replaces that frame, wherever the sequence has earlier ones, by cheap ones that nobody sees, 16
+samples for the first and the usual number for the rest. After 8 of them, frames are as good as after 98.
 
-`distributed_render.py` cuts the range into chunks of at most 64 frames and hands them to local processes and to
-other machines. Each node fetches the next chunk when it has delivered one. A chunk that fails is tried again, on
+`distributed_render.py` cuts the range into chunks of 64 to 256 frames, longer ones for longer ranges, and hands them
+to local processes and to other machines; `--chunk-size` sets another length. Each node fetches the next chunk when it has delivered one. A chunk that fails is tried again, on
 another node if there is one. Only a node that cannot be reached or does not run `sora-cli` is given up, after two
 failures in a row; chunks that fail by themselves, such as those with invalid samples (exit code 3), cost no node.
 Nodes need the same build of `sora-cli` and an SSH login without a password. The frames come back through that
 connection and get the names that a single process would give them. Two processes on one GPU (`--local 2`) save a
-little, because one renders while the other starts or ends.
+little, because one renders while the other starts or ends. Naming an SSH node twice saves more, because one sends
+its frames while the other renders. A frame of 1280 x 720 is about 0.6 MB as QOI: a network that carries less than
+80 MB/s takes longer for it than the GPU.
 
 At the end it reports `effective_ms_per_frame`, the time from the start to the last file in its place per frame,
 with everything that chunks cost, and where the time of the nodes went (`--report` writes it all as JSON). `S_c`

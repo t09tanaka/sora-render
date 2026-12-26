@@ -257,7 +257,8 @@ static PathRay scattered_ray(Vec3 origin, u32 slot, Vec3 direction, float pdf, V
 }
 
 // Starts a path: direct light, taken from `reservoir` if there is one and from new candidates otherwise, and
-// the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`.
+// the first scattered ray. One that goes to the diffuse lobe is only taken with a probability of `survival`,
+// one that goes to the other lobe with that or kLeastReflectedSurvival.
 static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32 pixel, u32 packed,
                            u32 index, u32 reservoir, float survival, thread PathRay& ray, thread bool& alive,
                            thread DirectRay& direct, thread bool& lit) {
@@ -295,8 +296,8 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
         }
     }
 
-    // Reflections have a shorter memory, so only the diffuse lobe is thinned out. The weights against light
-    // samples do not have to know, as long as both sides use the same.
+    // Reflections have a shorter memory, so they are thinned out less. The weights against light samples do not have
+    // to know, as long as both sides use the same.
     const Sample2 lobe = screen_sample(f, g, sample, kDimLobe);
     const float reflected = f_max(survival, kLeastReflectedSurvival);
     if (lobe.y >= (lobe.x < x.brdf.p_spec ? reflected : survival) || x.brdf.wo.z <= 0.0f) return slot;
@@ -326,7 +327,9 @@ static u32 direction_bin(u32 direction) {  // octahedral, as from pack_normal()
 }
 // Like append(). Every thread of the group must call this.
 static u32 append_sorted(SortedGroup a, device atomic_uint* queue, bool wanted, u32 bin) {
-    if (a.lane < kDirectionBins) atomic_store_explicit(&a.sizes[a.lane], 0u, memory_order_relaxed);
+    // Not one bin per thread: at the borders of the image a group may have fewer threads than there are bins.
+    for (u32 k = 0; k < kDirectionBins && a.lane == 0u; ++k)
+        atomic_store_explicit(&a.sizes[k], 0u, memory_order_relaxed);
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     u32 at = wanted ? atomic_fetch_add_explicit(&a.sizes[bin], 1u, memory_order_relaxed) : 0u;
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);

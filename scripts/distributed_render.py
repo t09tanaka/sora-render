@@ -42,6 +42,9 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 PATIENCE = 2  # failures in a row after which a node is given up, and tries that a node has with one chunk
 INVALID_SAMPLES = 3  # exit code of sora-cli
+CHUNKS_PER_NODE = 6
+CHUNK_SIZES = 64, 256  # the least and the most that chunk_size() returns
+WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
                     "--diagnostics-json", "--export-scene-json", "--shot-json", "--lut"}
@@ -55,6 +58,12 @@ class Chunk(NamedTuple):
 
     def __str__(self):
         return f"{self.start}:{self.count}"
+
+
+def chunk_size(frames, nodes):
+    """Frames per chunk if nobody says otherwise. Every chunk costs a start and a warm-up, so long sequences are cut
+    into longer ones; but a node that is slower than the others should not keep them waiting with its last one."""
+    return min(max(-(-frames.count // (CHUNKS_PER_NODE * nodes)), CHUNK_SIZES[0]), CHUNK_SIZES[1])
 
 
 def split(frames, size):
@@ -326,9 +335,11 @@ def parse_args(argv=None):
     parser.add_argument("--local", type=not_negative, help="processes on this machine; default: 1, or 0 with --ssh")
     parser.add_argument("--ssh", type=SshNode, action="append", default=[], metavar="HOST[:PATH]",
                         help="a node and its sora-cli; repeat it for more nodes, or for two processes on one")
-    parser.add_argument("--chunk", type=positive, default=64, help="frames per chunk at most, default: 64")
+    parser.add_argument("--chunk", "--chunk-size", type=positive, metavar="FRAMES",
+                        help="frames per chunk at most; default: 64 to 256, by the length of the range and the "
+                             "number of nodes")
     parser.add_argument("--warmup", type=not_negative,
-                        help="hidden frames before a chunk; default: 16 in the fast mode, else 0")
+                        help="hidden frames before a chunk; default: 8 in the fast mode, else 0")
     parser.add_argument("--timeout", type=positive, metavar="SECONDS", help="for one chunk; default: none")
     parser.add_argument("--shot-json", type=Path)
     parser.add_argument("--lut", type=Path)
@@ -353,10 +364,12 @@ def parse_args(argv=None):
     if (args.local or args.baseline) and not args.cli.is_file():
         parser.error(f"{args.cli} does not exist: cmake --build build -j")
     if args.warmup is None:
-        args.warmup = 16 if options.get("--mode") == "fast" else 0
+        args.warmup = WARMUP if options.get("--mode") == "fast" else 0
     args.nodes = tell_apart([LocalNode(f"local {i + 1}", args.cli) for i in range(args.local)] + args.ssh)
     if not args.nodes:
         parser.error("there is no node: pass --local and / or --ssh")
+    if args.chunk is None:
+        args.chunk = chunk_size(args.frame_range, len(args.nodes))
     return args
 
 

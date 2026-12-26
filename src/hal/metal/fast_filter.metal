@@ -46,9 +46,9 @@ static metal::float4 spline(float t) {
 // of the numbers of samples. `taps` tells which of the four pixels around show the right surface.
 //
 // The place lies between pixels in every frame anew, and plain interpolation would blur the history a little each
-// time, by several pixels in the end. So where all pixels around show one surface and the light has details to lose,
-// which `sharp` tells, a spline takes its place. Those in
-// the corners of its 4 x 4 pixels count next to nothing and are left out.
+// time, by several pixels in the end. So where all pixels around show one surface, and `sharp` tells that the light has
+// details to lose, a spline takes its place. Those in the corners of its 4 x 4 pixels count next to nothing and are
+// left out.
 static ChainPair fetch_history(constant FastParams& f, constant FastBindings& r, float x, float y, u32 taps,
                                bool specular, bool sharp) {
     device const History* history = specular ? r.previous_specular_history : r.previous_diffuse_history;
@@ -1042,6 +1042,19 @@ struct EdgeSum {
     float count;
 };
 
+// Does the centre of this pixel or of one around it show a light?
+static bool light_nearby(constant FastParams& f, constant FastBindings& r, u32 pixel) {
+    const metal::int2 g(int(pixel % f.width), int(pixel / f.width));
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            const metal::int2 q = g + metal::int2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= int(f.width) || q.y >= int(f.height)) continue;
+            const SurfacePoint s = r.surfaces[u32(q.y) * f.width + u32(q.x)];
+            if (s.depth > 0.0f && r.instances[s.instance & ~kSeenFromFront].first_light != kNoLight) return true;
+        }
+    return false;
+}
+
 static EdgePixel edge_pixel(constant FastParams& f, constant FastBindings& r, constant FastPass& pass, u32 pixel) {
     EdgePixel e;
     const u32 mark = r.marks[pixel];
@@ -1061,7 +1074,7 @@ static EdgePixel edge_pixel(constant FastParams& f, constant FastBindings& r, co
 #if SORA_MOTION
     e.count = kMovingEdgeRays;  // motion blur makes coverage noisier than an edge does
 #else
-    e.count = mark != 0u ? kLightEdgeRays : kEdgeRays;
+    e.count = mark != 0u || light_nearby(f, r, pixel) ? kLightEdgeRays : kEdgeRays;
 #endif
     if (mark != 0u && !e.exact) e.count = kOutlineRays;
     return e;

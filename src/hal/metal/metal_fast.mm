@@ -247,7 +247,7 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
     f.max_bounces = config.max_bounces;
     f.light_count = common.light_count;
     const std::uint32_t steps = scene.moving() ? kLightSteps : 1u;
-    f.light_bands = std::clamp(kLightThreads / std::max(f.light_count * kLightParts * steps, 1u), 16u, 2048u);
+    f.light_bands = std::clamp(kLightThreads / std::max(f.light_count * kLightParts * steps, 1u), 16u / kLightParts, 2048u);
     // Old reservoirs name lights by their index.
     const bool same_lights = same || scene.light_revision() == light_revision_;
     const bool same_samples = history && same_lights && scene::same_light_samples(*state_, *scene.state());

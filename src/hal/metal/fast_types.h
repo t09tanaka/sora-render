@@ -230,7 +230,7 @@ SORA_CONSTANT float kCachedReach = 16.0f;
 SORA_CONSTANT u32 kUncutBounces = 6u;
 
 // Russian roulette never ends a path with a smaller chance than this. The first scattered ray plays it too,
-// where the history needs no news and the ray goes to the diffuse lobe.
+// where the history needs no news. Reflections have a shorter memory, so more of their rays are left.
 SORA_CONSTANT float kLeastSurvival = 0.1f;
 SORA_CONSTANT float kLeastReflectedSurvival = 0.6f;
 
@@ -244,7 +244,7 @@ SORA_CONSTANT float kBlurredLobe = 0.3f;
 // samples, but what they lack shows less.
 SORA_CONSTANT float kGoodDiffuse = 0.001f;
 SORA_CONSTANT float kGoodSpecular = 0.004f;
-SORA_CONSTANT float kMaxExtraSamples = 3.0f;
+SORA_CONSTANT float kMaxExtraSamples = 3.0f;  // next to the regular ones
 SORA_CONSTANT u32 kFirstFrameSamples = 64u;  // without any history
 SORA_CONSTANT u32 kHiddenFirstSamples = 16u;  // the same if nobody sees that frame
 SORA_CONSTANT u32 kRevealedSamples = 4u;     // for a surface that has just come into view
@@ -273,7 +273,7 @@ SORA_CONSTANT float kFilteredPixels = 200.0f;  // that the filter averages, roug
 
 // Primary rays for pixels that show more than one surface.
 SORA_CONSTANT u32 kEdgeRays = 4u;
-SORA_CONSTANT u32 kLightEdgeRays = 8u;    // beside a light, whose brightness makes every error of the coverage show
+SORA_CONSTANT u32 kLightEdgeRays = 8u;    // next to a light, whose brightness makes every error of the coverage show
 SORA_CONSTANT u32 kMovingEdgeRays = 32u;  // in scenes with motion blur
 SORA_CONSTANT u32 kOutlineRays = 64u;     // where something covers a part of a light's outline
 SORA_CONSTANT u32 kEdgeThreads = 4u;      // that share the rays of a pixel
@@ -305,7 +305,7 @@ struct FastParams {
     u32 previous_layers;        // and how many reservoirs its pixels have
     u32 spp, max_bounces;
     u32 light_count;
-    u32 light_bands;  // threads for each light, and for each of its steps if anything moves
+    u32 light_bands;  // each has kLightParts threads for each light, and for each of its steps if anything moves
     u32 flags;
     u32 fresh_samples;   // that a pixel without history gets
     u32 extra_capacity;  // path slots for the extra samples of a frame with history
