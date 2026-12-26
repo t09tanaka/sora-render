@@ -860,7 +860,8 @@ kernel void fast_resolve(constant FastParams& f [[buffer(kFastBufParams)]],
         const metal::float2 count(float(n.diffuse_a) + float(n.diffuse_b), float(n.specular_a) + float(n.specular_b));
         const metal::float2 memory(2.0f * kDiffuseMemory, 2.0f * specular_memory(m.roughness));
         const metal::float2 missing =
-            relative * relative * count * (1.0f / (3.0f * kGoodVariance)) - metal::min(count, memory);
+            relative * relative * count / (3.0f * metal::float2(kGoodDiffuse, kGoodSpecular)) -
+            metal::min(count, memory);
         needed = metal::max(missing.x, missing.y);
         // A reflection that has lost its history gets a few samples whatever its noise looks like: so few
         // samples do not know about the bright ones they have missed.

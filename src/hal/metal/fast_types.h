@@ -226,12 +226,15 @@ SORA_CONSTANT float kLeastSurvival = 0.25f;
 SORA_CONSTANT float kDiffuseMemory = 32.0f;
 
 // Adaptive sampling. A pixel gets as many samples as bring its relative variance after filtering down
-// to kGoodVariance, judged by what the previous frame left there.
-SORA_CONSTANT float kGoodVariance = 0.001f;
+// to these, judged by what the previous frame left there. Reflections forget faster and would ask for most of the
+// samples, but what they lack shows less.
+SORA_CONSTANT float kGoodDiffuse = 0.001f;
+SORA_CONSTANT float kGoodSpecular = 0.004f;
 SORA_CONSTANT float kMaxExtraSamples = 8.0f;
 SORA_CONSTANT u32 kFirstFrameSamples = 64u;  // without any history
+SORA_CONSTANT u32 kHiddenFirstSamples = 16u;  // the same if nobody sees that frame
 SORA_CONSTANT u32 kRevealedSamples = 4u;     // for a surface that has just come into view
-SORA_CONSTANT float kReflectionSamples = 6.0f;  // that the history of a visible reflection should stand for
+SORA_CONSTANT float kReflectionSamples = 3.0f;  // that the history of a visible reflection should stand for
 
 // After a change of the scene, the new light is compared with the history for this many frames. Until then the
 // history may still show the old light somewhere. Paths take light only from pixels where it has been left alone

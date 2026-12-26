@@ -250,7 +250,7 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
               (config.restir ? kFastSpatialReuse : 0u) | (history && same_lights ? kFastSameLights : 0u) |
               (config.denoise && history && quiet_frames_ >= kSettlingFrames ? kFastSettled : 0u) |
               (config.denoise && known_light ? kFastKnownLight : 0u);
-    f.fresh_samples = history || config.hidden ? kRevealedSamples : kFirstFrameSamples;
+    f.fresh_samples = history ? kRevealedSamples : config.hidden ? kHiddenFirstSamples : kFirstFrameSamples;
     f.extra_capacity = extra_capacity(config.width * config.height);
     return f;
 }
