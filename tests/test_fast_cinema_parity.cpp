@@ -1,5 +1,6 @@
 // The sun, spots and normal maps look the same in the fast mode as in the path tracing mode: the same light overall and
 // in every part of the image, with its shadows, also after the sun or a lamp has changed in the middle of a sequence.
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -116,8 +117,10 @@ void test_example() {
     const std::size_t at = text.find(coat);
     CHECK(at != std::string::npos);
     if (at == std::string::npos) return;
-    std::ofstream("sun_and_spots_bare.json") << text.erase(at, coat.size());
-    check_scene("the same without the coat", io::load_scene("sun_and_spots_bare.json").session.current(), 0.01, 0.02);
+    const std::string bare = (std::filesystem::temp_directory_path() / "sora_sun_and_spots_bare.json").string();
+    std::ofstream(bare) << text.erase(at, coat.size());
+    check_scene("the same without the coat", io::load_scene(bare).session.current(), 0.01, 0.02);
+    std::filesystem::remove(bare);
 }
 
 // A floor of waves under a low sun, or under a small lamp, seen from above.
@@ -222,6 +225,30 @@ void test_spot_in_fog() {
     check_scene("cone, seen and in fog", session.current(), 0.02, 0.06);
 }
 
+// Something that moves within the shutter takes the other build of the kernels, and fog dims the sun.
+void test_motion_and_fog() {
+    std::printf("the sun on a moving scene, and in fog\n");
+    for (bool in_fog : {false, true}) {
+        Waves waves(true, true, true);
+        SceneDelta delta;
+        const auto quad = waves.session.reserve_mesh();
+        delta.set_mesh(quad, make_quad());
+        const auto dull = waves.session.reserve_material();
+        delta.set_material(dull, make_material(vec3(0.3f), 0.9f, 0.0f));
+        const Affine size = scaling({0.8f, 1, 0.8f});
+        const Vec3 way = in_fog ? vec3(0.0f) : vec3(0.6f, 0, 0);
+        delta.set_instance(waves.session.reserve_instance(),
+                           {quad, dull, {translation({0, 0.7f, 0}) * size, translation(vec3(0, 0.7f, 0) + way) * size}});
+        if (in_fog) {
+            Fog fog{};
+            fog.density = 0.05f;
+            fog.scatter_albedo = vec3(0.8f);
+            delta.set_fog(fog);
+        }
+        check_scene(in_fog ? "waves in fog" : "waves under a moving board", waves.session.commit(delta), 0.02, 0.08);
+    }
+}
+
 // Reuse and history must not hold on to the sun or the cones of earlier frames.
 void test_changes() {
     std::printf("changes within a sequence\n");
@@ -257,6 +284,7 @@ int main() {
     test_normal_maps();
     test_sun_in_view();
     test_spot_in_fog();
+    test_motion_and_fog();
     test_changes();
     return test::finish();
 }
