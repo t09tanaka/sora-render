@@ -62,6 +62,7 @@ struct UploadStats {
     std::uint64_t index_bytes = 0;
     std::uint64_t texture_bytes = 0;  // of new images with their smaller versions, as they are kept
     std::uint32_t blas_builds = 0;
+    std::uint32_t blas_refits = 0;  // structures of meshes that were adapted to new points instead
     std::uint32_t tlas_builds = 0;
     double build_ms = 0.0;
     double blas_ms = 0.0;  // the part of it that went into acceleration structures of meshes
@@ -135,6 +136,9 @@ public:
     virtual ~RenderBackend() = default;
     virtual const char* name() const = 0;
     virtual UploadStats upload_snapshot(const scene::Snapshot& snapshot) = 0;
+    // Optional: the next `poses` uploads belong to one shutter interval, in which things move little, and the first of them
+    // is from its middle.
+    virtual void begin_interval(std::uint32_t) {}
     // Optional: does now what the first render() of the uploaded scene would otherwise have to do, such
     // as compiling shaders.
     virtual void prepare(const RenderConfig&) {}
@@ -170,6 +174,10 @@ double mean_luminance(std::span<const Vec3> linear);
 // Fills in what follows from the finished linear image: the displayed one and its mean luminance.
 void develop(const RenderConfig& config, const CameraBasis& camera, RenderOutput& output);
 
+// For meshes whose points change from part to part, the middle one is the best to build their acceleration structures for,
+// from which they are adapted to the others. The parts before and after it follow in their order.
+enum class PartOrder { kByTime, kMiddleFirst };
+
 // Renders a frame in which things turn or change their shape while the shutter is open. The interval is cut into up to
 // `steps` parts without gaps, each with its share of the samples and a scene of its own, and the image is the mean of all
 // samples. `part` returns what brings the session to the part [from, to] of the interval, where 0 is shutter open and 1
@@ -177,11 +185,12 @@ void develop(const RenderConfig& config, const CameraBasis& camera, RenderOutput
 // The path tracing mode only, unless `steps` is 1, which is an ordinary render().
 UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                             std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
-                            RenderOutput& output);
+                            RenderOutput& output, PartOrder order = PartOrder::kByTime);
 // The same with parts of any length: `cuts` are the ascending times from 0 to 1 at which they begin and end. Every part
 // gets at least one sample, and its mean counts by its length. With fewer samples than parts, the shortest are joined.
 UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                             const std::vector<float>& cuts,
-                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& output);
+                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& output,
+                            PartOrder order = PartOrder::kByTime);
 
 }  // namespace sora::hal

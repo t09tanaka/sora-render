@@ -37,7 +37,7 @@ id<MTLTexture> make_texture(MetalContext& context, scene::TexelFormat format, st
 
 // The buffers may be nil if only the size matters.
 MTLPrimitiveAccelerationStructureDescriptor* describe_mesh(id<MTLBuffer> positions, id<MTLBuffer> indices,
-                                                           std::size_t triangles) {
+                                                           std::size_t triangles, bool refits) {
     MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
         [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geometry.vertexBuffer = positions;
@@ -49,6 +49,8 @@ MTLPrimitiveAccelerationStructureDescriptor* describe_mesh(id<MTLBuffer> positio
     geometry.opaque = YES;
     MTLPrimitiveAccelerationStructureDescriptor* descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     descriptor.geometryDescriptors = @[ geometry ];
+    // Also builds several times faster and takes half the memory, but traces a little slower, so still meshes go without.
+    if (refits) descriptor.usage = MTLAccelerationStructureUsageRefit;
     return descriptor;
 }
 
@@ -67,16 +69,23 @@ void MetalScene::estimate(const scene::SceneState& state, const std::vector<std:
     for (std::uint32_t i = 0; i < state.meshes.size(); ++i) {
         if (!state.meshes[i].value) continue;
         const scene::Mesh& mesh = *state.meshes[i].value->data;
-        const MTLAccelerationStructureSizes sizes = [context_->device
-            accelerationStructureSizesWithDescriptor:describe_mesh(nil, nil, mesh.indices.size() / 3)];
+        const auto sizes_of = [&](bool refits) {
+            return [context_->device
+                accelerationStructureSizesWithDescriptor:describe_mesh(nil, nil, mesh.indices.size() / 3, refits)];
+        };
+        const MTLAccelerationStructureSizes sizes = sizes_of(false);
         std::uint64_t points = buffer(mesh.positions.size(), sizeof(Vec3));
         if (!mesh.normals.empty()) points += buffer(mesh.normals.size(), sizeof(Vec3));
         sum.geometry += points + buffer(mesh.indices.size(), sizeof(u32));
         if (!mesh.uvs.empty()) sum.geometry += buffer(mesh.uvs.size(), sizeof(Vec2));
-        const std::uint64_t structure = buffer(sizes.accelerationStructureSize, 1);
-        sum.acceleration_structures += structure;
+        sum.acceleration_structures += buffer(sizes.accelerationStructureSize, 1);
         scratch = std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
-        if (std::find(deforming.begin(), deforming.end(), i) != deforming.end()) sum.updates += points + structure;
+        if (std::find(deforming.begin(), deforming.end(), i) == deforming.end()) continue;
+        // The first structure that can be refitted is built beside the one that cannot.
+        const MTLAccelerationStructureSizes refitted = sizes_of(true);
+        sum.updates += points + buffer(refitted.accelerationStructureSize, 1);
+        scratch = std::max(scratch, buffer(refitted.buildScratchBufferSize, 1));
+        if (refitted.refitScratchBufferSize > 0) sum.updates += buffer(refitted.refitScratchBufferSize, 1);
     }
     MTLInstanceAccelerationStructureDescriptor* top = [MTLInstanceAccelerationStructureDescriptor descriptor];
     top.instanceCount = list.instances.size();
@@ -115,7 +124,17 @@ UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
     }
     // Built aside: if an allocation fails, this one still is what state() says.
     MetalScene next = *this;
-    next.replace(snapshot, stats);
+    try {
+        next.replace(snapshot, stats);
+    } catch (...) {
+        if (next.changed_in_place_) {  // structures that both share
+            const std::uint64_t revision = light_revision_;
+            *this = MetalScene(*context_);
+            light_revision_ = revision + 1;
+        }
+        throw;
+    }
+    next.changed_in_place_ = false;
     *this = std::move(next);
     stats.build_ms = ms_since(start);
     return stats;
@@ -126,6 +145,7 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::DrawList list = scene::build_draw_list(state);
     meshes_.resize(state.meshes.size());
     for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);
+    poses_ahead_ = 1;
     const scene::TextureViews views = scene::texture_views(state);
     sync_textures(views.list, stats);
     materials = context_->shared_buffer(views.materials);
@@ -133,7 +153,11 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     build_lights(state, list);
     sync_sky(state, list);
     build_instances(list);
-    build_tlas(list);
+    const Build top = allocate(describe_tlas(list));
+    // Refits change structures that the scene before still uses, so they wait until nothing is left to be allocated.
+    run_refits(stats);
+    run(top);
+    tlas_ = top.structure;
     stats.tlas_builds = 1;
     state_ = snapshot.state;
 }
@@ -143,7 +167,7 @@ void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger inde
     if (!resident_.empty()) [encoder useResources:resident_.data() count:resident_.size() usage:MTLResourceUsageRead];
 }
 
-id<MTLAccelerationStructure> MetalScene::build(MTLAccelerationStructureDescriptor* descriptor) {
+MetalScene::Build MetalScene::allocate(MTLAccelerationStructureDescriptor* descriptor) {
     const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:descriptor];
     // Both at once, and before either exists: the structure itself is not made by the context, which checks its buffers.
     const std::uint64_t size = sizes.accelerationStructureSize;
@@ -155,13 +179,39 @@ id<MTLAccelerationStructure> MetalScene::build(MTLAccelerationStructureDescripto
     id<MTLBuffer> scratch = context_->buffer(scratch_size, MTLResourceStorageModePrivate);
     if (!structure) throw std::runtime_error("acceleration structure allocation failed");
     context_->track_memory();
+    return {descriptor, structure, scratch};
+}
+
+void MetalScene::run(const Build& build) {
     id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
     id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
-    [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
+    [encoder buildAccelerationStructure:build.structure
+                             descriptor:build.descriptor
+                          scratchBuffer:build.scratch
+                    scratchBufferOffset:0];
     [encoder endEncoding];
     [commands commit];
     wait_for(commands);
-    return structure;
+}
+
+void MetalScene::run_refits(UploadStats& stats) {
+    if (refits_.empty()) return;
+    const auto start = Clock::now();
+    id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
+    for (const Build& r : refits_)
+        [encoder refitAccelerationStructure:r.structure
+                                 descriptor:r.descriptor
+                                destination:r.structure
+                              scratchBuffer:r.scratch
+                        scratchBufferOffset:0];
+    [encoder endEncoding];
+    changed_in_place_ = true;
+    [commands commit];
+    wait_for(commands);
+    stats.blas_refits += static_cast<std::uint32_t>(refits_.size());
+    stats.blas_ms += ms_since(start);
+    refits_.clear();
 }
 
 void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst, UploadStats& stats) {
@@ -187,12 +237,38 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
         stats.index_bytes += mesh.indices.size() * sizeof(std::uint32_t);
     }
 
-    const auto start = Clock::now();
-    dst.blas = build(describe_mesh(dst.positions, dst.indices, mesh.indices.size() / 3));
-    stats.blas_ms += ms_since(start);
-    ++stats.blas_builds;
     dst.topology_version = src.topology_version;
     dst.points_version = src.points_version;
+
+    // A mesh whose points have moved once will move again.
+    const auto start = Clock::now();
+    const std::size_t triangles = mesh.indices.size() / 3;
+    const bool moved = known && !new_topology;
+    MTLPrimitiveAccelerationStructureDescriptor* descriptor =
+        describe_mesh(dst.positions, dst.indices, triangles, moved);
+    if (moved && dst.proxy) {
+        const double excess_ms = refit_excess_ms(dst.proxy->slowdown(mesh.positions), rays_);
+        // The poses to come are about as far away as this one. If they are going to need a rebuild, it is best done now:
+        // from the middle of the interval, none of them is far away.
+        if (!rebuild_is_due(dst.excess_ms + excess_ms * poses_ahead_, triangles)) {
+            const std::uint64_t scratch_size =
+                [context_->device accelerationStructureSizesWithDescriptor:descriptor].refitScratchBufferSize;
+            context_->check_budget(scratch_size, "Metal acceleration structure refit");
+            id<MTLBuffer> scratch = nil;
+            if (scratch_size > 0) scratch = context_->buffer(scratch_size, MTLResourceStorageModePrivate);
+            refits_.push_back({descriptor, dst.blas, scratch});
+            dst.excess_ms += excess_ms;
+            stats.blas_ms += ms_since(start);
+            return;
+        }
+    }
+    const Build build = allocate(descriptor);
+    run(build);
+    dst.blas = build.structure;
+    dst.proxy = moved ? std::make_shared<const RefitProxy>(mesh) : nullptr;
+    dst.excess_ms = 0.0;
+    stats.blas_ms += ms_since(start);
+    ++stats.blas_builds;
 }
 
 void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, UploadStats& stats) {
@@ -247,7 +323,7 @@ void MetalScene::build_instances(const scene::DrawList& list) {
     instances = context_->shared_buffer(data);
 }
 
-void MetalScene::build_tlas(const scene::DrawList& list) {
+MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scene::DrawList& list) {
     NSMutableArray<id<MTLAccelerationStructure>>* blases = [NSMutableArray array];
     std::vector<std::uint32_t> blas_index(meshes_.size(), 0);
     resident_.clear();
@@ -304,7 +380,7 @@ void MetalScene::build_tlas(const scene::DrawList& list) {
         descriptor.instanceDescriptorBuffer = context_->shared_buffer(descriptors);
         descriptor.instanceDescriptorStride = sizeof descriptors[0];
     }
-    tlas_ = build(descriptor);
+    return descriptor;
 }
 
 void MetalScene::build_lights(const scene::SceneState& state, const scene::DrawList& list) {

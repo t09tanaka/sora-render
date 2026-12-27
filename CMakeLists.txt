@@ -106,6 +106,7 @@ add_library(sora STATIC
   src/core/skinning.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp
+  src/hal/refit_schedule.cpp
   src/hal/denoise.cpp
   src/hal/cpu_ref/cpu_backend.cpp
   src/io/diagnostics.cpp

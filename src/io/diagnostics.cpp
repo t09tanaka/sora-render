@@ -198,6 +198,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
              info.initial_upload.vertex_reupload_bytes + info.frame_upload.vertex_reupload_bytes)
         .add("texture_upload_bytes", info.initial_upload.texture_bytes + info.frame_upload.texture_bytes)
         .add("blas_builds", info.initial_upload.blas_builds + info.frame_upload.blas_builds)
+        .add("blas_refits", info.initial_upload.blas_refits + info.frame_upload.blas_refits)
         .add("tlas_builds", info.initial_upload.tlas_builds + info.frame_upload.tlas_builds)
         .add("waves", s.waves)
         .add("path_rays", s.path_rays)

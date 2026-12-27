@@ -48,6 +48,8 @@ public:
         }
     }
 
+    void begin_interval(std::uint32_t poses) override { scene_.begin_interval(poses); }
+
     void prepare(const RenderConfig& config) override {
         @autoreleasepool {
             presenter_.prepare();
@@ -93,6 +95,7 @@ public:
                 if (config.aov) read_aov(config, out);
                 count_invalid_pixels(out);
             }
+            scene_.expect_rays(out.stats.path_rays + out.stats.shadow_rays);
             context_.track_memory();
             out.stats.peak_gpu_bytes = context_.peak_bytes();
             out.stats.render_ms = ms_since(start);

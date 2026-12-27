@@ -6,6 +6,7 @@
 #include "core/baked_texture.hpp"
 #include "hal/metal/fast_types.h"
 #include "hal/metal/metal_context.hpp"
+#include "hal/refit_schedule.hpp"
 #include "hal/render_backend.hpp"
 
 namespace sora::hal {
@@ -14,10 +15,16 @@ class MetalScene {
 public:
     explicit MetalScene(MetalContext& context) : context_(&context) {}
 
-    // Changes nothing if it throws.
+    // Changes nothing if it throws. Only if the GPU itself fails while it changes a structure in place, the scene is empty
+    // afterwards.
     UploadStats upload(const scene::Snapshot& snapshot);
     // Fills in what a scene takes: textures, geometry, acceleration_structures and updates.
     void estimate(const scene::SceneState& state, const std::vector<std::uint32_t>& deforming, MemoryEstimate& sum) const;
+
+    // The next `poses` uploads show the same meshes at times close to each other, and the first of them is in the middle.
+    void begin_interval(std::uint32_t poses) { poses_ahead_ = poses; }
+    // How many rays each of these poses is likely to get: as many as the last.
+    void expect_rays(std::uint64_t rays) { rays_ = rays; }
 
     // Null before the first upload.
     const std::shared_ptr<const scene::SceneState>& state() const { return state_; }
@@ -46,6 +53,16 @@ private:
         std::uint64_t topology_version = 0, points_version = 0;
         id<MTLBuffer> positions, normals, uvs, indices;
         id<MTLAccelerationStructure> blas;
+        // Only of a mesh whose points have moved, which has a structure that can be refitted: the mesh as it was when that
+        // was built, and what the refits since then have cost.
+        std::shared_ptr<const RefitProxy> proxy;
+        double excess_ms = 0.0;
+    };
+
+    struct Build {
+        MTLAccelerationStructureDescriptor* descriptor;
+        id<MTLAccelerationStructure> structure;
+        id<MTLBuffer> scratch;  // nil if none is needed
     };
 
     struct Texture {
@@ -67,14 +84,20 @@ private:
     void sync_textures(const std::vector<scene::TextureView>& views, UploadStats& stats);
     void sync_sky(const scene::SceneState& state, const scene::DrawList& list);
     void build_instances(const scene::DrawList& list);
-    void build_tlas(const scene::DrawList& list);
+    MTLInstanceAccelerationStructureDescriptor* describe_tlas(const scene::DrawList& list);
     void build_lights(const scene::SceneState& state, const scene::DrawList& list);
-    id<MTLAccelerationStructure> build(MTLAccelerationStructureDescriptor* descriptor);
+    Build allocate(MTLAccelerationStructureDescriptor* descriptor);
+    void run(const Build& build);
+    void run_refits(UploadStats& stats);
 
     MetalContext* context_;
     std::shared_ptr<const scene::SceneState> state_;
     std::vector<Mesh> meshes_;
     std::vector<Texture> textures_;
+    std::vector<Build> refits_;  // that replace() has yet to run
+    bool changed_in_place_ = false;
+    std::uint32_t poses_ahead_ = 1;
+    std::uint64_t rays_ = 0;
     std::shared_ptr<const scene::TextureDesc> sky_source_;  // of the table
     double sky_integral_ = 0.0;
     std::vector<id<MTLResource>> resident_;
