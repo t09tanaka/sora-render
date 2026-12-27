@@ -59,6 +59,11 @@ scene::TextureDesc load_image(const std::string& path, bool) {
     throw std::runtime_error("cannot read " + path + ": image textures are only supported on macOS");
 }
 
+scene::TextureDesc decode_image(std::span<const std::uint8_t>, bool, const std::string& name) {
+    throw std::runtime_error("cannot read " + name + ": image textures are only supported on macOS");
+}
+bool can_decode_images() { return false; }
+
 scene::Program load_scene(const std::string& path) {
     throw std::runtime_error("cannot read " + path + ": scene files are only supported on macOS");
 }

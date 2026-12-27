@@ -116,6 +116,35 @@ scene::TextureDesc from_bytes(std::uint32_t width, std::uint32_t height, std::ve
 
 }  // namespace
 
+namespace {
+
+// The first image of the source, which this releases.
+scene::TextureDesc read_image(CGImageSourceRef source, bool srgb, const std::string& name) {
+    scene::TextureDesc texture;
+    NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldAllowFloat : @YES};
+    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options) : nullptr;
+    // So far only the header has been read. The pixels take memory from here on.
+    const bool too_large =
+        image && (CGImageGetWidth(image) > scene::kMaxTextureSide || CGImageGetHeight(image) > scene::kMaxTextureSide);
+    if (image && !too_large) {
+        const auto width = static_cast<std::uint32_t>(CGImageGetWidth(image));
+        const auto height = static_cast<std::uint32_t>(CGImageGetHeight(image));
+        std::vector<std::uint8_t> bytes = plain_bytes(image);
+        if (!bytes.empty()) texture = from_bytes(width, height, std::move(bytes), srgb);
+        else if (std::vector<float> values = draw_floats(image, !srgb); !values.empty())
+            texture = {width, height, std::move(values), {}};
+    }
+    CGImageRelease(image);
+    if (source) CFRelease(source);
+    if (too_large)
+        throw std::runtime_error(name + ": images may have at most " + std::to_string(scene::kMaxTextureSide) +
+                                 " pixels along a side");
+    if (texture.width == 0) throw std::runtime_error("cannot read image " + name);
+    return texture;
+}
+
+}  // namespace
+
 scene::TextureDesc load_image(const std::string& path, bool srgb) {
     if (std::filesystem::path(path).extension() == ".qoi") {
         std::ifstream file(path, std::ios::binary);
@@ -123,33 +152,21 @@ scene::TextureDesc load_image(const std::string& path, bool srgb) {
         QoiImage image = decode_qoi({std::istreambuf_iterator<char>(file), {}}, scene::kMaxTextureSide);
         return from_bytes(image.width, image.height, std::move(image.rgba8), srgb);
     }
-    scene::TextureDesc texture;
-    bool too_large = false;
     NSString* name = path_string(path);
     @autoreleasepool {
-        NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldAllowFloat : @YES};
-        CGImageSourceRef source =
-            CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:name], nullptr);
-        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options) : nullptr;
-        // So far only the header has been read. The pixels take memory from here on.
-        too_large = image && (CGImageGetWidth(image) > scene::kMaxTextureSide || CGImageGetHeight(image) > scene::kMaxTextureSide);
-        if (image && !too_large) {
-            const auto width = static_cast<std::uint32_t>(CGImageGetWidth(image));
-            const auto height = static_cast<std::uint32_t>(CGImageGetHeight(image));
-            std::vector<std::uint8_t> bytes = plain_bytes(image);
-            if (!bytes.empty()) texture = from_bytes(width, height, std::move(bytes), srgb);
-            else if (std::vector<float> values = draw_floats(image, !srgb); !values.empty())
-                texture = {width, height, std::move(values), {}};
-        }
-        CGImageRelease(image);
-        if (source) CFRelease(source);
+        return read_image(CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:name], nullptr), srgb, path);
     }
-    if (too_large)
-        throw std::runtime_error(path + ": images may have at most " + std::to_string(scene::kMaxTextureSide) +
-                                 " pixels along a side");
-    if (texture.width == 0) throw std::runtime_error("cannot read image " + path);
-    return texture;
 }
+
+scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, const std::string& name) {
+    @autoreleasepool {
+        CFDataRef data = CFDataCreate(nullptr, file.data(), static_cast<CFIndex>(file.size()));
+        CGImageSourceRef source = data ? CGImageSourceCreateWithData(data, nullptr) : nullptr;
+        if (data) CFRelease(data);
+        return scene::compact(read_image(source, srgb, name));
+    }
+}
+bool can_decode_images() { return true; }
 
 Shot load_shot(const std::string& path) {
     @autoreleasepool {

@@ -1,4 +1,5 @@
 #include "io/gltf_loader.hpp"
+#include "io/io.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -262,6 +264,21 @@ std::string percent_decode(std::string_view uri) {
     return out;
 }
 
+// The bytes behind the "uri" of a buffer or an image.
+Bytes read_uri(const std::string& uri, const std::filesystem::path& directory) {
+    if (uri.starts_with("data:")) {
+        const auto comma = uri.find(',');
+        if (comma == std::string::npos || uri.substr(0, comma).find(";base64") == std::string::npos)
+            fail("only base64 data URIs are supported");
+        return base64(std::string_view(uri).substr(comma + 1));
+    }
+    // A model file must not make the renderer read files elsewhere.
+    const std::filesystem::path relative = percent_decode(uri);
+    if (relative.is_absolute() || std::find(relative.begin(), relative.end(), "..") != relative.end())
+        fail("uri must stay below the directory of the file: " + uri);
+    return read_file(directory / relative);
+}
+
 std::vector<Bytes> load_buffers(const Json& root, const std::filesystem::path& directory, std::optional<Bytes> bin) {
     std::vector<Bytes> buffers;
     for (const Json& b : root.list("buffers")) {
@@ -270,17 +287,8 @@ std::vector<Bytes> load_buffers(const Json& root, const std::filesystem::path& d
         if (!uri) {
             if (!buffers.empty() || !bin) fail("a buffer without uri needs the binary chunk of a .glb");
             data = std::move(*bin);
-        } else if (uri->string.starts_with("data:")) {
-            const auto comma = uri->string.find(',');
-            if (comma == std::string::npos || uri->string.substr(0, comma).find(";base64") == std::string::npos)
-                fail("only base64 data URIs are supported");
-            data = base64(std::string_view(uri->string).substr(comma + 1));
         } else {
-            // A model file must not make the renderer read files elsewhere.
-            const std::filesystem::path relative = percent_decode(uri->string);
-            if (relative.is_absolute() || std::find(relative.begin(), relative.end(), "..") != relative.end())
-                fail("buffer uri must stay below the directory of the file: " + uri->string);
-            data = read_file(directory / relative);
+            data = read_uri(uri->string, directory);
         }
         if (data.size() < integer_or(b, "byteLength", 0)) fail("buffer is shorter than its byteLength");
         buffers.push_back(std::move(data));
@@ -335,6 +343,19 @@ class Document {
 public:
     Json root;
     std::vector<Bytes> buffers;
+    std::filesystem::path directory;  // of the file
+
+    // The bytes of the buffer view that `object` names.
+    std::span<const std::uint8_t> view(const Json& object) const {
+        const auto& views = root.list("bufferViews");
+        const auto index = reference(object, "bufferView", views.size());
+        if (!index) fail("neither uri nor bufferView");
+        const auto buffer = reference(views[*index], "buffer", buffers.size());
+        if (!buffer) fail("bufferView without buffer");
+        const std::uint64_t offset = integer_or(views[*index], "byteOffset", 0), length = integer_or(views[*index], "byteLength", 0);
+        if (offset + length > buffers[*buffer].size()) fail("bufferView out of bounds");
+        return std::span(buffers[*buffer]).subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(length));
+    }
 
     // The accessor named by object[key], which must have `components` per element and, if given, `count` of those.
     // Nothing has been read or set aside for its elements yet.
@@ -424,7 +445,8 @@ Document open_document(const std::string& path) {
     if (!version || !version->string.starts_with("2.")) fail("asset.version 2.x expected");
     for (const Json& e : doc.root.list("extensionsRequired"))
         if (!supported(e)) fail("required extension is not supported: " + e.string);
-    doc.buffers = load_buffers(doc.root, std::filesystem::path(path).parent_path(), std::move(bin));
+    doc.directory = std::filesystem::path(path).parent_path();
+    doc.buffers = load_buffers(doc.root, doc.directory, std::move(bin));
     return doc;
 }
 
@@ -503,7 +525,82 @@ void load_animation(Document& doc, anim::Skeleton& skeleton, std::vector<std::st
     if (morph) warnings.push_back("morph target animation is not supported");
 }
 
-scene::MaterialDesc load_material(const Json& m) {
+// The textures of a file as the scene gets them: one for each image and way to read it.
+class Textures {
+public:
+    Textures(const Document& doc, scene::SceneSession& session, scene::SceneDelta& delta, std::vector<std::string>& warnings)
+        : doc_(&doc), session_(&session), delta_(&delta), warnings_(&warnings) {}
+
+    enum class Read { Color, OpaqueColor, Data };  // sRGB, the same without its alpha, plain numbers
+
+    // The texture that object[key] refers to, or kNoTexture. All textures of a material share `uv_set`, the number of
+    // their texture coordinates; the first one decides.
+    std::uint32_t texture(const Json& object, std::string_view key, Read read, std::optional<std::size_t>& uv_set) {
+        const Json* info = object.find(key);
+        if (!info) return kNoTexture;
+        const auto& textures = doc_->root.list("textures");
+        const auto index = reference(*info, "index", textures.size());
+        if (!index) fail(std::string(key) + " without index");
+        const Json& t = textures[*index];
+        const auto image = reference(t, "source", doc_->root.list("images").size());
+        if (!image) {
+            warn(std::string(key) + ": a texture without a PNG or JPEG image is not supported");
+            return kNoTexture;
+        }
+        if (!can_decode_images()) {
+            warn("images are only supported on macOS, textures are left out");
+            return kNoTexture;
+        }
+        const auto coordinates = static_cast<std::size_t>(integer_or(*info, "texCoord", 0));
+        if (uv_set.value_or(coordinates) != coordinates)
+            warn("the textures of a material must share their texture coordinates, only one set is used");
+        if (!uv_set) uv_set = coordinates;
+        const auto& samplers = doc_->root.list("samplers");
+        if (const auto s = reference(t, "sampler", samplers.size()))
+            for (const char* wrap : {"wrapS", "wrapT"})
+                if (integer_or(samplers[*s], wrap, 10497) != 10497) warn("textures always repeat, other wrap modes are not supported");
+
+        const auto [it, inserted] = known_.try_emplace({*image, read}, kNoTexture);
+        if (inserted) {
+            const auto handle = session_->reserve_texture();
+            delta_->set_texture(handle, load(*image, read));
+            it->second = handle.index;
+        }
+        return it->second;
+    }
+
+private:
+    void warn(const std::string& what) {
+        if (std::find(warnings_->begin(), warnings_->end(), what) == warnings_->end()) warnings_->push_back(what);
+    }
+    scene::TextureDesc load(std::size_t index, Read read) const {
+        const Json& image = doc_->root.list("images")[index];
+        const Json* uri = image.find("uri");
+        Bytes file;
+        std::span<const std::uint8_t> bytes;
+        if (uri) bytes = file = read_uri(uri->string, doc_->directory);
+        else bytes = doc_->view(image);
+        scene::TextureDesc t = decode_image(bytes, read != Read::Data, "glTF image " + std::to_string(index));
+        if (read == Read::OpaqueColor) {
+            for (std::size_t i = 3; i < t.srgb8.size(); i += 4) t.srgb8[i] = 255;
+            for (std::size_t i = 3; i < t.linear.size(); i += 4) t.linear[i] = 1.0f;
+        }
+        return t;
+    }
+
+    const Document* doc_;
+    scene::SceneSession* session_;
+    scene::SceneDelta* delta_;
+    std::vector<std::string>* warnings_;
+    std::map<std::pair<std::size_t, Read>, std::uint32_t> known_;
+};
+
+struct GltfMaterial {
+    scene::MaterialDesc values;
+    std::size_t uv_set = 0;
+};
+
+GltfMaterial load_material(const Json& m, Textures& textures) {
     static const Json empty;
     const Json* found = m.find("pbrMetallicRoughness");
     const Json& pbr = found ? *found : empty;
@@ -522,7 +619,27 @@ scene::MaterialDesc load_material(const Json& m) {
                              1.0f, static_cast<float>(std::max(ior, 1.0)));
     out.emission = vec3(std::max(emissive[0], 0.0f), std::max(emissive[1], 0.0f), std::max(emissive[2], 0.0f)) *
                    static_cast<float>(std::max(strength, 0.0));
-    return out;
+
+    const Json* mode = m.find("alphaMode");
+    const std::string alpha = mode ? mode->string : "OPAQUE";
+    if (alpha != "OPAQUE" && alpha != "MASK" && alpha != "BLEND") fail("unknown alphaMode " + alpha);
+    if (alpha != "OPAQUE") out.opacity = unit(base[3]);
+    // A cutoff of zero keeps everything, which takes no cutoff at all here.
+    if (alpha == "MASK") {
+        out.alpha_cutoff = unit(number_or(m, "alphaCutoff", 0.5));
+        if (out.alpha_cutoff == 0.0f) out.opacity = 1.0f;
+    }
+    const bool holes = alpha == "BLEND" || out.alpha_cutoff > 0.0f;
+    std::optional<std::size_t> uv_set;
+    out.base_color_tex =
+        textures.texture(pbr, "baseColorTexture", holes ? Textures::Read::Color : Textures::Read::OpaqueColor, uv_set);
+    // One image for both: roughness is its green channel and metallic the blue one.
+    out.roughness_tex = out.metallic_tex = textures.texture(pbr, "metallicRoughnessTexture", Textures::Read::Data, uv_set);
+    out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv_set);
+    if (out.normal_tex != kNoTexture)
+        out.normal_strength = static_cast<float>(std::max(number_or(*m.find("normalTexture"), "scale", 1.0), 0.0));
+    if (!is_black(out.emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv_set);
+    return {out, uv_set.value_or(0)};
 }
 
 // One primitive of a glTF mesh as it is in the file.
@@ -533,7 +650,7 @@ struct Primitive {
     std::optional<std::size_t> material;
 };
 
-Primitive load_primitive(Document& doc, const Json& p, std::vector<std::string>& warnings) {
+Primitive load_primitive(Document& doc, const Json& p, std::size_t uv_set, std::vector<std::string>& warnings) {
     if (integer_or(p, "mode", 4) != 4) fail("only triangle primitives (mode 4) are supported");
     const Json* attributes = p.find("attributes");
     if (!attributes) fail("primitive without attributes");
@@ -546,6 +663,11 @@ Primitive load_primitive(Document& doc, const Json& p, std::vector<std::string>&
             const float length2 = dot(n, n);
             n = length2 > 0 && std::isfinite(length2) ? n / std::sqrt(length2) : vec3(0, 1, 0);
         }
+    }
+    if (const std::string name = "TEXCOORD_" + std::to_string(uv_set); attributes->find(name)) {
+        const std::vector<float> uv = doc.accessor(*attributes, name, 2, count).to_floats();
+        out.mesh.uvs.resize(count);
+        for (std::size_t i = 0; i < count; ++i) out.mesh.uvs[i] = vec2(uv[i * 2], 1.0f - uv[i * 2 + 1]);  // v goes down there
     }
     if (p.find("indices")) {
         const Accessor indices = doc.accessor(p, "indices", 1);
@@ -655,7 +777,7 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
             delta.set_points(s.handle, std::move(points.positions), std::move(points.normals));
         else
             delta.set_mesh(s.handle, {std::move(points.positions), std::move(points.normals),
-                                      anim::front_faces(s.indices, points.mirrored)});
+                                      anim::front_faces(s.indices, points.mirrored), s.uvs});
     }
     for (const GltfNodeInstance& i : data.moving) {
         const scene::MotionTransform m = motion(world_open[i.node], world_close[i.node]);
@@ -756,8 +878,9 @@ GltfScene load_gltf(const std::string& path) {
     scene::SceneDelta initial;
 
     const auto& material_list = root.list("materials");
-    std::vector<scene::MaterialDesc> material_values;
-    for (const Json& m : material_list) material_values.push_back(load_material(m));
+    Textures textures(doc, session, initial, data->warnings);
+    std::vector<GltfMaterial> material_values;
+    for (const Json& m : material_list) material_values.push_back(load_material(m, textures));
     std::map<std::size_t, scene::Handle<scene::MaterialDesc>> material_handles;
     bool lit = false;
     // `index` material_list.size() stands for the default material of glTF.
@@ -765,7 +888,7 @@ GltfScene load_gltf(const std::string& path) {
         const std::size_t key = index.value_or(material_list.size());
         const auto [it, inserted] = material_handles.try_emplace(key);
         const scene::MaterialDesc value =
-            index ? material_values[*index] : scene::make_material(vec3(1.0f), 1.0f, 1.0f, 1.0f);
+            index ? material_values[*index].values : scene::make_material(vec3(1.0f), 1.0f, 1.0f, 1.0f);
         if (inserted) {
             it->second = session.reserve_material();
             initial.set_material(it->second, value);
@@ -809,11 +932,12 @@ GltfScene load_gltf(const std::string& path) {
         const auto s = reference(node, "skin", skins.size());
         const auto& primitives = meshes[*m].list("primitives");
         for (std::size_t p = 0; p < primitives.size(); ++p) {
-            Primitive primitive = load_primitive(doc, primitives[p], data->warnings);
+            const auto used = reference(primitives[p], "material", material_list.size());
+            Primitive primitive =
+                load_primitive(doc, primitives[p], used ? material_values[*used].uv_set : 0, data->warnings);
             if (primitive.mesh.indices.empty()) continue;
             if (meshes[*m].find("weights") || primitives[p].find("targets"))
                 data->warnings.push_back("morph targets are not supported, their base shape is drawn");
-            const auto used = reference(primitives[p], "material", material_list.size());
             const scene::Handle<scene::MaterialDesc> material_handle = material(used);
             const bool skinned = s && !primitive.joints.empty();
             const scene::Handle<scene::Instance> instance = session.reserve_instance();
@@ -830,12 +954,16 @@ GltfScene load_gltf(const std::string& path) {
                                        [&](std::uint32_t j) { return which[j]; });
                 };
                 item.animated = any_joint(animated);
-                if (any_joint(may_turn)) item.indices = primitive.mesh.indices;
+                if (any_joint(may_turn)) {
+                    item.indices = primitive.mesh.indices;
+                    item.uvs = primitive.mesh.uvs;
+                }
                 anim::SkinnedPoints points = anim::skin_points(item.mesh, item.skin, skeleton, world);
                 bound(points.positions, transform);
                 item.handle = handle = session.reserve_mesh();
                 initial.set_mesh(handle, {std::move(points.positions), std::move(points.normals),
-                                          anim::front_faces(std::move(primitive.mesh.indices), points.mirrored)});
+                                          anim::front_faces(std::move(primitive.mesh.indices), points.mirrored),
+                                          std::move(primitive.mesh.uvs)});
                 data->skinned.push_back(std::move(item));
             } else {
                 transform = world[n];

@@ -1,6 +1,6 @@
-// glTF 2.0 (.glb and .gltf) input without third-party code: triangle meshes, the factors of the PBR
-// materials, the node hierarchy, skins, one animation and one perspective camera. Textures, morph
-// targets and punctual lights are not read; the only lights are emissive surfaces.
+// glTF 2.0 (.glb and .gltf) input without third-party code: triangle meshes, PBR materials with their textures (on
+// macOS), the node hierarchy, skins, one animation and one perspective camera. Occlusion maps, morph targets and
+// punctual lights are not read; the only lights are emissive surfaces.
 #pragma once
 
 #include <array>
@@ -22,6 +22,7 @@ struct GltfSkinned {
     bool animated = false;
     // The triangles as they are in the file, if the animation may turn some of them inside out; else empty.
     std::vector<std::uint32_t> indices;
+    std::vector<Vec2> uvs;  // likewise
 };
 
 struct GltfNodeInstance {
