@@ -133,6 +133,13 @@ void test_texture_lookup() {
         d = normalize(d);
         CHECK(length(equirect_direction(equirect_uv(d)) - d) < 1e-3f);
     }
+    // Close to the poles, too, where the cosine has long been rounded to one: the third of 16384 rows is not the first.
+    for (float pole : {1.0f, -1.0f})
+        for (float angle : {1e-5f, 1e-4f, 2.5f * kPi / 16384, 1e-3f}) {
+            const float v = equirect_uv({std::sin(angle), pole * std::cos(angle), 0}).y;
+            CHECK(std::abs((pole > 0 ? 1.0f - v : v) * kPi - angle) < 5e-7f);
+        }
+    CHECK(equirect_uv({0, 1, 0}).y == 1.0f && std::abs(equirect_uv({0, -1, 0}).y) < 1e-6f);
     CHECK(equirect_uv({0, 0, -1}).x == 0.5f && std::abs(equirect_uv({1, 0, 0}).x - 0.75f) < 1e-6f);
 
     const auto decoded = texels({1, 1, {}, {0, 128, 255, 51}})[0];

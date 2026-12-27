@@ -79,9 +79,14 @@ void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger inde
 
 id<MTLAccelerationStructure> MetalScene::build(MTLAccelerationStructureDescriptor* descriptor) {
     const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:descriptor];
+    // Both at once, and before either exists: the structure itself is not made by the context, which checks its buffers.
+    const std::uint64_t size = sizes.accelerationStructureSize;
+    const std::uint64_t scratch_size = std::max<std::uint64_t>(sizes.buildScratchBufferSize, 16);
+    context_->check_budget(scratch_size > UINT64_MAX - size ? UINT64_MAX : size + scratch_size,
+                           "Metal acceleration structure");
     id<MTLAccelerationStructure> structure =
         [context_->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-    id<MTLBuffer> scratch = context_->buffer(sizes.buildScratchBufferSize, MTLResourceStorageModePrivate);
+    id<MTLBuffer> scratch = context_->buffer(scratch_size, MTLResourceStorageModePrivate);
     if (!structure) throw std::runtime_error("acceleration structure allocation failed");
     context_->track_memory();
     id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
@@ -160,7 +165,11 @@ void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, Upl
 void MetalScene::sync_sky(const scene::SceneState& state, const scene::DrawList& list) {
     scene::SkyTable table;
     if (!sky_table || state.environment_map != sky_source_) {
-        if (state.environment_map) table = scene::build_sky_table(*state.environment_map);
+        if (const auto& map = state.environment_map) {
+            const std::uint64_t entries = (std::uint64_t{map->width} + 1) * map->height;
+            context_->check_budget(entries * sizeof(SkyTexel), "Metal environment map table");  // it takes a while to build
+            table = scene::build_sky_table(*map);
+        }
         sky_table = context_->shared_buffer(table.entries);
         sky_integral_ = table.integral;
         sky_source_ = state.environment_map;

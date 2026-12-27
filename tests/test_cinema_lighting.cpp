@@ -157,6 +157,36 @@ void test_sky_table() {
     near("largest radiance over density, at the peak", brightest, dimmest_cover, 0.1 * brightest);
     near("integral", table.integral, integrate(map, [](double v, Vec3) { return v; }), 0.05 * table.integral);
 
+    // Against the definition, texel by texel, for all ways to keep an image and the smallest ones.
+    for (const auto& [width, height] : {std::pair{16u, 8u}, {5u, 1u}, {1u, 4u}, {2u, 2u}, {7u, 3u}})
+        for (int kind = 0; kind < 3; ++kind) {
+            TextureDesc t{width, height, {}, {}};
+            for (std::uint32_t i = 0; i < width * height * 4; ++i) {
+                const int v = static_cast<int>(i * 73 % 256);
+                if (kind == 0) t.linear.push_back(static_cast<float>(v) * 0.1f);
+                else (kind == 1 ? t.srgb8 : t.unorm8).push_back(static_cast<std::uint8_t>(v));
+            }
+            const auto colors = texels(t);
+            const auto got = build_sky_table(t);
+            std::vector<double> weights;
+            double all = 0;
+            for (std::uint32_t y = 0; y < height; ++y)
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    float peak = 0;
+                    for (std::uint32_t dy = 0; dy < 3; ++dy)
+                        for (std::uint32_t dx = 0; dx < 3; ++dx) {
+                            const std::uint32_t row = std::clamp(y + dy, 1u, height) - 1u;
+                            peak = std::max(peak, luminance(colors[row * width + (x + dx + width - 1) % width].color));
+                        }
+                    weights.push_back(static_cast<double>(peak) * std::sin(kPiD * (y + 0.5) / height));
+                    all += weights.back();
+                }
+            for (std::size_t i = 0; i < weights.size(); ++i) {
+                const double wanted = weights[i] / all * static_cast<double>(weights.size());
+                CHECK(std::abs(static_cast<double>(got.entries[height + i].density) - wanted) < 1e-5 * (wanted + 1));
+            }
+        }
+
     // Nothing to aim at: no chances, but also nothing undefined.
     for (const SkyTexel& e : build_sky_table(make_map(4, 2, [](auto, auto) { return 0.0f; })).entries)
         CHECK(e.density == 0.0f && e.alias < 4 && e.threshold >= 0.0f && e.threshold <= 1.0f);

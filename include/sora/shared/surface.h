@@ -60,8 +60,10 @@ SORA_HD Texel mix_texels(BilinearTap t, Texel t00, Texel t10, Texel t01, Texel t
 }
 
 // Equirectangular map: +y is the upper edge and -z the centre, with +x to the right of it.
+// Near the poles the cosine d.y rounds to one long before the angle is zero, so both components decide about it.
 SORA_HD Vec2 equirect_uv(Vec3 d) {
-    return vec2(0.5f + 0.5f * kInvPi * f_atan2(d.x, -d.z), 1.0f - kInvPi * f_acos(f_clamp(d.y, -1.0f, 1.0f)));
+    float theta = f_atan2(f_sqrt(d.x * d.x + d.z * d.z), d.y);
+    return vec2(0.5f + 0.5f * kInvPi * f_atan2(d.x, -d.z), 1.0f - kInvPi * theta);
 }
 SORA_HD Vec3 equirect_direction(Vec2 uv) {
     float phi = 2.0f * kPi * (uv.x - 0.5f), theta = kPi * (1.0f - uv.y);

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "core/builtin_scenes.hpp"
+#include "core/scene_builder.hpp"
 #include "hal/render_backend.hpp"
 #include "test_util.hpp"
 
@@ -64,10 +65,41 @@ void env_budget_override_blocks_oversized_render() {
     CHECK(threw);
 }
 
+// An acceleration structure is larger than what it is built from. It has to be refused before it exists, not when its
+// scratch buffer no longer fits beside it.
+void acceleration_structures_are_checked_before_allocation() {
+    constexpr std::uint32_t kSide = 512;
+    scene::Mesh grid;
+    for (std::uint32_t y = 0; y <= kSide; ++y)
+        for (std::uint32_t x = 0; x <= kSide; ++x)
+            grid.positions.push_back({static_cast<float>(x), static_cast<float>((x * 7 + y * 13) % 5), static_cast<float>(y)});
+    for (std::uint32_t y = 0; y < kSide; ++y)
+        for (std::uint32_t x = 0; x < kSide; ++x) {
+            const std::uint32_t a = y * (kSide + 1) + x, b = a + kSide + 1;
+            grid.indices.insert(grid.indices.end(), {a, b, b + 1, a, b + 1, a + 1});
+        }
+    scene::Builder builder;
+    builder.instance(builder.mesh(grid), builder.material(scene::make_material(vec3(0.5f))), scene::identity());
+    auto program = builder.finish();
+    // Room for positions, indices and what the tests before have left behind, but not for the structure.
+    setenv("SORA_MAX_GPU_MIB", "64", 1);
+    auto backend = hal::make_metal_backend();
+    unsetenv("SORA_MAX_GPU_MIB");
+    std::string message;
+    try {
+        backend->upload_snapshot(program.session.current());
+    } catch (const std::runtime_error& e) {
+        message = e.what();
+    }
+    std::printf("acceleration structure guard: %s\n", message.c_str());
+    CHECK(message.find("acceleration structure") != std::string::npos && message.find("budget") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
     fast_mode_huge_spp_rejected_before_allocation();
     env_budget_override_blocks_oversized_render();
+    acceleration_structures_are_checked_before_allocation();
     return test::finish();
 }
