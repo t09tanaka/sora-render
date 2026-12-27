@@ -58,7 +58,7 @@ RESERVED_OPTIONS = {"--scene", "--backend", "--mode", "--width", "--height", "--
                     "--bloom", "--bloom-threshold", "--halation", "--vignette", "--ca", "--aperture", "--f-stop",
                     "--focus-distance", "--aperture-blades", "--shutter-angle", "--shutter-steps", "--sensor",
                     "--focal-length", "--lens-profile", "--anamorphic", "--catseye", "--distortion", "--distortion-k2",
-                    "--breathing", "--handheld", "--tone-map", "--film-stock"}
+                    "--breathing", "--handheld", "--tone-map", "--film-stock", "--film-gamut"}
 # Parts of a frame as sora-cli reports them. fixed_ms is what remains without trace and restir, the
 # cost that fewer samples cannot reduce; io_ms runs beside the next frame and is not part of its time.
 BREAKDOWN = ("sync_ms", "trace_ms", "restir_ms", "denoise_ms", "post_ms", "fixed_ms", "io_ms")

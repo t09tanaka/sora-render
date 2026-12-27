@@ -202,8 +202,19 @@ class Preflight(unittest.TestCase):
         self.assertEqual(pixels(*styled), pixels(*plain, *flags))
         self.assertNotEqual(pixels(*styled), pixels(*plain))
         self.assertEqual(pixels(*styled, "--tone-map", "agx", "--vignette", 0, "--grain", 0), pixels(*plain))  # flags win
-        for bad in ({"grain": 2}, {"film_stock": "log"}, {"tone_map": "aces"}, {"glow": 1}, {"tone_map": "film", "film_stock": "x"}):
+        for bad in ({"grain": 2}, {"film_stock": "log"}, {"tone_map": "aces"}, {"glow": 1}, {"tone_map": "film", "film_stock": "x"},
+                    {"tone_map": "film", "film_gamut": "awg3"}, {"tone_map": "film", "film_stock": "log", "film_gamut": "p3"}):
             self.assertIn("look.", self.run_cli(*self.scene(look=bad), code=1)[1])
+
+    def test_the_gamut_of_log(self):
+        def pixels(*args):
+            self.run_cli("--scene", "cornell", *args, "--out-qoi", self.dir / "image.qoi")
+            return (self.dir / "image.qoi").read_bytes()
+        log = "--tone-map", "film", "--film-stock", "log"
+        self.assertEqual(pixels(*log, "--film-gamut", "rec709"), pixels(*log))
+        self.assertNotEqual(pixels(*log, "--film-gamut", "awg3"), pixels(*log))
+        for bad in (("--film-gamut", "awg3"), ("--tone-map", "film", "--film-gamut", "awg3"), (*log, "--film-gamut", "p3")):
+            self.assertIn("--film-gamut", self.run_cli("--scene", "cornell", *bad, code=2)[1])
 
     def plate(self, name="plate \"é\""):
         """A dark plate that slides out of view within a second, and a camera that turns away from it."""

@@ -83,7 +83,7 @@ void test_sensor_gate() {
 
 // --- Film development -------------------------------------------------------------------------------
 
-constexpr u32 kStocks[] = {kFilmNeutral, kFilmVision500T, kFilmVision250D, kFilmBleachBypass, kFilmLog};
+constexpr u32 kStocks[] = {kFilmNeutral, kFilmVision500T, kFilmVision250D, kFilmBleachBypass, kFilmLog, kFilmLogAwg3};
 
 bool displayable(Vec3 c) {
     for (float v : {c.x, c.y, c.z})
@@ -109,7 +109,7 @@ void test_film_curves() {
             last = d;
         }
         CHECK(monotonic);
-        if (stock == kFilmLog) continue;
+        if (stock == kFilmLog || stock == kFilmLogAwg3) continue;
         // Black is black, white rolls off to white and 18% grey stays near the middle.
         CHECK(max_component(display_transform(stock, vec3(0.0f), 1.0f)) < 0.004f);
         CHECK(std::min({last.x, last.y, last.z}) > 0.98f);

@@ -68,6 +68,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --film-stock <name>          with --tone-map film: neutral (default), vision_500t, vision_250d,
                                bleach_bypass, or log (ARRI LogC for a print LUT). Uncalibrated
                                presets, not measurements of real film
+  --film-gamut <rec709|awg3>   with --film-stock log: primaries of the light that goes into the curve;
+                               awg3 is what LUTs for ARRI LogC3 expect, default: rec709
   --lut <file.cube>            look of --out and --out-qoi: 3D LUT for display-encoded colours
   --grain <strength>           look of --out and --out-qoi: film grain, 0 (default) to 1
   --bloom <strength>           look: glow around highlights, 0 (default) to 1
@@ -209,6 +211,12 @@ void set_look(sora::hal::RenderConfig& config, const sora::io::LookSettings& fla
             throw UsageError{"--film-stock expects neutral, vision_500t, vision_250d, bleach_bypass or log, got '" + name + "'"};
         config.look.film = *stock;
     }
+    if (flags.film_gamut && *flags.film_gamut != "rec709" && *flags.film_gamut != "awg3")
+        throw UsageError{"--film-gamut expects rec709 or awg3, got '" + *flags.film_gamut + "'"};
+    const bool log = config.look.film == sora::kFilmLog;
+    if (flags.film_gamut && !log) throw UsageError{"--film-gamut needs --film-stock log"};
+    if (log && (flags.film_gamut ? *flags.film_gamut : scene.film_gamut.value_or("rec709")) == "awg3")
+        config.look.film = sora::kFilmLogAwg3;
     const auto set = [](float& target, std::optional<float> flag, std::optional<float> own) {
         if (flag || own) target = flag ? *flag : *own;
     };
@@ -272,6 +280,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--focal-length") o.focal_length = parse_non_negative(flag, value);
         else if (flag == "--tone-map") o.look.tone_map = value;
         else if (flag == "--film-stock") o.look.film_stock = value;
+        else if (flag == "--film-gamut") o.look.film_gamut = value;
         else if (flag == "--lens-profile") o.lens_profile = value;
         else if (flag == "--anamorphic") o.anamorphic = parse_number(flag, value);
         else if (flag == "--catseye") o.catseye = parse_number(flag, value);
@@ -574,6 +583,8 @@ int run(Options o) {
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = setup_ms + ms_since(upload_start);  // charged to the first frame only
 
+    const bool deforms = gltf && std::any_of(gltf->data->skinned.begin(), gltf->data->skinned.end(),
+                                             [](const sora::io::GltfSkinned& s) { return s.animated; });
     const auto sequence_start = Clock::now();
     sora::io::FrameWriter writer;
     for (std::uint32_t k = begin; k < range.first + range.count; ++k) {
@@ -618,7 +629,7 @@ int run(Options o) {
                                                   : file_camera(seconds(from), seconds(to)));
                 return std::exchange(delta, {});
             },
-            output);
+            output, deforms ? sora::hal::PartOrder::kMiddleFirst : sora::hal::PartOrder::kByTime);
         if (o.oidn) {  // the displayed image again, from the denoised linear one
             const auto denoise_start = Clock::now();
             sora::hal::denoise_oidn(output);

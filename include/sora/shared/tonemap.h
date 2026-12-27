@@ -46,11 +46,20 @@ SORA_CONSTANT u32 kFilmVision500T = 2u;
 SORA_CONSTANT u32 kFilmVision250D = 3u;
 SORA_CONSTANT u32 kFilmBleachBypass = 4u;
 SORA_CONSTANT u32 kFilmLog = 5u;  // no curve: ARRI LogC, for a .cube print LUT that takes it
+SORA_CONSTANT u32 kFilmLogAwg3 = 6u;  // the same with the primaries that such a LUT usually expects as well
 
 // ARRI LogC3, exposure index 800.
 SORA_HD float logc3_encode(float x) {
     return x > 0.010591f ? 0.247190f * f_log2(5.555556f * x + 0.052272f) * 0.30102999566398120f + 0.385537f
                          : 5.367655f * x + 0.092809f;
+}
+
+// Linear Rec. 709 to linear ARRI Wide Gamut 3. Both have the white of D65, so greys stay as they are; the rows add up to
+// one. No colour of the smaller gamut becomes negative in the larger one.
+SORA_HD Vec3 rec709_to_awg3(Vec3 c) {
+    return vec3(0.6313210225f * c.x + 0.2708007273f * c.y + 0.0978782502f * c.z,
+                0.0368199337f * c.x + 0.7930369660f * c.y + 0.1701431002f * c.z,
+                0.0173697319f * c.x + 0.1487891849f * c.y + 0.8338410832f * c.z);
 }
 
 SORA_HD float film_log_code(float x) { return f_clamp(logc3_encode(f_min(f_max(x, 0.0f), 1e6f)), 0.0f, 1.0f); }
@@ -112,7 +121,8 @@ SORA_HD float film_stops(float x) { return f_clamp(f_log2(f_max(x, 1e-9f) / 0.18
 
 SORA_HD Vec3 film_develop(u32 stock, Vec3 c, float exposure_scale) {
     c = c * exposure_scale;
-    if (stock == kFilmLog) {
+    if (stock == kFilmLogAwg3) c = rec709_to_awg3(c);
+    if (stock == kFilmLog || stock == kFilmLogAwg3) {
         return vec3(film_log_code(c.x), film_log_code(c.y), film_log_code(c.z));
     }
     const FilmStock s = film_stock(stock);

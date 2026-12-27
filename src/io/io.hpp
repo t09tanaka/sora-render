@@ -38,7 +38,7 @@ std::string scene_json(const std::string& scene, const scene::SceneState& state,
 
 // Display settings, by the names that the flags and "look" in a scene file have. They never change the linear image.
 struct LookSettings {
-    std::optional<std::string> tone_map, film_stock, lut;  // the last one is a path
+    std::optional<std::string> tone_map, film_stock, film_gamut, lut;  // the last one is a path
     std::optional<float> exposure_ev, grain, bloom, bloom_threshold, halation, vignette, chromatic_aberration;
 };
 // kFilm* of tonemap.h, or nothing for an unknown name.

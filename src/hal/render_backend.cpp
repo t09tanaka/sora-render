@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 
 namespace sora::hal {
@@ -48,7 +49,7 @@ void validate(const RenderConfig& c) {
     if (!(c.look.bloom_threshold >= 0.0f && std::isfinite(c.look.bloom_threshold)))
         throw std::invalid_argument("the bloom threshold must be finite and not negative");
     if (c.look.lut) validate(*c.look.lut);
-    if (c.look.film > kFilmLog) throw std::invalid_argument("unknown film stock");
+    if (c.look.film > kFilmLogAwg3) throw std::invalid_argument("unknown film stock");
 }
 
 std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const scene::SceneState& state,
@@ -141,6 +142,7 @@ void add(UploadStats& sum, const UploadStats& s) {
     sum.texture_bytes += s.texture_bytes;
     sum.index_bytes += s.index_bytes;
     sum.blas_builds += s.blas_builds;
+    sum.blas_refits += s.blas_refits;
     sum.tlas_builds += s.tlas_builds;
     sum.build_ms += s.build_ms;
     sum.blas_ms += s.blas_ms;
@@ -175,7 +177,9 @@ struct Part {
 
 UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                          const std::vector<Part>& parts,
-                         const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out) {
+                         const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out,
+                         PartOrder first) {
+    backend.begin_interval(first == PartOrder::kMiddleFirst ? static_cast<std::uint32_t>(parts.size()) : 1u);
     if (parts.size() == 1) {
         const UploadStats upload = backend.upload_snapshot(session.commit(part(0.0f, 1.0f)));
         backend.render(config, out);
@@ -192,7 +196,13 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
     step.look = {};  // develop() applies it to the sum
     step.image_spp = config.spp;
     double render_ms = 0.0;
-    for (std::uint32_t k = 0; k < parts.size(); ++k) {
+    std::vector<std::uint32_t> order(parts.size());
+    std::iota(order.begin(), order.end(), 0u);
+    if (first == PartOrder::kMiddleFirst) {
+        const auto middle = std::find_if(order.begin(), order.end(), [&](std::uint32_t k) { return parts[k].to >= 0.5f; });
+        std::rotate(order.begin(), middle, middle + 1);
+    }
+    for (const std::uint32_t k : order) {
         const scene::Snapshot snapshot = session.commit(part(parts[k].from, parts[k].to));
         add(uploads, backend.upload_snapshot(snapshot));
         const auto start = std::chrono::steady_clock::now();
@@ -207,7 +217,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
             albedo[i] = albedo[i] + out.albedo[i] * parts[k].weight;
             normal[i] = normal[i] + out.normal[i] * parts[k].weight;
         });
-        if (k + 1 == parts.size()) {
+        if (k == order.back()) {
             const auto post = std::chrono::steady_clock::now();
             parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
                 out.linear[i] = sum[i] / static_cast<float>(config.spp);
@@ -229,7 +239,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
 
 UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                             std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
-                            RenderOutput& out) {
+                            RenderOutput& out, PartOrder order) {
     validate(config);
     steps = std::clamp(steps, 1u, config.spp);
     // The time that a part covers is in proportion to its samples, so that all of them count the same.
@@ -240,12 +250,13 @@ UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session
         const std::uint32_t first = edge(k), last = edge(k + 1);
         parts.push_back({share(first), share(last), last - first, static_cast<float>(last - first)});
     }
-    return render_parts(backend, session, config, parts, part, out);
+    return render_parts(backend, session, config, parts, part, out, order);
 }
 
 UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                             const std::vector<float>& cuts,
-                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out) {
+                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out,
+                            PartOrder order) {
     validate(config);
     if (cuts.size() < 2 || cuts.front() != 0.0f || cuts.back() != 1.0f ||
         std::adjacent_find(cuts.begin(), cuts.end(), [](float a, float b) { return !(a < b); }) != cuts.end())
@@ -271,7 +282,7 @@ UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session
         const auto after = [](const Part& p) { return p.samples > 1 ? p.weight / static_cast<float>(p.samples - 1) : INFINITY; };
         --std::min_element(parts.begin(), parts.end(), [&](const Part& a, const Part& b) { return after(a) < after(b); })->samples;
     }
-    return render_parts(backend, session, config, parts, part, out);
+    return render_parts(backend, session, config, parts, part, out, order);
 }
 
 }  // namespace sora::hal
