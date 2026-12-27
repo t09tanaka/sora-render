@@ -126,7 +126,7 @@ struct FrameRange {
 struct Options {
     std::string scene, scene_file, gltf, backend = kDefaultBackend, out, out_qoi, out_hdr, diagnostics, shot,
         export_scene, out_exr, out_albedo, out_normal;
-    bool strict = false, dry_run = false, exr_layers = false, oidn = false;
+    bool strict = false, dry_run = false, exr_layers = false, oidn = false, denoise_none = false;
     sora::io::LookSettings look;
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
@@ -297,6 +297,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--denoise") {
             const std::string_view text = value;
             o.oidn = text == "oidn";
+            o.denoise_none = text == "none";
             if (text == "on" || text == "off") o.denoise = text == "on";
             else if (text != "none" && text != "oidn")
                 throw UsageError{"--denoise expects on, off, none or oidn, got '" + std::string(text) + "'"};
@@ -322,6 +323,8 @@ Options parse(int argc, char** argv) {
     o.config.aov = o.exr_layers || o.oidn || !o.out_albedo.empty() || !o.out_normal.empty();
     if (o.config.aov && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--aov, --out-albedo, --out-normal and --denoise oidn need --mode pt"};
+    if (o.denoise_none && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--denoise none is for --mode pt; the fast mode takes on or off"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--texture-filter needs --mode pt"};

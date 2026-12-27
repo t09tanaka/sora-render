@@ -288,6 +288,7 @@ class Images(unittest.TestCase):
         for args, message in ((("--aov", "on"), "--out-exr"),
                               (("--mode", "fast", "--out-albedo", "a.bin"), "--mode pt"),
                               (("--mode", "fast", "--denoise", "oidn"), "--mode pt"),
+                              (("--mode", "fast", "--denoise", "none"), "on or off"),
                               (("--denoise", "on"), "--mode fast"),
                               (("--denoise", "sharpen"), "expects on, off, none or oidn")):
             run = self.run_cli(*args)
