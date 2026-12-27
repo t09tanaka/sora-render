@@ -20,7 +20,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `materials` | by name, see below |
 | `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions`; `size`, `bevel_width` |
 | `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
-| `look` | display settings, by the names of the flags: `tone_map`, `film_stock`, `lut`, `exposure_ev`, `grain`, `bloom`, `bloom_threshold`, `halation`, `vignette`, `chromatic_aberration` (`--ca`). Flags win, and the `exposure_ev` of a shot file |
+| `look` | display settings, by the names of the flags: `tone_map`, `film_stock`, `film_gamut`, `lut`, `exposure_ev`, `grain`, `bloom`, `bloom_threshold`, `halation`, `vignette`, `chromatic_aberration` (`--ca`). Flags win, and the `exposure_ev` of a shot file |
 
 - **motion blur** of the `camera`, `--mode pt` only: `position_end`, `target_end` and `up_end` say where it is one frame
   later; what is left out stays. `shutter_angle` from 0 to 360 is the part of the frame that the shutter is open, 180 for
@@ -81,13 +81,31 @@ the glTF file; light, air, further objects and the look come from the scene file
   included. These multiply the values; `"base_color_tex": null` takes one away. A name that nothing in the file is drawn with
   is an error. An entry of `materials` with the name of a glTF material does the same, and `instances` may use it as well. One
   that neither changes nor is used gives a warning. With an `emission` and a `spot`, a mesh of the file becomes a lamp.
-- **Light.** By itself, a glTF file without an emissive surface is lit by a uniform environment of 0.8. A scene file that has
+- **Light.** By itself, a glTF file without an emissive surface or a light is lit by a uniform environment of 0.8. A scene file that has
   `sun`, `environment` or `environment_map`, whatever their values, or a lamp among its instances or the changed materials
   gets no such light. `fog` alone does not count.
 - **Camera.** With `camera` in the scene file, that of the glTF file is not used at all, nor its animation. `position` and
   `target` are then required. This camera stands still from frame to frame: there is no camera track, and `position_end` and
   the like only blur each frame. Without `camera`, that of the glTF file is used, or one that frames its shapes. To give that
   one a lens or a shutter, use a lens profile, a shot file or flags.
+
+### Extensions
+
+This holds for `--gltf` as well. What a file asks for and does not get is reported as a warning.
+
+- `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.
+- `KHR_materials_transmission` becomes `transmission`, with the roughness of the surface as `transmission_roughness` and, as
+  the extension means thin sheets, `"thin": 1`, or 0 if `KHR_materials_volume` gives it a thickness. The mesh has to be
+  closed: a window made of a single plate is not.
+- `KHR_materials_sheen` becomes `sheen`, which is white and has one shape. Its strength is chosen so that it reflects as much
+  light as that of the file with its brightness and roughness, at most 1.
+- `KHR_texture_transform` moves the texture coordinates of the mesh. All textures of a material share the one of its first.
+- `KHR_lights_punctual`: the first directional light becomes the `sun`, 0.53 degrees wide. A point light becomes a ball with a
+  radius of 0.02, a spot a square of the same area with the cones of the file, both visible. Lux and candela are taken
+  as they are, like the nits of emissive surfaces: 1 cd lights a surface at distance 1 with an irradiance of 1. `range`
+  is ignored. Programs that export 683 lumens per watt need a lower `exposure_ev`, by about 9.4 stops.
+  A `sun` in the scene file replaces that of the glTF file, animation included.
+- `KHR_materials_emissive_strength` and `KHR_materials_ior` do what they say.
 
 `--export-scene-json` does not take such scenes. `distributed_render.py` renders them with local processes; SSH nodes refuse
 them, as all scenes in more than one file.

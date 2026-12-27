@@ -59,6 +59,7 @@ python3 examples/make_workshop.py out/workshop
 
 # a glTF 2.0 file with its camera, textures and animation; Blender scenes become one with scripts/export_blender_to_sora.py
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
+# images on Blender's materials need the scene file that the exporter writes beside the .glb: --scene-file scene.scene.json
 
 # the same kind of file in a scene of your own, with a sun, fog, a spot and other materials
 python3 examples/make_night_drive.py out/night_drive.glb
@@ -86,6 +87,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
 | `--tone-map <agx\|film>` | display transform, default `agx`; see [below](#film-and-cinema-lenses) |
 | `--film-stock <name>` | with `--tone-map film`: `neutral` (default), `vision_500t`, `vision_250d`, `bleach_bypass`, `log` |
+| `--film-gamut <name>` | with `--film-stock log`: `rec709` (default) or `awg3`, the primaries of the picture that the LUT gets |
 | `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
 | `--grain <strength>` | film grain that keeps the mean light, 0 (default) to 1; try 0.1 |
 | `--bloom <strength>`, `--halation <strength>` | glow around highlights, and the wide red-orange glow of film; 0 (default) to 1 |
@@ -121,7 +123,8 @@ layer with a soft shoulder and a crisp toe, interimage crosstalk that pushes col
 then the LUT and the grain. Black is 10 stops under middle grey, white 10 stops above. The stocks are **uncalibrated
 presets made by eye**, not measurements of any film, and work on Rec. 709 primaries; the names only say which look
 they lean towards. `--film-stock log` leaves the curve to you: it writes ARRI LogC (EI 800) for a `--lut` that takes
-it, without the wide gamut that such LUTs usually expect.
+it. Most of those also expect the primaries of ARRI Wide Gamut 3 and shift the hues of anything else: add
+`--film-gamut awg3`. That converts the light just before the curve; rendering stays in Rec. 709, and greys stay as they are.
 
 The camera has a sensor gate, so an f-number gives the depth of field of that format, and a lens profile
 ([examples/lenses](examples/lenses), also uncalibrated) may set, any key left out: `sensor_height_mm`,
@@ -264,8 +267,8 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
 - A frame is made of `sync_ms` (uploads and acceleration structures, wall-clock) and four GPU times:
   `trace_ms`, `restir_ms`, `denoise_ms` and `post_ms` (tone mapping, look). `fixed_ms` is the frame
   without `trace_ms` and `restir_ms`, the part that fewer samples cannot reduce.
-- `blas_ms` is the part of `sync_ms` that builds acceleration structures of meshes, as skinned ones need in every frame and
-  for every part of the shutter interval.
+- `blas_ms` is the part of `sync_ms` that builds or refits acceleration structures of meshes, as skinned ones need in every
+  frame and for every part of the shutter interval. `blas_builds` and `blas_refits` count both.
 - `io_ms` is the time spent writing files. A second thread does that while the next frame renders, so
   it is not part of any other number. The report of a sequence also has the number of its `first_frame`, a
   list of `frame_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.
@@ -392,12 +395,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
 - Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
   spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
-- `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets, occlusion maps and
-  `KHR_texture_transform`, reads no `TANGENT` and no `ior` of 0, and textures always repeat; it says so where it matters.
+- `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets and occlusion maps, reads no
+  `TANGENT` and no `ior` of 0, textures always repeat, and all textures of a material share one `KHR_texture_transform`;
+  it says so where it matters. For what becomes of the extensions, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md#extensions).
 - Bumps that are smaller than what a sample stands for turn into roughness, which is only about as wide as what they really
   do. With many samples the difference goes away; `--texture-filter off` shows the plain image.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
-- Editing points rebuilds the mesh's acceleration structure; refitting is planned.
+- Only the Metal backend refits the acceleration structure of a mesh whose points move; the others rebuild it.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly. Animated files are rendered in
   parts instead, so that wheels stay round; `transform_close` in a scene file is not.
 - Skinned meshes blur as `--shutter-steps` still poses. The fast mode and CUDA have no motion blur of the camera.
