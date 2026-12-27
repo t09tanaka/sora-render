@@ -72,6 +72,21 @@ void lights_are_compared_by_themselves() {
                         Delta().set_transform(light, transform)));
     CHECK(!shines_alike(Delta().set_material(material, scene::make_emitter(vec3(1.0f))),
                         Delta().set_material(material, *before->materials[material.index].value)));
+
+    // Another image on the lamp is another light. On anything else it is not.
+    const auto first = session.reserve_texture(), second = session.reserve_texture();
+    const auto gray = [](float v) { return scene::TextureDesc{1, 1, {v, v, v, 1}, {}}; };
+    scene::MaterialDesc screen = *before->materials[material.index].value, wall = scene::make_material(vec3(0.5f));
+    screen.emission_tex = first.index;
+    wall.base_color_tex = second.index;
+    const auto paint = session.reserve_material();
+    const auto lit = session.commit(Delta().set_texture(first, gray(0.2f)).set_texture(second, gray(0.2f))
+                                        .set_material(material, screen).set_material(paint, wall)).state;
+    CHECK(!same_lighting(*before, *lit));
+    CHECK(same_lighting(*lit, *session.commit(Delta().set_texture(second, gray(0.7f))).state));
+    CHECK(!same_lighting(*lit, *session.commit(Delta().set_texture(first, gray(0.7f))).state));
+    screen.emission_tex = second.index;
+    CHECK(!same_lighting(*lit, *session.commit(Delta().set_material(material, screen)).state));
 }
 
 // The camera turns round at both ends of the track, without a stop and without a jump.

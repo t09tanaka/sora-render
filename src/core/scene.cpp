@@ -209,10 +209,12 @@ void validate(const Camera& c) {
         throw std::invalid_argument("the camera's aperture, f_stop and focus_distance must be finite and not negative");
     if (c.aperture_blades != 0 && (c.aperture_blades < 5 || c.aperture_blades > 9))
         throw std::invalid_argument("the camera's aperture_blades must be 0 or from 5 to 9");
-    if (!(c.sensor_height_mm > 0.0f && c.sensor_height_mm <= 1000.0f))
-        throw std::invalid_argument("the camera's sensor height must be above 0 and at most 1000 mm");
-    if (!(c.focal_length_mm >= 0.0f && c.focal_length_mm <= 10000.0f))
-        throw std::invalid_argument("the camera's focal length must be from 0 to 10000 mm");
+    if (!(c.sensor_height_mm >= 1e-3f && c.sensor_height_mm <= 1000.0f))
+        throw std::invalid_argument("the camera's sensor height must be from 0.001 to 1000 mm");
+    if (!(c.focal_length_mm == 0.0f || (c.focal_length_mm >= 1e-3f && c.focal_length_mm <= 10000.0f)))
+        throw std::invalid_argument("the camera's focal length must be 0 or from 0.001 to 10000 mm");
+    // Squares of this tangent have to be numbers above zero in single precision.
+    if (!(half_height_tan(c) >= 1e-9f)) throw std::invalid_argument("the camera's field of view is too narrow");
     const auto within = [](float v, float lo, float hi) { return v >= lo && v <= hi; };
     if (!within(c.anamorphic_squeeze, 1.0f, 4.0f))
         throw std::invalid_argument("the camera's anamorphic squeeze must be from 1 to 4");
@@ -612,10 +614,16 @@ bool same_lighting(const SceneState& a, const SceneState& b) {
         const bool drawn = slot < s.instances.size() && s.instances[slot].value && s.instances[slot].value->visible;
         return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
     };
+    // The image that colours the light, or null.
+    const auto image = [](const SceneState& s, std::size_t slot) -> const TextureDesc* {
+        const std::uint32_t texture = s.materials[s.instances[slot].value->material.index].value->emission_tex;
+        return texture == kNoTexture ? nullptr : s.textures[texture].value->data.get();
+    };
     for (std::size_t slot = 0; slot < std::max(a.instances.size(), b.instances.size()); ++slot) {
         const Vec3 light = emission(a, slot);
         if (!(light == emission(b, slot))) return false;
         if (is_black(light)) continue;
+        if (image(a, slot) != image(b, slot)) return false;
         const Instance &x = *a.instances[slot].value, &y = *b.instances[slot].value;
         if (!(x.transform == y.transform && a.meshes[x.mesh.index].value == b.meshes[y.mesh.index].value)) return false;
     }

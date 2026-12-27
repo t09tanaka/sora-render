@@ -63,6 +63,22 @@ void test_sensor_gate() {
     bad = {};
     bad.focal_length_mm = -1.0f;
     CHECK(test::throws([&] { scene::validate(bad); }));
+    // So small that squares vanish in single precision, which used to give a black picture without a word.
+    for (float tiny : {1e-30f, 1e-20f, 1e-4f}) {
+        bad = {};
+        bad.sensor_height_mm = tiny;
+        CHECK(test::throws([&] { scene::validate(bad); }));
+        bad = {};
+        bad.focal_length_mm = tiny;
+        CHECK(test::throws([&] { scene::validate(bad); }));
+        bad = {};
+        bad.vfov_deg = tiny * 1e-4f;
+        CHECK(test::throws([&] { scene::validate(bad); }));
+    }
+    scene::Camera extreme;
+    extreme.sensor_height_mm = 1e-3f;
+    extreme.focal_length_mm = 1000.0f;
+    scene::validate(extreme);
 }
 
 // --- Film development -------------------------------------------------------------------------------
