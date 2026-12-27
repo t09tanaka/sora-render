@@ -94,7 +94,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --diagnostics-json <file>    machine-readable statistics
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
-  --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time; wins over the flags
+  --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time,
+                               shutter_angle, shutter_steps; wins over the flags
 )";
 
 struct UsageError {
