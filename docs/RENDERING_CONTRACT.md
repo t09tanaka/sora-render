@@ -12,6 +12,16 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 - Shutter time `t` is normalised to `[0, 1)`. Object-to-world matrices are given at `t = 0`
   and `t = 1` and interpolated **linearly per matrix element**, so world-space vertices are
   also linear in `t`.
+- The camera has a pose, a pose one frame later, and a shutter that is open for the part `[shutter_open, shutter_close]`
+  of that frame. At time `t` it is `u = shutter_open + t (shutter_close - shutter_open)` of the way: the position is
+  interpolated linearly, the orientation spherically (at a constant rate around one axis, the shorter way), and so is the
+  distance of the target, linearly, where it decides the focus. Every path has its own `t`, so a light draws an unbroken
+  line. The matrices of instances are those at `t = 0` and `t = 1` whatever the shutter is. What breathing (section 9)
+  makes of a changing focus within the interval is left out.
+- A frame may be rendered in parts, whose intervals lie side by side and are as long as their shares of the samples; the
+  image is the mean of all samples. Within a part the rules above hold. This is how animated files turn things: the
+  matrices of a part are at most 5 degrees apart (as long as there are samples and parts for that), which keeps lengths to 0.1%. Points
+  of skinned meshes stand still within a part, at its middle.
 - Geometric normal: `ng = normalize(cross(v1 - v0, v2 - v0))` from world-space vertices at
   time `t`. The *front* side is the side `ng` points to (counter-clockwise winding).
 - Barycentrics `(b1, b2)` weight `v1` and `v2`; `b0 = 1 - b1 - b2`.

@@ -9,7 +9,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 
 | Key | Content |
 |---|---|
-| `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9) |
+| `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9); motion blur, see below |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
 | `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
 | `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0). `--mode pt` only |
@@ -19,6 +19,10 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions` |
 | `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
 
+- **motion blur** of the `camera`, `--mode pt` only: `position_end`, `target_end` and `up_end` say where it is one frame
+  later; what is left out stays. `shutter_angle` from 0 to 360 is the part of the frame that the shutter is open, 180 for
+  film; `shutter_open` and `shutter_close`, from 0 to 1, say the same as shares of the frame. With `--frame` or `--frames`
+  the camera track decides about the motion instead of the `_end` keys.
 - **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1. The glow has no disc in
   it; add a `sun` in the same direction for that.
 - **sun**: a white surface that faces it reflects its `radiance` times `(angular_diameter_deg / 114.6)^2`. At the default size
@@ -44,7 +48,8 @@ Where a colour is expected, a single number stands for three equal ones, except 
 - **meshes** with `positions` also need `indices`, three per triangle, and may have `normals` and `uvs`, one per
   position: `{"positions": [[0,0,0], [1,0,0], [0,1,0]], "uvs": [[0,0], [1,0], [0,1]], "indices": [0,1,2]}`.
 - **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four
-  columns of the matrix. `transform_close` is the transform at the end of the shutter interval, for motion blur.
+  columns of the matrix. `transform_close` is the transform at the end of the shutter interval, for motion blur,
+  whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only.
 
 Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
 

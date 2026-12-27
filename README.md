@@ -5,7 +5,7 @@ C++ code, renders are one command, and every run can explain itself in machine-r
 
 **Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with textures,
 normal maps, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
-lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
+lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
@@ -84,6 +84,8 @@ compiler, pkg-config, libpng and json-c.
 | `--aperture <radius>`, `--f-stop <n>` | thin lens for depth of field, as a radius in scene units or as an f-number on the sensor (scene units in metres); `pt` only |
 | `--sensor <gate>`, `--focal-length <mm>` | `full_frame` (24 mm high, default), `super35` (14), `aps_c` (15.6) or a height in mm; the focal length decides the view |
 | `--lens-profile <file.json>`, `--anamorphic`, `--catseye`, `--distortion`, `--distortion-k2`, `--breathing`, `--handheld` | cinema lens and hand-held camera, see [below](#film-and-cinema-lenses) |
+| `--shutter-angle <deg>` | motion blur: how much of a frame the shutter is open, 0 (default) to 360, 180 for film; `pt` only, see [below](#motion-blur) |
+| `--shutter-steps <n>` | poses of skinned meshes in that time, 1 to 64, default 8 |
 | `--focus-distance <d>` | distance of the sharp plane, default that of the camera target |
 | `--aperture-blades <n>` | shape of the bokeh: 0 (default) round, 5 to 9 a polygon |
 | `--seed` | sampler seed, default 1 |
@@ -130,6 +132,23 @@ have the film transform and the lens, but have not run them on an NVIDIA GPU.
   --bloom 0.15 --halation 0.22 --vignette 0.25 --grain 0.08 --out film.png
 ```
 
+### Motion blur
+
+`--shutter-angle 180` leaves the shutter open for half of every frame, as film cameras do. What blurs then:
+
+- the camera, on its way to its pose in the next frame: the camera track, `--handheld`, the camera of a glTF file, or
+  `position_end`, `target_end` and `up_end` of a [scene file](docs/SCENE_FILE.md). Every path sees it at its own time, so
+  lamps draw unbroken lines at no extra cost;
+- the animation of a glTF file. Turning parts are rendered over a few degrees at a time and stay round. Skinned meshes
+  blur as `--shutter-steps` poses, each with its share of `--spp`, so give them enough samples.
+
+`transform_close` in a scene file is a move while the shutter is open and works without a shutter angle.
+
+```sh
+python3 examples/make_night_drive.py out/night_drive.glb
+./build/sora-cli --gltf out/night_drive.glb --frame 24 --shutter-angle 180 --spp 512 --out out/night_drive.png
+```
+
 LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 ms at 1280 x 720 on an M2
 Max. QOI files are about as large as PNG and take about 7 ms to write instead of 45.
 
@@ -137,7 +156,7 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / I
 inconsistent ray times were found.
 
 A shot file may contain any subset of these keys; unknown keys are errors. `camera` also takes `aperture` or
-`f_stop`, `focus_distance` and `aperture_blades`.
+`f_stop`, `focus_distance` and `aperture_blades`; next to it may stand `shutter_angle` and `shutter_steps`.
 
 ```json
 {
@@ -315,7 +334,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
-- Transforms have two keys per shutter interval, and matrices are interpolated linearly.
+- Transforms have two keys per shutter interval, and matrices are interpolated linearly. Animated files are rendered in
+  parts instead, so that wheels stay round; `transform_close` in a scene file is not.
+- Skinned meshes blur as `--shutter-steps` still poses. The fast mode and CUDA have no motion blur of the camera.
 - Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
   of `multilight`; scenes with thousands will need a light tree.
 - The fast mode has a filter and is therefore biased: brightness stays within about 1% of `pt` in the tests,
