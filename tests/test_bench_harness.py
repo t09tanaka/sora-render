@@ -455,7 +455,9 @@ class Harness(unittest.TestCase):
     def test_options_of_the_harness_cannot_be_overridden(self):
         before = self.files(), len(self.calls())
         for extra in ("--spp 4096", "--seed 100000", "--out-hdr x.bin", "--scene=furnace", "--lut a.cube", "--mode pt",
-                      "--frame-range 0:8", "--warmup 8"):
+                      "--frame-range 0:8", "--warmup 8", "--sensor super35", "--focal-length 50", "--lens-profile a.json",
+                      "--anamorphic 2", "--catseye 1", "--distortion -0.1", "--distortion-k2 0.1", "--breathing 1",
+                      "--handheld 1", "--tone-map film", "--film-stock log"):
             with self.subTest(extra=extra):
                 code, output = self.run_bench("--label", "x", "--mode", "fast", "--cli-args=" + extra)
                 self.assertEqual(code, 2)

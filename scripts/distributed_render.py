@@ -15,7 +15,7 @@ or does not run sora-cli is given up; bad chunks are not its fault.
 
 Every node needs the same build of sora-cli, and SSH nodes a login without a password. Shot and LUT files and the scene
 of --gltf or --scene-file are sent along; nothing stays behind on a node. SSH nodes only take scenes in a single file: a
-.glb with its buffers inside, or a scene file without images and OBJ meshes.
+.glb with its buffers and images inside, or a scene file without images and OBJ meshes.
 
 effective_ms_per_frame covers everything from the start to the last file in its place. S_c is the time per
 frame of Blender Cycles on one machine, taken from --baseline, divided by it. It is null when that baseline is
@@ -286,9 +286,14 @@ def load_baseline(args):
         problems = [f"baseline: {p}" for p in data.get("timing_problems") or ["its timing is not valid"]]
     with tempfile.TemporaryDirectory() as directory:
         scene = Path(directory) / "scene.json"
-        shot = ["--shot-json", args.shot_json] if args.shot_json else []
-        subprocess.run([args.cli, *args.cli_args, *args.scene_args, *shot, "--export-scene-json", scene], check=True)
-        if hashlib.sha256(scene.read_bytes()).hexdigest() != data["scene_sha256"]:
+        files = [x for option, path in (("--shot-json", args.shot_json), ("--lens-profile", args.lens_profile)) if path
+                 for x in (option, path)]
+        export = subprocess.run([args.cli, *args.cli_args, *args.scene_args, *files, "--export-scene-json", scene],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if export.returncode:  # a thin lens, distortion or motion blur, for example, which no baseline has
+            error = subprocess.CalledProcessError(export.returncode, args.cli, stderr=export.stderr)
+            problems.append(f"baseline: cannot be compared with this scene: {reason(error)}")
+        elif hashlib.sha256(scene.read_bytes()).hexdigest() != data["scene_sha256"]:
             problems.append("baseline: measured with another scene, camera or size")
     return data["steady_ms_per_frame"], problems
 
@@ -375,8 +380,9 @@ def other_files(option, path):
                 found = [x[key] for x in found if isinstance(x, dict) and key in x]
         return [x for x in found if isinstance(x, str)]
 
-    if option == "--gltf":  # sora-cli does not read images
-        return [uri for uri in values("buffers", None, "uri") if not uri.startswith("data:")]
+    if option == "--gltf":
+        uris = values("buffers", None, "uri") + values("images", None, "uri")
+        return [uri for uri in uris if not uri[:5].lower() == "data:"]
     return values("environment_map", "image") + values("textures", None, "image") + values("meshes", None, "obj")
 
 

@@ -391,7 +391,7 @@ class Runs(unittest.TestCase):
 
     def test_ssh_nodes_are_sent_the_scene(self):
         document = json.dumps({"buffers": [{"byteLength": 4}, {"uri": "data:;base64,AAAA"}],
-                               "images": [{"uri": "not read.png"}]}).encode()
+                               "images": [{"bufferView": 0}, {"uri": "DATA:image/png;base64,AAAA"}]}).encode()
         document += b" " * (-len(document) % 4)
         glb = b"glTF" + struct.pack("<II", 2, 20 + len(document)) + struct.pack("<I", len(document)) + b"JSON" + document
         (self.home / "my scene.glb").write_bytes(glb)
@@ -408,6 +408,7 @@ class Runs(unittest.TestCase):
     def test_ssh_nodes_refuse_scenes_in_several_files(self):
         for name, option, text, missing in (
                 ("a.gltf", "--gltf", '{"buffers": [{"uri": "mesh.bin"}]}', "mesh.bin"),
+                ("i.gltf", "--gltf", '{"buffers": [{"uri": "data:;base64,"}], "images": [{"uri": "wood.png"}]}', "wood.png"),
                 ("b.json", "--scene-file", '{"textures": {"t": {"image": "wood.png"}}}', "wood.png"),
                 ("c.json", "--scene-file", '{"environment_map": {"image": "sky.hdr"}}', "sky.hdr"),
                 ("d.json", "--scene-file", '{"meshes": {"m": {"obj": "house.obj"}}}', "house.obj"),
@@ -542,6 +543,23 @@ class RealCli(unittest.TestCase):
                                          name, "--width", "32", "--height", "18", "--spp", "1"])
             self.assertEqual(code, 0, log.getvalue())
             self.assertTrue((self.dir / f"{name}_0001.png").is_file() or (self.dir / f"{Path(name).stem}.json_0001.png").is_file())
+
+    def test_a_lens_belongs_to_the_scene_of_the_baseline(self):
+        scene = self.dir / "scene.json"
+        subprocess.run([CLI, *self.common, "--export-scene-json", scene], check=True, stdout=subprocess.DEVNULL)
+        baseline = self.dir / "baseline.json"
+        baseline.write_text(json.dumps({"steady_ms_per_frame": 5000.0, "TIMING_VALID": True, "timing_problems": [],
+                                        "scene_sha256": hashlib.sha256(scene.read_bytes()).hexdigest()}))
+        run = "--frame-range", "0:1", "--baseline", str(baseline)
+        self.assertEqual(self.distributed("plain", *run, cli_args=("--spp", "1"))["S_c_problems"], [])
+        for lens, problem in (({"sensor_height_mm": 14, "focal_length_mm": 50}, "another scene"),
+                              ({"f_stop": 2}, "no thin lens"), ({"distortion_k1": -0.1}, "no lens distortion")):
+            (self.dir / "lens.json").write_text(json.dumps(lens))
+            summary = self.distributed("lens", *run, "--lens-profile", str(self.dir / "lens.json"), cli_args=("--spp", "1"))
+            self.assertIsNone(summary["S_c"])
+            self.assertIn(problem, " ".join(summary["S_c_problems"]))
+        summary = self.distributed("blur", *run, cli_args=("--spp", "1", "--shutter-angle", "180"))
+        self.assertIn("no motion blur", " ".join(summary["S_c_problems"]))
 
     def test_chunks_of_the_fast_mode_warm_up(self):
         summary = self.distributed("fast", "--frame-range", "0:12", "--chunk", "6", "--warmup", "4",
