@@ -657,12 +657,13 @@ void test_interface() {
     CHECK(features(*third.state) == 0 && has(third.dirty, DirtyBits::Material) && !same_world(*second.state, *third.state));
     CHECK(!same_world(*third.state, *s.session.commit(SceneDelta().set_sun({})).state));
 
-    // The fast mode leaves all of this out and must not trip over it.
+    // The fast mode draws the sun: through the open side of the box it adds much light. How much is right is checked by
+    // test_fast_cinema_parity.cpp.
     Program plain = make_builtin_scene("cornell"), sunny = make_builtin_scene("cornell");
     auto fast = settings(64, 36, 1, 4);
     fast.mode = hal::RenderMode::kFast;
-    CHECK(relative_l1(render(*metal, sunny.session.commit(SceneDelta().set_sun({})), fast),
-                      render(*metal, plain.session.current(), fast)) == 0.0);
+    CHECK(relative_l1(render(*metal, sunny.session.commit(SceneDelta().set_sun({.direction = {0, 0.5f, 1}})), fast),
+                      render(*metal, plain.session.current(), fast)) > 0.5);
 }
 
 }  // namespace

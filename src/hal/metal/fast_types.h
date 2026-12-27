@@ -11,6 +11,7 @@
 #endif
 
 #include "hal/metal/metal_types.h"
+#include "sora/shared/lights.h"
 #include "sora/shared/restir.h"
 
 #if defined(__METAL_VERSION__)
@@ -364,6 +365,7 @@ struct FastParams {
     u32 environment_tex;  // or kNoTexture
     u32 veil_samples;
     Fog fog;
+    SkyLights sky;  // of which the fast mode takes the sun; it does not aim at the environment map
 };
 
 struct FastPass {
@@ -482,6 +484,8 @@ struct FastBindings {
     SORA_GPU_BUFFER(Half4) veil[2];
     SORA_GPU_BUFFER(VeilHistory) veil_history;
     SORA_GPU_POINTER(VeilHistory) previous_veil_history;
+
+    SORA_GPU_POINTER(EmissionProfile) profiles;  // by material, read only in scenes with spots
 };
 
 SORA_CONSTANT u32 kFastBufParams = 0u;

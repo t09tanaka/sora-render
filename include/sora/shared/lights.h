@@ -1,5 +1,5 @@
 // Light from outside the scene that is worth aiming at, the environment map and the sun, and lamps that do not shine
-// the same in all directions. Definition: docs/RENDERING_CONTRACT.md section 2. Only the path tracing mode uses this.
+// the same in all directions. Definition: docs/RENDERING_CONTRACT.md section 2. The fast mode takes its sun and spots.
 #ifndef SORA_SHARED_LIGHTS_H
 #define SORA_SHARED_LIGHTS_H
 

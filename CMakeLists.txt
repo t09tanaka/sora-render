@@ -77,9 +77,10 @@ embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   src/hal/metal/gpu_common.metal
   src/hal/metal/textures.metal
   src/hal/metal/wavefront.metal)
-embed_shader(fast kFastShader relaxed ${shared_headers}
+set(fast_sources ${shared_headers}
   src/hal/metal/gpu_common.metal
   include/sora/shared/restir.h
+  include/sora/shared/lights.h
   include/sora/shared/filter.h
   include/sora/shared/coverage.h
   src/hal/metal/fast_types.h
@@ -87,6 +88,9 @@ embed_shader(fast kFastShader relaxed ${shared_headers}
   src/hal/metal/fast_common.metal
   src/hal/metal/fast_light.metal
   src/hal/metal/fast_filter.metal)
+embed_shader(fast kFastShader relaxed ${fast_sources})
+# The same with code for normal maps, the sun and spots.
+embed_shader(fast_studio kFastStudioShader relaxed src/hal/metal/fast_studio.metal ${fast_sources})
 
 endif()
 

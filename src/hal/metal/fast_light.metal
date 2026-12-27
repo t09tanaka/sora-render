@@ -200,7 +200,7 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
     for (u32 layer = 0; layer < layers; ++layer) {
         const ChainSample sample = regular_sample(f, g, layer);
         const float t = path_time(f, r, g, sample);
-        const LightChoice fresh = choose_light(f, r, x, kLightCandidates, kLightShare,
+        const LightPick fresh = choose_light(f, r, x, kLightCandidates, kLightShare,
                                                screen_sample(f, g, sample, kDimLightPick),
                                                screen_sample(f, g, sample, kDimLightPoint), t);
         Reservoir kept;
@@ -224,7 +224,9 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
             Selection s = begin_selection(path_sample(key, 0u).x);
             float mine = 0.0f, theirs = 0.0f;
             if (fresh.light != kNoLight) {
-                const float there = target_at(old, light_at(r, fresh.light, t, kept.b1, kept.b2), kept);
+                const LightTriangle l = light_at(r, fresh.light, t, kept.b1, kept.b2);
+                const float there =
+                    target_at(old, shaped(r, l, fresh.light, kept.b1, kept.b2, old.origin, t), kept);
                 mine = mis_balance(candidates * kept.target, count * there) * kept.target * kept.weight;
             }
             float target = 0.0f;
@@ -232,8 +234,10 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
                 // Both weights have to judge a sample by the same light, or they would not add up to
                 // one after it has moved or dimmed. So the stored target is of no use here.
                 const LightTriangle l = light_at(r, before.light, t, before.b1, before.b2);
-                target = target_at(here, l, before);
-                theirs = mis_balance(count * target_at(old, l, before), candidates * target) * target * before.weight;
+                target = target_at(here, shaped(r, l, before.light, before.b1, before.b2, here.origin, t), before);
+                const float there =
+                    target_at(old, shaped(r, l, before.light, before.b1, before.b2, old.origin, t), before);
+                theirs = mis_balance(count * there, candidates * target) * target * before.weight;
             }
             s = select(s, mine);
             s = select(s, theirs);
@@ -325,7 +329,7 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     const ChainSample sample = unpack_sample(packed);
     const float t = path_time(f, r, g, sample);
 
-    LightChoice c;
+    LightPick c;
     c.light = kNoLight;
     if (f.light_count > 0u && reservoir != kNoHit) {
         const Reservoir s = unpack_reservoir(r.reservoirs[reservoir]);
@@ -338,7 +342,7 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     // light the pixels that go on with it, and the weights that divide the work between pixels ignore
     // shadows, so a weight set to zero here would be missing there.
     if (c.light != kNoLight) {
-        LightTriangle l = light_at(r, c.light, t, c.b1, c.b2);
+        LightTriangle l = shaped(r, light_at(r, c.light, t, c.b1, c.b2), c.light, c.b1, c.b2, x.origin, t);
         const LightContribution value = light_contribution(x, l, c.b1, c.b2, kLightShare);
         if (value.target > 0.0f) {
             if (kAirMatters)
@@ -393,6 +397,62 @@ static u32 append_sorted(SortedGroup a, device atomic_uint* queue, bool wanted, 
     if (a.lane == 0u) *a.base = total > 0u ? atomic_fetch_add_explicit(queue, total, memory_order_relaxed) : 0u;
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     return *a.base + at;
+}
+
+// --- The sun at the first hits ------------------------------------------------------------------------
+
+// The light sample of the sun for the path in slot `index`, which takes one at every first hit, next to that of the
+// lamps. It runs after fast_direct(), which puts out the light in a slot whose lamp is hidden.
+static u32 add_sun(constant FastParams& f, constant FastBindings& r, Tlas tlas, u32 pixel, u32 packed, u32 index) {
+    const metal::uint2 g(pixel % f.width, pixel / f.width);
+    const SurfacePoint surface = r.surfaces[pixel];
+    if (surface.depth <= 0.0f) return 0u;
+    const Material material = material_of(r, surface, pixel);
+    if (!scatters(material)) return 0u;
+    if (kGlass && (u32(r.looks[pixel].events_metallic) & 0xffu) >= f.max_bounces) return 0u;
+    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
+    const ChainSample sample = unpack_sample(packed);
+    const SunLight sun = sun_light(f, x, screen_sample(f, g, sample, kDimSun));
+    if (!sun.valid) return 0u;
+    const float t = path_time(f, r, g, sample);
+    if (!visible(f, r, tlas, x.origin, sun.direction, kSunDistance, t, hole_key(pixel, packed, kSunSegment)))
+        return 1u;
+    Vec3 passed = vec3(1.0f);
+    if (kAirMatters)
+        passed = transmitted(f, r, through_glass(surface) ? r.points[pixel].medium : 0u, x.origin, sun.direction, 1e30f);
+    device PathSlot& slot = r.slots[index];
+    slot.diffuse = to_half(from_half(slot.diffuse, 1.0f) + sun.diffuse * passed * f.signal_scale, 1.0f);
+    slot.specular = to_half(from_half(slot.specular, 1.0f) + sun.specular * passed * f.signal_scale, 1.0f);
+    return 1u;
+}
+static void count_shadow_rays(device atomic_uint* counters, u32 rays) {
+    rays = metal::simd_sum(rays);
+    if (metal::simd_is_first() && rays > 0u)
+        atomic_fetch_add_explicit(&counters[kShadowRays], rays, memory_order_relaxed);
+}
+
+kernel void fast_sun(constant FastParams& f [[buffer(kFastBufParams)]],
+                     constant FastBindings& r [[buffer(kFastBufBindings)]],
+                     Tlas tlas [[buffer(kFastBufTlas)]],
+                     device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                     metal::uint3 g [[thread_position_in_grid]]) {
+    const u32 pixel = g.y * f.width + g.x;
+    count_shadow_rays(counters,
+                      add_sun(f, r, tlas, pixel, pack_sample(regular_sample(f, g.xy, g.z)), pixel * f.spp + g.z));
+}
+
+kernel void fast_sun_extra(constant FastParams& f [[buffer(kFastBufParams)]],
+                           constant FastBindings& r [[buffer(kFastBufBindings)]],
+                           constant FastPass& pass [[buffer(kFastBufPass)]],
+                           Tlas tlas [[buffer(kFastBufTlas)]],
+                           device atomic_uint* counters [[buffer(kFastBufCounters)]],
+                           u32 i [[thread_position_in_grid]]) {
+    u32 rays = 0u;
+    if (i < atomic_load_explicit(&counters[kExtraCount], memory_order_relaxed)) {
+        const u32 index = pass.first_slot + i;
+        rays = add_sun(f, r, tlas, r.names[index].pixel, r.names[index].sample, index);
+    }
+    count_shadow_rays(counters, rays);
 }
 
 // The first rays of a path: the scattered one, and the one that looks whether the light sample is hidden.
@@ -535,15 +595,21 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     alive = sample.valid = false;
     if (kFog || (kGlass && hit.instance != kNoHit))
         throughput = throughput * transmitted(f, r, medium, origin, direction, hit.instance == kNoHit ? 1e30f : hit.distance);
-    if (hit.instance == kNoHit) return throughput * sky(f, r, direction);
+    if (hit.instance == kNoHit) {
+        Vec3 seen = sky(f, r, direction);
+        if (kSun && in_sun(f.sky, direction)) seen = seen + f.sky.sun_radiance * light_share_of_sun(f, pdf);
+        return throughput * seen;
+    }
     const Vec3 wo = -direction;
-    const Surface s = surface_at(r, hit, wo, t);
-    Material m = kTextures ? material_at(r, hit, direction, hit.distance * bounce_spread(pdf), t, false) : r.materials[s.material];
+    Surface s = surface_at(r, hit, wo, t);
+    Material m = r.materials[s.material];
+    if (kTextures) m = material_at(r, hit, s, direction, hit.distance * bounce_spread(pdf), t, false);
     if (kGlass && solid) m.transmission = 0.0f;
     Vec3 light = vec3(0.0f);
     if (s.cos_front > 0.0f && s.first_light != kNoLight) {
         light = throughput * m.emission *
                 light_share_of_brdf(pdf, light_pdf_of_hit(r, s, hit), depth == 1u ? kLightShare : kBounceLightShare);
+        if (kSpots && !is_black(light)) light = light * shape_of(r, r.instances[hit.instance], s.ng, wo, t);
     }
     const u32 dim = depth * 4u;
     // What the previous frame knows covers the diffuse part. The path goes on for the sake of the reflection
@@ -567,17 +633,34 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     }
     origin = sample.origin = x.origin;
     const float opaque = kGlass ? 1.0f - m.transmission : 1.0f;
-    LightChoice c;
+    // One shadow ray for the lamps or the sun.
+    float sun_share = 0.0f, lamp_share = 1.0f;
+    bool to_sun = false;
+    if (kSun) {
+        sun_share = f.light_count == 0u ? 1.0f : f.sky.sun_share / (f.sky.sun_share + f.sky.lamp_share);
+        to_sun = path_sample(key, kDimSunLater + depth * 2u).x < sun_share;
+        lamp_share = 1.0f - sun_share;
+    }
+    if (kSun && to_sun && (!kGlass || opaque > 0.0f)) {
+        const SunLight sun = sun_light(f, x, path_sample(key, kDimSunLater + depth * 2u + 1u));
+        sample.valid = sun.valid;
+        sample.to_light = sun.direction * kSunDistance;
+        sample.radiance = throughput * (m.base_color * sun.diffuse + sun.specular) * (1.0f / (share * sun_share));
+        if (kGlass) sample.radiance = sample.radiance * opaque;
+        if (kAirMatters && sample.valid)
+            sample.radiance = sample.radiance * transmitted(f, r, medium, x.origin, sun.direction, 1e30f);
+    }
+    LightPick c;
     c.light = kNoLight;
-    if (!kGlass || opaque > 0.0f)
+    if (!to_sun && (!kGlass || opaque > 0.0f))
         c = choose_light(f, r, x, kBounceCandidates, kBounceLightShare, path_sample(key, dim), path_sample(key, dim + 1u), t);
     if (c.light != kNoLight) {
-        const LightTriangle l = light_at(r, c.light, t, c.b1, c.b2);
+        const LightTriangle l = shaped(r, light_at(r, c.light, t, c.b1, c.b2), c.light, c.b1, c.b2, x.origin, t);
         const LightContribution value = light_contribution(x, l, c.b1, c.b2, kBounceLightShare);
         sample.valid = value.target > 0.0f;
         sample.to_light = value.direction * value.distance;
         sample.radiance =
-            throughput * (m.base_color * value.diffuse + value.specular) * l.emission * (c.weight / share);
+            throughput * (m.base_color * value.diffuse + value.specular) * l.emission * (c.weight / (share * lamp_share));
         if (kGlass) sample.radiance = sample.radiance * opaque;
         if (kAirMatters && sample.valid)
             sample.radiance = sample.radiance * transmitted(f, r, medium, x.origin, value.direction, value.distance);

@@ -56,12 +56,9 @@ std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const s
     std::vector<DroppedFeature> list;
     if (config.mode != RenderMode::kFast) return list;
     constexpr std::pair<std::uint32_t, std::pair<const char*, const char*>> kLeftOut[] = {
-        {kFeatureNormalMaps, {"normal_maps", "surfaces are smooth"}},
         {kFeatureLayers, {"layers", "no clearcoat, sheen, anisotropy, multiscatter and subsurface light"}},
         {kFeatureRoughGlass, {"rough_glass", "it is drawn as smooth glass"}},
         {kFeaturePanes, {"panes", "thin glass blocks the light of lamps"}},
-        {kFeatureSun, {"sun", "it does not shine"}},
-        {kFeatureSpots, {"spots", "lamps shine everywhere, without cones, curves and gobos"}},
     };
     const std::uint32_t missing = scene::features(state) & ~kFastFeatures;
     for (const auto& [bit, text] : kLeftOut)

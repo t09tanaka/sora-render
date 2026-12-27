@@ -23,11 +23,12 @@ enum class RenderMode {
 
 // Most samples per pixel of the fast mode. Half precision holds their number in each chain and its mean.
 inline constexpr std::uint32_t kMaxFastSpp = 1024;
-// What the fast mode knows of scene::features(). It draws scenes that have more, but as if they did not: without normal
-// maps, layers and the sun, with rough glass as smooth glass, with panes that block shadow rays, with spots that
-// shine everywhere and with a camera that stays where it is at shutter open.
-inline constexpr std::uint32_t kFastFeatures =
-    kFeatureTextures | kFeatureCutouts | kFeatureGlass | kFeatureEnvironmentMap | kFeatureFog;
+// What the fast mode knows of scene::features(). It draws scenes that have more, but as if they did not: without
+// layers, with rough glass as smooth glass, with panes that block shadow rays and with a camera that stays where it is
+// at shutter open.
+inline constexpr std::uint32_t kFastFeatures = kFeatureTextures | kFeatureCutouts | kFeatureGlass |
+                                               kFeatureEnvironmentMap | kFeatureFog | kFeatureNormalMaps |
+                                               kFeatureSun | kFeatureSpots;
 
 struct RenderConfig {
     RenderMode mode = RenderMode::kPathTrace;

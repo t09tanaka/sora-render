@@ -1,7 +1,8 @@
 // Helpers shared by the kernels of the fast pipeline: tracing, surfaces, random numbers and light
 // selection. Compiled once for each value of SORA_MOTION; without motion every ray sees time 0.
 //
-// What a scene does not use of textures, holes, glass, environment maps and fog is left out of its kernels.
+// What a scene does not use of textures, holes, glass, environment maps, fog, normal maps, the sun and spots is left out
+// of its kernels.
 
 constant u32 kFeatures [[function_constant(kConstantFeatures)]];
 constant bool kTextures = (kFeatures & kFeatureTextures) != 0;
@@ -9,6 +10,16 @@ constant bool kCutouts = (kFeatures & kFeatureCutouts) != 0;
 constant bool kGlass = (kFeatures & kFeatureGlass) != 0;
 constant bool kEnvironmentMap = (kFeatures & kFeatureEnvironmentMap) != 0;
 constant bool kFog = (kFeatures & kFeatureFog) != 0;
+// Only the second build has code for these, see fast_studio.metal.
+#if SORA_STUDIO
+constant bool kNormalMaps = (kFeatures & kFeatureNormalMaps) != 0;
+constant bool kSun = (kFeatures & kFeatureSun) != 0;
+constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
+#else
+constant bool kNormalMaps = false;
+constant bool kSun = false;
+constant bool kSpots = false;
+#endif
 constant bool kLooks = kFeatures != 0;  // is there a PixelLook for every pixel?
 constant bool kVeil = kGlass || kFog;
 
@@ -24,6 +35,7 @@ SORA_CONSTANT u32 kDimSurfaceTime = 5u;  // these three once per frame, not per 
 SORA_CONSTANT u32 kDimDither = 6u;
 SORA_CONSTANT u32 kDimCoverage = 7u;
 SORA_CONSTANT u32 kDimVeil = 8u;  // and the next two, once per frame and sample of the veil
+SORA_CONSTANT u32 kDimSun = 11u;  // the point on the sun for the light sample at the first hit
 
 static u32 parity_of(metal::uint2 g) { return (g.x + g.y) & 1u; }
 static u32 pack_sample(ChainSample s) { return s.index << 1 | s.chain; }
@@ -45,6 +57,7 @@ static Sample2 frame_sample(constant FastParams& f, metal::uint2 g, u32 dimensio
 
 // Later decisions scatter over the scene, where neighbouring pixels no longer have much in common.
 SORA_CONSTANT u32 kDimFogOnTheWay = 2048u;  // out of the reach of everything else at any depth
+SORA_CONSTANT u32 kDimSunLater = 1u << 20;  // lamp or sun, and the point on the sun, after the first hit
 static Sample2 path_sample(u32 key, u32 dimension) {
     const UInt3 h = pcg3d(key, dimension, 0x2c1b3c6du);
     Sample2 r;
@@ -86,32 +99,106 @@ static float surface_coverage(constant FastBindings& r, device const GpuInstance
 
 static Affine transform_at(device const GpuInstance& in, float t);
 
+struct Surface {
+    Vec3 position;
+    Vec3 ng, ns;  // towards the viewer
+    Vec3 object_position;
+    float cos_front;    // cosine on the emitting side; not positive when seen from behind
+    float double_area;  // of the triangle in world space
+    u32 material;
+    u32 first_light;
+};
+
 // What a surface shows to a ray from `direction` whose cone is `width` wide there. `first` says that it comes from the
-// camera, whose rays share their light with no light samples. The normals of its normal map are not
-// used in this mode, but they widen the highlights where they are too small to be seen.
-static Material material_at(constant FastBindings& r, RayHit hit, Vec3 direction, float width, float t, bool first) {
+// camera, whose rays share their light with no light samples. A normal map bends the shading normal of `s`, and widens
+// the highlights where its normals are too small to be seen.
+static Material material_at(constant FastBindings& r, RayHit hit, thread Surface& s, Vec3 direction, float width, float t,
+                            bool first) {
     device const GpuInstance& in = r.instances[hit.instance];
     const Material m = r.materials[in.material];
     if (!kTextures) return m;
     const Vec2 uv = surface_uv(in, hit.primitive, hit.b1, hit.b2);
     TextureFootprint footprint = no_footprint();
+    TriangleMap map = {};
     if (in.uvs) {
         const Affine at = transform_at(in, t);
         const Vec3 p0 = in.positions[in.indices[hit.primitive * 3]];
         const Vec3 e1 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 1]]) - p0),
                    e2 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 2]]) - p0);
-        footprint = cone_footprint(triangle_map(in, hit.primitive, e1, e2), direction, width, first, -1.0f);
+        map = triangle_map(in, hit.primitive, e1, e2);
+        footprint = cone_footprint(map, direction, width, first, -1.0f);
     }
     const GpuImages images = {r.textures};
     const Material seen = textured(images, m, uv, footprint, first);
-    return m.normal_tex == kNoTexture ? seen
-                                      : with_spread(seen, sample_normals(images.image(m.normal_tex), uv, footprint).spread);
+    if (m.normal_tex == kNoTexture) return seen;
+    const NormalSample n = sample_normals(images.image(m.normal_tex), uv, footprint);
+    if (kNormalMaps && in.uvs)
+        s.ns = mapped_normal(s.ng, s.ns, -direction, surface_tangents(map.edge1, map.edge2, map.uv1, map.uv2), n.value,
+                             m.normal_strength);
+    return with_spread(seen, n.spread);
 }
 
-// Radiance from beyond everything.
+// Radiance from beyond everything, without the sun, which light samples aim at.
 static Vec3 sky(constant FastParams& f, constant FastBindings& r, Vec3 direction) {
     if (!kEnvironmentMap) return f.environment;
     return f.environment + sample_texture(r.textures, f.environment_tex, equirect_uv(direction), true).color;
+}
+
+// --- Sun ------------------------------------------------------------------------------------------
+
+SORA_CONSTANT float kSunDistance = 1e9f;  // where shadow rays towards the sun end, as far as its square still fits
+SORA_CONSTANT u32 kSunSegment = 7u;       // of hole_random() at the first hit: the last one that fog leaves free
+
+// Part of the pixel around a ray from the camera that the disc of the sun covers. The disc is a few pixels wide and
+// thousands of times as bright as the sky, so the centre alone would make it too large or too small by much.
+static float sun_cover(constant FastParams& f, Vec3 direction) {
+    const float radius = f_sqrt(f.sky.sun_chord2), pixel = pixel_spread(f.camera, direction, f.height);
+    const float away = length(direction - f.sky.sun_direction);
+    if (away >= radius + pixel) return 0.0f;
+    if (away <= radius - pixel) return 1.0f;
+    const FilmPoint film = camera_project(f.camera, f.camera.position + direction, float(f.width), float(f.height));
+    u32 inside = 0u;
+    for (u32 i = 0; i < 64u; ++i) {
+        const float x = film.x - 0.5f + (float(i & 7u) + 0.5f) / 8.0f, y = film.y - 0.5f + (float(i >> 3) + 0.5f) / 8.0f;
+        inside += in_sun(f.sky, camera_direction(f.camera, x, y, float(f.width), float(f.height))) ? 1u : 0u;
+    }
+    return float(inside) / 64.0f;
+}
+
+// What the sun sends to a surface point if nothing is in the way, by one light sample. Scattered rays that find the sun
+// take the rest, see light_share_of_sun().
+struct SunLight {
+    Vec3 direction;
+    Vec3 diffuse, specular;  // contribution = base_color * diffuse + specular
+    bool valid;
+};
+static SunLight sun_light(constant FastParams& f, ShadingPoint x, Sample2 u) {
+    SunLight s;
+    s.direction = sample_sun(f.sky, u);
+    s.diffuse = s.specular = vec3(0.0f);
+    const Vec3 wi = to_local(x.basis, s.direction);
+    s.valid = x.brdf.wo.z > 0.0f && wi.z > 0.0f && dot(x.normal, s.direction) > 0.0f;
+    if (!s.valid) return s;
+    const BrdfTerms terms = eval_brdf_terms(x.material, x.brdf, wi);
+    const float pdf = sun_pdf(f.sky), scale = wi.z * mis_power(pdf, terms.pdf) / pdf;
+    s.diffuse = f.sky.sun_radiance * (terms.diffuse * scale);
+    s.specular = terms.specular * f.sky.sun_radiance * scale;
+    return s;
+}
+// Weight of the sun that a scattered ray found by itself.
+static float light_share_of_sun(constant FastParams& f, float brdf_pdf) { return mis_power(brdf_pdf, sun_pdf(f.sky)); }
+
+// --- Spots ----------------------------------------------------------------------------------------
+
+// Factor on the emission of a lamp with the normal n, towards d.
+static float shape_of(constant FastBindings& r, device const GpuInstance& in, Vec3 n, Vec3 d, float t);
+
+// A light as light_at() gives it, as it shines at `from` out of its point (b1, b2).
+static LightTriangle shaped(constant FastBindings& r, LightTriangle l, u32 index, float b1, float b2, Vec3 from, float t) {
+    if (!kSpots) return l;
+    const Vec3 d = from - (l.v0 + l.edge1 * b1 + l.edge2 * b2);
+    l.emission = l.emission * shape_of(r, r.instances[r.light_items[index].instance], normalize(l.area_normal), normalize(d), t);
+    return l;
 }
 
 // Part of the light that passes a segment, in the glass `medium` or outside of any.
@@ -225,6 +312,10 @@ static Affine transform_at(device const GpuInstance& in, float t) {
 #endif
 }
 
+static float shape_of(constant FastBindings& r, device const GpuInstance& in, Vec3 n, Vec3 d, float t) {
+    return emission_shape(r.profiles[in.material], n, transform_at(in, t).c0, d);
+}
+
 static bool moves(device const GpuInstance& in) {
 #if SORA_MOTION
     return !(Affine(in.open) == Affine(in.close));
@@ -232,16 +323,6 @@ static bool moves(device const GpuInstance& in) {
     return false;
 #endif
 }
-
-struct Surface {
-    Vec3 position;
-    Vec3 ng, ns;  // towards the viewer
-    Vec3 object_position;
-    float cos_front;    // cosine on the emitting side; not positive when seen from behind
-    float double_area;  // of the triangle in world space
-    u32 material;
-    u32 first_light;
-};
 
 static Surface surface_at(constant FastBindings& r, RayHit hit, Vec3 wo, float t) {
     device const GpuInstance& in = r.instances[hit.instance];
@@ -459,14 +540,18 @@ static LightTriangle light_at(constant FastBindings& r, u32 index, float t, floa
     }
     return l;
 }
-// Is a light the same all over? Only the outlines of such lights are drawn, see mark_outline().
+// Is a light the same all over, and in all directions? Only the outlines of such lights are drawn, see mark_outline().
 static bool is_plain_light(constant FastBindings& r, u32 instance) {
     device const Material& m = r.materials[r.instances[instance].material];
+    if (kSpots) {
+        device const EmissionProfile& p = r.profiles[r.instances[instance].material];
+        if (p.curve_count != 0u || p.gobo_period > 0.0f || p.beam_cos > 1e-6f || p.falloff_cos > 1e-6f) return false;
+    }
     return !(kTextures && m.emission_tex != kNoTexture) &&
            !(kCutouts && (m.opacity < 1.0f || m.alpha_cutoff > 0.0f || m.base_color_tex != kNoTexture));
 }
 
-struct LightChoice {
+struct LightPick {
     u32 light;  // kNoLight when no candidate contributes
     float b1, b2;
     float target;
@@ -475,9 +560,9 @@ struct LightChoice {
 
 // Resampled importance sampling: draws `count` candidates by power, stratified over the alias table,
 // and keeps one with probability proportional to its unshadowed contribution at x.
-static LightChoice choose_light(constant FastParams& f, constant FastBindings& r, ShadingPoint x, u32 count,
-                                float share, Sample2 pick, Sample2 point, float t) {
-    LightChoice best;
+static LightPick choose_light(constant FastParams& f, constant FastBindings& r, ShadingPoint x, u32 count,
+                              float share, Sample2 pick, Sample2 point, float t) {
+    LightPick best;
     best.light = kNoLight;
     best.b1 = best.b2 = best.target = best.weight = 0.0f;
     if (f.light_count == 0) return best;
@@ -488,7 +573,7 @@ static LightChoice choose_light(constant FastParams& f, constant FastBindings& r
         const AliasEntry entry = r.light_table[slot.index];
         const u32 index = slot.fraction < entry.threshold ? slot.index : entry.alias;
         const Sample2 b = sample_triangle(rotate_r2(point, i));
-        const LightTriangle l = light_at(r, index, t, b.x, b.y);
+        const LightTriangle l = shaped(r, light_at(r, index, t, b.x, b.y), index, b.x, b.y, x.origin, t);
         const float target = light_target(at, l, b.x, b.y, share);
         s = select(s, target / (l.pick_pdf * float(count)));
         if (s.taken) {
@@ -527,8 +612,9 @@ static Vec3 fog_light(constant FastParams& f, constant FastBindings& r, Tlas tla
         const float distance2 = dot(way, way), distance = f_sqrt(distance2);
         const float facing = -dot(l.area_normal, way) / distance;  // area times cosine
         if (!(facing > 0.0f)) continue;
-        const Vec3 v = l.emission * (fog_density(fog, p.y) * phase_hg(fog.anisotropy_g, dot(direction, way) / distance) *
-                                     facing / distance2);
+        const Vec3 emission = kSpots ? shaped(r, l, index, b.x, b.y, p, t).emission : l.emission;
+        const Vec3 v = emission * (fog_density(fog, p.y) * phase_hg(fog.anisotropy_g, dot(direction, way) / distance) *
+                                   facing / distance2);
         const float weight = luminance(v);
         s = select(s, weight / (l.pick_pdf * d.pdf * float(count)));
         if (s.taken) {
@@ -618,6 +704,12 @@ static Sight look_along(constant FastParams& f, constant FastBindings& r, Tlas t
         }
         if (s.hit.instance == kNoHit) {
             s.shown = s.shown + s.weight * sky(f, r, s.direction);
+            if (kSun) {
+                const float cover = centre && s.events == 0u ? sun_cover(f, s.direction)
+                                    : in_sun(f.sky, s.direction) ? 1.0f
+                                                                 : 0.0f;
+                s.shown = s.shown + s.weight * f.sky.sun_radiance * cover;
+            }
             s.weight = vec3(0.0f);
             return s;
         }
@@ -626,9 +718,14 @@ static Sight look_along(constant FastParams& f, constant FastBindings& r, Tlas t
         const Vec3 wo = -s.direction;
         s.surface = surface_at(r, s.hit, wo, t);
         // Rays other than the centre of a pixel share it with others, which average what they see.
-        s.material = material_at(r, s.hit, s.direction,
-                                 centre ? s.distance * pixel_spread(f.camera, direction, f.height) : 0.0f, t, true);
-        if (s.surface.cos_front > 0.0f) s.shown = s.shown + s.weight * s.material.emission;
+        const float width = centre ? s.distance * pixel_spread(f.camera, direction, f.height) : 0.0f;
+        s.material = material_at(r, s.hit, s.surface, s.direction, width, t, true);
+        if (s.surface.cos_front > 0.0f) {
+            Vec3 emission = s.material.emission;
+            if (kSpots && !is_black(emission))
+                emission = emission * shape_of(r, r.instances[s.hit.instance], s.surface.ng, wo, t);
+            s.shown = s.shown + s.weight * emission;
+        }
         if (!kGlass || s.material.transmission <= 0.0f) return s;
         if (s.events >= f.max_bounces) {
             s.weight = vec3(0.0f);

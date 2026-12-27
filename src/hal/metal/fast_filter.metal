@@ -168,7 +168,8 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
                                     SurfacePoint s) {
     const metal::uint2 before(q % f.width, q / f.width);
     const Reservoir sample = unpack_reservoir(r.previous_reservoirs[q]);
-    if (sample.light == kNoLight) return metal::float2(0.0f);
+    const bool lamp = f.light_count > 0u && sample.light != kNoLight;
+    if (!kSun && !lamp) return metal::float2(0.0f);
     const u32 instance = instance_of(s);
     device const GpuInstance& in = r.instances[instance];
     const PreviousTransform was = r.previous_transforms[instance];
@@ -187,18 +188,30 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
 #else
     const float t = 0.0f;
 #endif
-    LightTriangle l = light_at(r, sample.light, t, sample.b1, sample.b2);
-    const LightContribution c = light_contribution(x, l, sample.b1, sample.b2, kLightShare);
-    if (kAirMatters) {
-        const SeenPoint seen = kGlass ? (still ? r.previous_points[q] : r.points[g.y * f.width + g.x]) : SeenPoint{};
-        const bool behind = through_glass(still ? r.previous_surfaces[q] : s);
-        l.emission = l.emission * transmitted(f, r, behind ? seen.medium : 0u, x.origin, c.direction, c.distance);
-    }
-    metal::float2 now(0.0f);
+    const SeenPoint seen = kGlass ? (still ? r.previous_points[q] : r.points[g.y * f.width + g.x]) : SeenPoint{};
+    const u32 medium = through_glass(still ? r.previous_surfaces[q] : s) ? seen.medium : 0u;
     const u32 number = pack_sample(regular_sample(f.previous_first_sample, parity_of(before)));
-    if (c.target > 0.0f && visible(f, r, tlas, x.origin, c.direction, c.distance, t, hole_key(q, number, light_segment(0u))))
-        now = metal::float2(c.diffuse * luminance(l.emission), luminance(c.specular * l.emission)) *
-              (sample.weight * f.signal_scale);
+    metal::float2 now(0.0f);
+    if (lamp) {
+        LightTriangle l = shaped(r, light_at(r, sample.light, t, sample.b1, sample.b2), sample.light, sample.b1,
+                                 sample.b2, x.origin, t);
+        const LightContribution c = light_contribution(x, l, sample.b1, sample.b2, kLightShare);
+        if (kAirMatters) l.emission = l.emission * transmitted(f, r, medium, x.origin, c.direction, c.distance);
+        if (c.target > 0.0f &&
+            visible(f, r, tlas, x.origin, c.direction, c.distance, t, hole_key(q, number, light_segment(0u))))
+            now = metal::float2(c.diffuse * luminance(l.emission), luminance(c.specular * l.emission)) *
+                  (sample.weight * f.signal_scale);
+    }
+    // The first slot of that pixel held the light of the sun as well.
+    if (kSun) {
+        const SunLight sun = sun_light(f, x, screen_sample(f, before, unpack_sample(number), kDimSun));
+        if (sun.valid && visible(f, r, tlas, x.origin, sun.direction, kSunDistance, t,
+                                 hole_key(q, number, kSunSegment))) {
+            const Vec3 passed =
+                kAirMatters ? transmitted(f, r, medium, x.origin, sun.direction, 1e30f) : vec3(1.0f);
+            now = now + metal::float2(luminance(sun.diffuse * passed), luminance(sun.specular * passed)) * f.signal_scale;
+        }
+    }
     const metal::float2 then = metal::float2(r.previous_direct[q]) * (f.signal_scale / f.previous_signal_scale);
     // Rounded to half precision, equal values may differ by a little.
     return metal::select(now - then, metal::float2(0.0f), metal::abs(now - then) <= 2e-3f * then);
@@ -229,7 +242,7 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
         const float n = now.diffuse.count_a + now.diffuse.count_b;
         if (n > 0.0f && old.diffuse.count_a > 0.0f && old.diffuse.count_b > 0.0f) {
             metal::float2 step(0.0f);
-            if ((f.flags & kFastSameLights) != 0u && f.light_count > 0u && scatters(m)) {
+            if ((f.flags & kFastSameLights) != 0u && (kSun || f.light_count > 0u) && scatters(m)) {
                 step = step_of_sample(f, r, tlas, g, nearest_tap(f, track.x, track.y, taps), s);
                 step /= metal::float2(diffuse_transmission(m, cos_o), luminance(specular_albedo(m, cos_o)));
             }
@@ -869,7 +882,7 @@ static void cover_points(u32 i, thread metal::float4& x, thread metal::float4& y
 // kLightParts-th piece of kLightPiece pixels, from number `part` on.
 static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 light, u32 k, u32 steps, u32 band,
                          u32 bands, u32 part) {
-    if ((kTextures || kCutouts) && !is_plain_light(r, r.light_items[light].instance)) return;
+    if ((kTextures || kCutouts || kSpots) && !is_plain_light(r, r.light_items[light].instance)) return;
     const float share = 1.0f / float(steps);
     const LightTriangle l = light_at(r, light, (float(k) + 0.5f) * share);
     const Vec3 v0 = light_corner(l) - f.camera.position;
@@ -1014,8 +1027,14 @@ kernel void fast_mark_lights(constant FastParams& f [[buffer(kFastBufParams)]],
 
 static Vec3 emitted(Material m, bool front) { return front ? m.emission : vec3(0.0f); }
 
+// Does a normal map turn the shading normals of this instance? Then they say nothing of where its edges are.
+static bool is_bumpy(constant FastBindings& r, u32 instance) {
+    return kNormalMaps && r.materials[r.instances[instance].material].normal_tex != kNoTexture;
+}
+
 static bool neighbours_differ(constant FastParams& f, constant FastBindings& r, metal::uint2 g, SurfacePoint s) {
-    const Vec3 normal = unpack_normal(s.shading_normal);
+    const bool bumpy = s.depth > 0.0f && is_bumpy(r, instance_of(s));
+    const Vec3 normal = unpack_normal(bumpy ? s.geometric_normal : s.shading_normal);
     const ViewAlong along = view_along(f.camera, f, metal::int2(g), unpack_normal(s.geometric_normal));
     const float place = s.depth * along.centre;
     for (int dy = -1; dy <= 1; ++dy)
@@ -1027,7 +1046,8 @@ static bool neighbours_differ(constant FastParams& f, constant FastBindings& r, 
             if (other.instance != s.instance) return true;
             if (kGlass && r.looks[u32(q.y) * f.width + u32(q.x)].glass != r.looks[g.y * f.width + g.x].glass) return true;
             if (s.depth <= 0.0f) continue;
-            if (other.shading_normal != s.shading_normal && dot(unpack_normal(other.shading_normal), normal) < 0.9f)
+            const u32 packed = bumpy ? other.geometric_normal : other.shading_normal;
+            if (packed != (bumpy ? s.geometric_normal : s.shading_normal) && dot(unpack_normal(packed), normal) < 0.9f)
                 return true;
             if (f_abs(distance_along(along, float(dx), float(dy), other.depth) - place) > 0.02f * s.depth) return true;
         }
@@ -1152,7 +1172,9 @@ static bool gather(constant FastParams& f, constant FastBindings& r, constant Fa
             const u32 index = u32(q.y) * f.width + u32(q.x);
             const SurfacePoint other = r.surfaces[index];
             if (other.instance != instance) continue;
-            const float cosine = dot(unpack_normal(other.shading_normal), s.ns);
+            const bool bumpy = is_bumpy(r, instance & ~(kSeenFromFront | kThroughGlass));
+            const float cosine = bumpy ? dot(unpack_normal(other.geometric_normal), s.ng)
+                                       : dot(unpack_normal(other.shading_normal), s.ns);
             if (cosine < 0.8f || !on_same_plane(at, s.ng, seen_position(f.camera, f, r.points, q, other), depth, 0.02f))
                 continue;
             const float ex = float(q.x) + 0.5f - x, ey = float(q.y) + 0.5f - y;
@@ -1178,7 +1200,7 @@ static Vec3 shade(constant FastParams& f, constant FastBindings& r, Tlas tlas, S
         if (!scatters(m)) break;
         const ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
         const u32 dim = depth * 4u;
-        const LightChoice c = choose_light(f, r, x, kExtraCandidates, kLightShare, path_sample(key, dim),
+        const LightPick c = choose_light(f, r, x, kExtraCandidates, kLightShare, path_sample(key, dim),
                                            path_sample(key, dim + 1u), t);
         if (c.light != kNoLight) {
             const LightTriangle l = light_at(r, c.light, t);

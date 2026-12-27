@@ -43,7 +43,7 @@ private:
     void bind(const MetalScene& scene);
 
     MetalContext& context_;
-    id<MTLLibrary> libraries_[2];  // [moving]
+    id<MTLLibrary> libraries_[2][2];  // [with normal maps, the sun or spots][moving]
     std::map<std::pair<bool, std::uint32_t>, std::vector<id<MTLComputePipelineState>>> kernels_;  // by that and the features
     std::uint32_t features_ = 0;  // of the scene
     Frame frames_[2];

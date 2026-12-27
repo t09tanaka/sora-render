@@ -137,20 +137,20 @@ class Preflight(unittest.TestCase):
 
     def test_strict_stops_what_the_fast_mode_leaves_out(self):
         image, report = self.dir / "image.png", self.dir / "report.json"
-        sunny = self.scene(sun={"direction": [0, 1, 0]})
-        refused, _ = self.run_cli("--strict", *sunny, "--mode", "fast", "--out", image, "--diagnostics-json", report, code=4)
+        coated = self.scene(materials={"coat": {"clearcoat": 1}}, instances=[{"mesh": "box", "material": "coat"}])
+        refused, _ = self.run_cli("--strict", *coated, "--mode", "fast", "--out", image, "--diagnostics-json", report, code=4)
         self.assertEqual((refused["status"], refused["problems"]), ("refused", ["dropped_features"]))
-        self.assertEqual(self.features(refused), {"sun"})
+        self.assertEqual(self.features(refused), {"layers"})
         self.assertTrue(all(d["detail"] for d in refused["dropped_features"]))
         self.assertEqual(json.loads(report.read_text()), refused)
         self.assertFalse(image.exists())
         # By default it renders, and says the same.
-        rendered, errors = self.run_cli(*sunny, "--mode", "fast", "--out", image)
+        rendered, errors = self.run_cli(*coated, "--mode", "fast", "--out", image)
         self.assertEqual(rendered["dropped_features"], refused["dropped_features"])
-        self.assertIn("leaves out sun", errors)
+        self.assertIn("leaves out layers", errors)
         self.assertTrue(image.exists())
         # Nothing is left out here.
-        for args in ((*sunny, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
+        for args in ((*coated, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
             self.assertEqual(self.run_cli("--strict", *args)[0]["dropped_features"], [])
 
     def test_every_feature_has_its_name(self):
@@ -158,7 +158,8 @@ class Preflight(unittest.TestCase):
         lit = [{"mesh": "box", "material": "lamp"}]
         moving = {"position": [0, 0, 5], "target": [0, 0, 0], "position_end": [1, 0, 5], "shutter_angle": 180}
         for expected, content, args in (
-                ("spots", {"materials": lamp, "instances": lit}, ()),
+                (None, {"materials": lamp, "instances": lit}, ()),  # spots are drawn
+                (None, {"sun": {"direction": [0, 1, 0]}}, ()),  # and so is the sun
                 ("layers", {"materials": {"lamp": {"clearcoat": 1}}, "instances": lit}, ()),
                 ("rough_glass", {"materials": {"lamp": {"transmission": 1, "transmission_roughness": 0.4}}, "instances": lit}, ()),
                 ("panes", {"materials": {"lamp": {"transmission": 1, "roughness": 0, "thin": 1}}, "instances": lit}, ()),

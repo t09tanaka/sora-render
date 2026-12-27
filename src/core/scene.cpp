@@ -620,7 +620,7 @@ std::uint32_t features(const SceneState& state) {
 }
 
 bool same_lighting(const SceneState& a, const SceneState& b) {
-    if (!(a.environment == b.environment)) return false;
+    if (!(a.environment == b.environment && a.sun == b.sun && a.spots == b.spots)) return false;
     const auto emission = [](const SceneState& s, std::size_t slot) {
         const bool drawn = slot < s.instances.size() && s.instances[slot].value && s.instances[slot].value->visible;
         return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
@@ -642,7 +642,7 @@ bool same_lighting(const SceneState& a, const SceneState& b) {
 }
 
 bool same_light_samples(const SceneState& a, const SceneState& b) {
-    if (&a != &b && a.materials != b.materials) return false;
+    if (&a != &b && !(a.materials == b.materials && a.spots == b.spots)) return false;
     const auto light = [](const SceneState& s, std::size_t slot) -> const Instance* {
         if (slot >= s.instances.size() || !s.instances[slot].value || !s.instances[slot].value->visible) return nullptr;
         const Instance& in = *s.instances[slot].value;

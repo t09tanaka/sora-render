@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "fast_shader.h"
+#include "fast_studio_shader.h"
 #include "sora/shared/filter.h"
 
 namespace sora::hal {
@@ -18,18 +19,19 @@ enum Stage { kSurfaces, kReservoirs, kPaths, kFilter, kPresent, kStageCount };
 enum Kernel {
     kGbuffer, kMarkLights, kReservoir, kPreparePaths, kTopUp, kPrepareExtra, kScatter, kScatterExtra,
     kPrepareBounce, kTrace, kBounce, kDirect, kShadow, kFinish, kCollect, kChange, kHistoryLimit, kTemporal, kVariance,
-    kWavelet, kWaveletWide, kResolve, kPrepareEdges, kEdges, kMedium, kVeil, kVeilGlass, kVeilTemporal, kVeilWavelet, kKernelCount
+    kWavelet, kWaveletWide, kResolve, kPrepareEdges, kEdges, kMedium, kVeil, kVeilGlass, kVeilTemporal, kVeilWavelet, kSun, kSunExtra, kKernelCount
 };
 constexpr const char* kKernelNames[] = {
     "gbuffer", "mark_lights", "reservoirs", "prepare_paths", "top_up", "prepare_extra", "scatter", "scatter_extra",
     "prepare_bounce", "trace", "bounce", "direct", "shadow", "finish", "collect", "change", "history_limit", "temporal",
     "variance", "wavelet", "wavelet_wide", "resolve", "prepare_edges", "edges", "medium",
-    "veil", "veil_glass", "veil_temporal", "veil_wavelet"};
+    "veil", "veil_glass", "veil_temporal", "veil_wavelet", "sun", "sun_extra"};
 static_assert(std::size(kKernelNames) == kKernelCount);
 
 // Do scenes with these features have a use for a kernel?
 constexpr std::uint32_t kVeilFeatures = kFeatureGlass | kFeatureFog;
 bool is_needed(int kernel, std::uint32_t features) {
+    if (kernel == kSun || kernel == kSunExtra) return (features & kFeatureSun) != 0;
     if (kernel == kMedium) return (features & kFeatureFog) != 0;
     if (kernel == kVeilGlass) return (features & kFeatureGlass) != 0;
     return kernel < kMedium || (features & kVeilFeatures) != 0;
@@ -198,9 +200,11 @@ void FastRenderer::prepare(bool moving, std::uint32_t features) {
     features_ = features;
     std::vector<id<MTLComputePipelineState>>& kernels_of_scene = kernels_[{moving, features}];
     if (!kernels_of_scene.empty()) return;
-    if (!libraries_[moving])
-        libraries_[moving] = context_.compile(kFastShader, MetalContext::Math::kRelaxed, moving);
-    id<MTLLibrary> library = libraries_[moving];
+    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots)) != 0;
+    if (!libraries_[studio][moving])
+        libraries_[studio][moving] =
+            context_.compile(studio ? kFastStudioShader : kFastShader, MetalContext::Math::kRelaxed, moving);
+    id<MTLLibrary> library = libraries_[studio][moving];
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
     // Side by side: on a machine that has never seen these kernels each takes a while. After that the system
@@ -364,7 +368,9 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
     f.previous_camera = history ? previous_camera_ : common.camera;
     f.environment = common.environment;
     // Leaves a factor of 1000 between the brightest light and the end of half precision.
-    const float brightest = std::max({scene.brightest_light(), max_component(common.environment), brightest_extra_});
+    // The sun gets the same room as the brightest texel of an environment map.
+    const float brightest = std::max({scene.brightest_light(), max_component(common.environment), brightest_extra_,
+                                      max_component(scene.sky.sun_radiance) / 64.0f});
     f.signal_scale = brightest > 0.0f ? 64.0f / brightest : 1.0f;
     f.previous_signal_scale = history ? previous_signal_scale_ : f.signal_scale;
     f.width = config.width;
@@ -396,6 +402,7 @@ FastParams FastRenderer::make_params(const RenderConfig& config, const MetalScen
     f.environment_tex = common.environment_tex;
     f.veil_samples = config.denoise && !history ? std::max(kFirstVeilSamples, config.spp) : kVeilSamples * config.spp;
     f.fog = scene.state()->fog;
+    f.sky = scene.sky;
     return f;
 }
 
@@ -459,10 +466,11 @@ void FastRenderer::bind(const MetalScene& scene) {
     b.veil[1] = veil_[1].gpuAddress;
     b.veil_history = look.veil_history.gpuAddress;
     b.previous_veil_history = old_look.veil_history.gpuAddress;
+    b.profiles = scene.profiles.gpuAddress;
 }
 
 // One round of samples, from their first scattered rays to the sums of their pixels.
-static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass, bool fog) {
+static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass, bool fog, bool sun) {
     gpu.set(pass);
     if (pass.at_most > 0) {
         gpu.run(kPrepareExtra);
@@ -491,6 +499,12 @@ static void encode_paths(Recorder& gpu, const FastParams& f, FastPass pass, bool
             gpu.run_queue(kDirect, offsetof(FastCounters, direct_groups));
         gpu.wait();
         if (pass.depth > single) break;
+    }
+    // The sun adds to the slots of which fast_direct() has put out some.
+    if (sun && f.max_bounces > 0u) {
+        if (pass.at_most > 0) gpu.run_queue(kSunExtra, offsetof(FastCounters, extra_groups));
+        if (pass.round == 0) gpu.run(kSun, MTLSizeMake(f.width, f.height, f.spp), MTLSizeMake(32, 16, 1));
+        gpu.wait();
     }
 }
 
@@ -529,7 +543,8 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     std::memset(counters_.contents, 0, sizeof(FastCounters));
 
     id<MTLResource> scene_buffers[] = {scene.instances,       previous_transforms_, scene.materials,   scene.lights,
-                                       scene.light_triangles, scene.light_table,    scene.light_motion, scene.textures};
+                                       scene.light_triangles, scene.light_table,    scene.light_motion, scene.textures,
+                                       scene.profiles};
     id<MTLCommandBuffer> commands = [context_.queue commandBuffer];
     const bool profile = config.profile && history;  // a first frame has too many dispatches for the timer
     timer_.begin(context_, profile ? 1000 : kStageCount);
@@ -552,6 +567,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     };
     Recorder gpu(open, kernels_.at({scene.moving(), features_}).data(), counters_, profile);
     const bool fog = (features_ & kFeatureFog) != 0, veil = (features_ & kVeilFeatures) != 0;
+    const bool sun = (features_ & kFeatureSun) != 0;
     const MTLSize screen = MTLSizeMake(config.width, config.height, 1);
     double ms[kStageCount] = {};
     // The many samples of a first frame take seconds in a scene with everything, and the system stops commands that keep
@@ -589,7 +605,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
     const bool in_pieces = rounds > 1 && features_ != 0;
     if (in_pieces) submit(kPaths);
     else gpu.stage(kPaths);
-    encode_paths(gpu, f, pass, fog);
+    encode_paths(gpu, f, pass, fog, sun);
     for (u32 round = 1; round < rounds; ++round) {
         if (in_pieces) {
             submit(kPaths);
@@ -606,7 +622,7 @@ void FastRenderer::render(const RenderConfig& config, const MetalScene& scene, P
         gpu.wait();
         gpu.run(kTopUp, screen);
         gpu.wait();
-        encode_paths(gpu, f, pass, fog);
+        encode_paths(gpu, f, pass, fog, sun);
     }
 
     if (in_pieces) submit(kFilter);
