@@ -3,12 +3,12 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with textures,
-normal maps, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
+**Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
+normal maps, bevelled edges, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
 lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
 
-- `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
+- `--mode pt`, the default: a wavefront path tracer that converges to the exact image, validated against two CPU renderers.
 - `--mode fast`: ReSTIR DI, adaptive path tracing and a spatiotemporal denoiser. With 1 sample per
   pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
@@ -53,7 +53,11 @@ compiler, pkg-config, libpng and json-c.
 ./build/sora-cli --scene-file examples/still_life.json --spp 64 --out out/still_life.png
 ./build/sora-cli --scene-file examples/sun_and_spots.json --spp 1024 --max-bounces 5 --out out/sun_and_spots.png
 
-# a glTF 2.0 file with its camera and animation; Blender scenes become one with scripts/export_blender_to_sora.py
+# scanned-style materials and bevelled edges, from images that the script paints
+python3 examples/make_workshop.py out/workshop
+./build/sora-cli --scene-file out/workshop/workshop.json --spp 512 --out out/workshop.png
+
+# a glTF 2.0 file with its camera, textures and animation; Blender scenes become one with scripts/export_blender_to_sora.py
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
 
 # a sequence in the fast mode
@@ -67,6 +71,7 @@ compiler, pkg-config, libpng and json-c.
 | `--gltf` | a `.glb` or `.gltf` file; frame `k` shows the time k / 24 s |
 | `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
+| `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
@@ -331,7 +336,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   thin panes without them, leaves out the sun and lets spots shine everywhere, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
 - Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
   spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
-- `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
+- `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets, occlusion maps and
+  `KHR_texture_transform`, and textures always repeat; it says so where it matters.
+- Bumps that are smaller than a pixel turn into roughness. With few samples that is wider than what some regular patterns
+  really do; `--texture-filter off` shows the plain image.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly. Animated files are rendered in
