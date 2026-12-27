@@ -1,0 +1,29 @@
+{
+  "camera": { "position": [0.35, 2.5, 3.9], "target": [0.05, 0.3, -0.1], "vfov_deg": 36 },
+  "environment": [0.05, 0.06, 0.08],
+  "sun": { "direction": [0.8, 0.75, -0.5], "angular_diameter_deg": 0.53, "radiance": [130000, 112000, 90000] },
+  "materials": {
+    "table": { "base_color": [0.5, 0.46, 0.42], "roughness": 0.9, "specular": 0.3 },
+    "wall": { "base_color": [0.42, 0.45, 0.5], "roughness": 0.95, "specular": 0.3 },
+    "brass": { "base_color": [0.95, 0.72, 0.36], "roughness": 0.08, "metallic": 1 },
+    "chrome": { "base_color": [0.9, 0.9, 0.92], "roughness": 0.05, "metallic": 1 },
+    "glass": { "base_color": 1, "roughness": 0, "ior": 1.5, "transmission": 1, "absorption": [3, 0.8, 0.5] },
+    "lacquer": { "base_color": [0.5, 0.03, 0.03], "roughness": 0.5, "clearcoat": 1, "clearcoat_roughness": 0.06 }
+  },
+  "meshes": {
+    "quad": { "primitive": "quad" },
+    "box": { "primitive": "box" },
+    "ball": { "primitive": "sphere" },
+    "ring": { "obj": "ring.obj" }
+  },
+  "instances": [
+    { "mesh": "quad", "material": "table", "transform": { "scale": [12, 1, 12] } },
+    { "mesh": "quad", "material": "wall",
+      "transform": { "translate": [-2, 1.5, 0], "rotate_deg": [0, 0, -90], "scale": [3, 1, 12] } },
+    { "mesh": "ring", "material": "brass", "transform": { "translate": [0.35, 0, 0.5], "scale": [0.75, 0.42, 0.75] } },
+    { "mesh": "ball", "material": "chrome", "transform": { "translate": [-0.95, 0.38, -0.45], "scale": 0.38 } },
+    { "mesh": "ball", "material": "glass", "transform": { "translate": [1.35, 0.26, -0.45], "scale": 0.26 } },
+    { "mesh": "box", "material": "lacquer",
+      "transform": { "translate": [0.25, 0.22, -0.95], "rotate_deg": [0, 24, 0], "scale": 0.44 } }
+  ]
+}

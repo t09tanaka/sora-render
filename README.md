@@ -81,6 +81,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
+| `--manifold-nee` | `off` (default) or `on`: `pt` also aims at small lamps and the sun by way of glossy surfaces, see [below](#caustics); Metal and CPU |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
@@ -118,6 +119,22 @@ python3 examples/make_night_drive.py out/night_drive.glb
 Bloom, halation, vignetting and chromatic aberration work with Metal and the CPU, not with CUDA, and change only
 the displayed image, as LUT and grain do. The lens changes what is rendered, so it shows in every output; the fast
 mode and `--export-scene-json` do not have it.
+
+### Caustics
+
+Polished metal, coats and glass throw light of the sun and of small lamps onto what is around them. Plain path tracing finds
+that light by chance and leaves bright dots that take tens of thousands of samples to fade. With `--manifold-nee on`, paths aim at it:
+
+```sh
+./build/sora-cli --scene-file examples/mirror_caustics.json --spp 256 --manifold-nee on --out out/mirror_caustics.png
+```
+
+The mean stays the same, and so does every bit of images without the option. It pays off where such light is what is noisy.
+It costs time in any scene with glossy surfaces and small lights: 1.4 times as much with a few flat ones, about
+20 times in this example, whose ring has long curved triangles. Left out are light
+that passes through glass, more than one mirror on the way, mirrors rougher than 0.2, with images or normal maps on them
+or in motion, and large lamps; those look as before. See section 2.3 of the
+[contract](docs/RENDERING_CONTRACT.md).
 
 ### Film and cinema lenses
 
@@ -333,7 +350,7 @@ Exit codes: `0` quality holds, `1` a gate failed, `2` the benchmark could not ru
 include/sora/shared/   by-value maths, one source for C++20, Metal and CUDA
 src/core/              Scene IR: handles, dirty bits, deltas, snapshots, built-in scenes
 src/hal/               backend interface, film look on the CPU
-src/hal/metal/         Metal 3: wavefront.metal (path tracer), fast_*.metal (fast mode), present.metal
+src/hal/metal/         Metal 3: wavefront.metal and manifold.metal (path tracer), fast_*.metal (fast mode), present.metal
 src/hal/cuda/          CUDA: BVH, path tracer and fast mode
 src/hal/cpu_ref/       Layer A: the path tracer with the same pipeline and headers on the CPU
 src/io/, src/cli/      PNG, QOI, .cube, shot and diagnostics JSON, frame writer, command line

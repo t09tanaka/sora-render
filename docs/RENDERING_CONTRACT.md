@@ -79,6 +79,29 @@ changes the mean of an image. A texel of the map is chosen by `sin(theta)` times
 texels around it. Bilinear interpolation reaches no farther, so the rim of a bright spot is never sampled as if it were
 dark.
 
+### 2.3 Light samples by way of mirrors
+
+Optional (`--manifold-nee on`, path tracing mode, Metal and CPU). Light that a glossy surface throws onto a rough one is
+otherwise found only by scattered rays that happen to meet the mirror in the right place, which makes bright dots.
+
+- **Which.** Mirrors are triangles, flat or with interpolated normals, that stand still while the shutter is open, of a
+  material with a GGX lobe or coat of roughness 0.2 at most, or of smooth glass, of which only the reflection counts. Not
+  those with images on anything but the emission, with holes, anisotropy or `thin`. Lights are the sun, up to 3.6 degrees
+  wide, and lamps that seen from the mirror are smaller than about 2e-3 sr. Only one mirror on the way, seen from its front.
+  All other light is found as before.
+- **Samples.** A quarter of the rough surfaces that a path meets choose a point of a light and an offset of the slope,
+  distributed like the slopes of the GGX lobe. Every point of every mirror whose half vector has the slope of its normal
+  plus that offset is a solution. A tree over boxes of points and normals leaves out most triangles. In the rest,
+  the equation is linear up to a known error, which rules parts of the triangle out or shows that a part has one solution
+  at most (Krawczyk). Flat triangles have a formula. One solution is traced, chosen by the light that it would bring.
+- **Weights.** Each solution has a known density over the directions at both ends, for smooth glass over the first one:
+  that of the light sample and of the offset, times the change of the offset along the triangle over the solid angle that
+  this covers. The power heuristic combines it with both other ways to find the same path, a scattered ray to the mirror
+  followed by a light sample or by another scattered ray. Where solutions meet (the bright edge of a caustic) the density
+  goes to zero, and the weight with it, so no sample is unbounded.
+
+The mean of an image does not change. Without the option, or in scenes with no such mirror or light, no bit does.
+
 ## 3. BRDF
 
 Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`. All are finite, and `ior > 0`.
