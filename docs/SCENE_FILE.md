@@ -1,7 +1,8 @@
 # Scene files
 
 `sora-cli --scene-file scene.json` renders a scene of your own. [examples/still_life.json](../examples/still_life.json)
-is a small one to start from, and [examples/sun_and_spots.json](../examples/sun_and_spots.json) shows the sun and spots. What the parameters mean exactly is in the
+is a small one to start from, and [examples/sun_and_spots.json](../examples/sun_and_spots.json) shows the sun and spots, and
+[examples/make_workshop.py](../examples/make_workshop.py) writes one with the maps of scanned materials and bevels. What the parameters mean exactly is in the
 [rendering contract](RENDERING_CONTRACT.md).
 
 Every key is optional unless stated otherwise, and unknown keys are errors. File names are relative to the scene file.
@@ -16,7 +17,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
 | `materials` | by name, see below |
-| `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions` |
+| `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions`; `size`, `bevel_width` |
 | `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
 
 - **motion blur** of the `camera`, `--mode pt` only: `position_end`, `target_end` and `up_end` say where it is one frame
@@ -47,6 +48,11 @@ Where a colour is expected, a single number stands for three equal ones, except 
     `open` (0.5) the share of the slit, `softness` (0) goes to 1, `angle_deg` turns them.
 - **meshes** with `positions` also need `indices`, three per triangle, and may have `normals` and `uvs`, one per
   position: `{"positions": [[0,0,0], [1,0,0], [0,1,0]], "uvs": [[0,0], [1,0], [0,1]], "indices": [0,1,2]}`.
+- **meshes** may have a `bevel_width`: their hard edges, where faces meet at more than 30 degrees, then become narrow strips
+  that start this far from the edge and catch the light like the rounded edges of real things. A millimetre or two is
+  enough for furniture, a centimetre for masonry. The width is in the units of the mesh, so a `transform` that stretches
+  the mesh stretches the strips as well. Give a `quad` or `box` its `size` (`[x, y, z]`, 1 by default) instead. Edges between
+  parts of an OBJ file that have different materials stay sharp.
 - **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four
   columns of the matrix. `transform_close` is the transform at the end of the shutter interval, for motion blur,
   whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only.

@@ -4,6 +4,7 @@
 #include <map>
 #include <stdexcept>
 
+#include "core/bevel.hpp"
 #include "core/builtin_scenes.hpp"
 #include "core/scene_builder.hpp"
 #include "io/io.hpp"
@@ -269,11 +270,17 @@ private:
 
     void read_mesh(const std::string& name, JsonObject& o) {
         std::vector<Part>& parts = meshes_[name];
+        const float bevel = o.number("bevel_width").value_or(0.0f);
+        if (!(bevel >= 0.0f)) o.fail("bevel_width", "must not be negative");
+        const auto size = o.scale("size");
         const auto obj = o.string("obj");
         const auto primitive = o.string("primitive");
         Mesh mesh{o.triples("positions"), o.triples("normals"), o.integers("indices"), o.pairs("uvs")};
         if (obj.has_value() + primitive.has_value() + !mesh.positions.empty() != 1)
             throw std::runtime_error("scene JSON: mesh \"" + name + "\" needs one of obj, primitive and positions");
+        if (size && (!primitive || !(size->x > 0.0f && size->y > 0.0f && size->z > 0.0f)))
+            o.fail("size", "must be positive and belongs to a primitive");
+        const Vec3 stretch = size.value_or(vec3(1.0f));
         if (obj) {
             ObjFile file = load_obj(resolve(*obj));
             for (ObjFile::Part& part : file.parts) {
@@ -282,17 +289,18 @@ private:
                     material = obj_material(it->second);
                 else if (!part.material.empty())
                     throw std::runtime_error(resolve(*obj) + ": unknown material " + part.material);
-                parts.push_back({builder_.mesh(std::move(part.mesh)), material});
+                parts.push_back({builder_.mesh(bevel_mesh(part.mesh, bevel)), material});
             }
             return;
         }
         if (primitive) {
-            if (*primitive == "quad") mesh = box_mapped(make_quad());
-            else if (*primitive == "box") mesh = box_mapped(make_box());
-            else if (*primitive == "sphere") mesh = make_sphere(5);
+            if (*primitive == "quad") mesh = box_mapped(make_quad(), stretch);
+            else if (*primitive == "box") mesh = box_mapped(make_box(), stretch);
+            else if (*primitive == "sphere" && !size) mesh = make_sphere(5);
+            else if (*primitive == "sphere") o.fail("size", "is for quads and boxes");
             else o.fail("primitive", "must be \"quad\", \"box\" or \"sphere\"");
         }
-        parts.push_back({builder_.mesh(std::move(mesh)), {}});
+        parts.push_back({builder_.mesh(bevel_mesh(mesh, bevel)), {}});
     }
 
     static Affine read_transform(JsonObject& o) {

@@ -94,6 +94,7 @@ add_library(sora STATIC
   src/core/lighting.cpp
   src/core/texture.cpp
   src/core/baked_texture.cpp
+  src/core/bevel.cpp
   src/core/builtin_scenes.cpp
   src/core/cinema_rain.cpp
   src/core/skinning.cpp
