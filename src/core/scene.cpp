@@ -3,6 +3,7 @@
 #include "sora/shared/rng.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 
@@ -191,10 +192,14 @@ MotionTransform still(const Affine& m) { return {m, m}; }
 
 // The negated comparisons also reject cameras that are not finite.
 void validate(const Camera& c) {
-    const Vec3 forward = c.target - c.position;
-    const float scale = length(forward) * length(c.up);
-    if (!(scale > 0.0f) || !(length(cross(forward, c.up)) > 1e-6f * scale))
-        throw std::invalid_argument("degenerate camera: position equals target, or up is parallel to the view");
+    for (const CameraPose& p : {pose_of(c), c.end.value_or(pose_of(c))}) {
+        const Vec3 forward = p.target - p.position;
+        const float scale = length(forward) * length(p.up);
+        if (!(scale > 0.0f) || !(length(cross(forward, p.up)) > 1e-6f * scale))
+            throw std::invalid_argument("degenerate camera: position equals target, or up is parallel to the view");
+    }
+    if (!(c.shutter_open >= 0.0f && c.shutter_open <= c.shutter_close && c.shutter_close <= 1.0f))
+        throw std::invalid_argument("the camera's shutter needs 0 <= shutter_open <= shutter_close <= 1");
     if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f))
         throw std::invalid_argument("the camera's vfov_deg must be between 0 and 180");
     const auto length_or_zero = [](float v) { return v >= 0.0f && std::isfinite(v); };
@@ -223,6 +228,87 @@ void validate(const Camera& c) {
             throw std::invalid_argument("the camera's barrel distortion folds over before the corners of the picture");
     }
     if (!within(c.breathing, 0.0f, 1.0f)) throw std::invalid_argument("the camera's breathing must be from 0 to 1");
+}
+
+CameraPose pose_of(const Camera& c) { return {c.position, c.target, c.up}; }
+
+namespace {
+
+// How a camera moves in the time of a whole frame.
+CameraMotion frame_motion(const Camera& c) {
+    CameraMotion m{};
+    if (!c.end || *c.end == pose_of(c)) return m;
+    m.travel = c.end->position - c.position;
+    const float distance = length(c.target - c.position), end_distance = length(c.end->target - c.end->position);
+    m.focus = end_distance - distance;
+
+    const auto axes = [](const CameraPose& p) {
+        const Vec3 forward = normalize(p.target - p.position), right = normalize(cross(forward, p.up));
+        return std::array<Vec3, 3>{right, cross(right, forward), forward};
+    };
+    // The rotation that turns the axes of one pose into those of the other, r[row][column], as a unit quaternion.
+    const auto a = axes(pose_of(c)), b = axes(*c.end);
+    double r[3][3] = {};
+    for (std::size_t k = 0; k < 3; ++k) {
+        const double from[3] = {a[k].x, a[k].y, a[k].z}, to[3] = {b[k].x, b[k].y, b[k].z};
+        for (std::size_t i = 0; i < 3; ++i)
+            for (std::size_t j = 0; j < 3; ++j) r[i][j] += to[i] * from[j];
+    }
+    double q[4];  // x, y, z, w
+    const double trace = r[0][0] + r[1][1] + r[2][2];
+    if (trace > 0.0) {
+        q[0] = r[2][1] - r[1][2];
+        q[1] = r[0][2] - r[2][0];
+        q[2] = r[1][0] - r[0][1];
+        q[3] = 1.0 + trace;
+    } else {  // more than 120 degrees: start from the largest component of the axis
+        const std::size_t i = r[0][0] >= r[1][1] && r[0][0] >= r[2][2] ? 0 : r[1][1] >= r[2][2] ? 1 : 2;
+        const std::size_t j = (i + 1) % 3, k = (i + 2) % 3;
+        q[i] = 1.0 + r[i][i] - r[j][j] - r[k][k];
+        q[j] = r[i][j] + r[j][i];
+        q[k] = r[i][k] + r[k][i];
+        q[3] = r[k][j] - r[j][k];
+    }
+    const double sign = q[3] < 0.0 ? -1.0 : 1.0;  // the shorter way round
+    const double sine = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+    const double angle = 2.0 * std::atan2(sine, sign * q[3]);
+    if (!(angle > 1e-6)) return m;  // the rounding of two equal directions
+    const double scale = sign / sine;
+    m.axis = {static_cast<float>(q[0] * scale), static_cast<float>(q[1] * scale), static_cast<float>(q[2] * scale)};
+    m.angle = static_cast<float>(angle);
+    return m;
+}
+
+}  // namespace
+
+Camera camera_at(const Camera& camera, float time) {
+    Camera c = camera;
+    c.end.reset();
+    if (!(time > 0.0f) || !camera.end || *camera.end == pose_of(camera)) return c;
+    const CameraMotion m = frame_motion(camera);
+    const Vec3 view = camera.target - camera.position;
+    const float distance = length(view);
+    c.position = camera.position + m.travel * time;
+    c.target = c.position + rotate(view * ((distance + m.focus * time) / distance), m.axis, m.angle * time);
+    c.up = rotate(camera.up, m.axis, m.angle * time);
+    return c;
+}
+
+Camera shutter_part(const Camera& camera, float from, float to) {
+    Camera c = camera;
+    c.shutter_open = f_lerp(camera.shutter_open, camera.shutter_close, from);
+    c.shutter_close = f_lerp(camera.shutter_open, camera.shutter_close, to);
+    return c;
+}
+
+CameraMotion camera_motion(const Camera& c) {
+    const float time = c.shutter_close - c.shutter_open;
+    if (!(time > 0.0f)) return {};
+    CameraMotion m = frame_motion(c);
+    m.angle *= time;
+    m.travel = m.travel * time;
+    m.focus = c.focus_distance > 0.0f ? 0.0f : m.focus * time;
+    return m;
 }
 
 LensOptics camera_optics(const Camera& c) {
@@ -495,6 +581,8 @@ bool same_world(const SceneState& a, const SceneState& b) {
 std::uint32_t features(const SceneState& state) {
     std::uint32_t bits = 0;
     if (state.fog.density > 0.0f) bits |= kFeatureFog;
+    const Camera& c = state.camera;
+    if (c.end && *c.end != pose_of(c) && c.shutter_close > c.shutter_open) bits |= kFeatureCameraMotion;
     if (state.environment_map) bits |= kFeatureEnvironmentMap;
     if (state.sun.enabled && !is_black(state.sun.radiance)) bits |= kFeatureSun;
     for (const auto& slot : state.instances) {

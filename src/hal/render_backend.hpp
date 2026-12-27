@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,8 +24,8 @@ enum class RenderMode {
 // Most samples per pixel of the fast mode. Half precision holds their number in each chain and its mean.
 inline constexpr std::uint32_t kMaxFastSpp = 1024;
 // What the fast mode knows of scene::features(). It draws scenes that have more, but as if they did not: without normal
-// maps, layers and the sun, with rough glass as smooth glass, with panes that block shadow rays and with spots that
-// shine everywhere.
+// maps, layers and the sun, with rough glass as smooth glass, with panes that block shadow rays, with spots that
+// shine everywhere and with a camera that stays where it is at shutter open.
 inline constexpr std::uint32_t kFastFeatures =
     kFeatureTextures | kFeatureCutouts | kFeatureGlass | kFeatureEnvironmentMap | kFeatureFog;
 
@@ -124,5 +125,16 @@ FrameParams make_frame_params(const RenderConfig& config, const scene::SceneStat
 // Splits the frame into batches of at most config.max_wave_rays paths.
 std::vector<WaveParams> plan_waves(const RenderConfig& config);
 double mean_luminance(std::span<const Vec3> linear);
+// Fills in what follows from the finished linear image: the displayed one and its mean luminance.
+void develop(const RenderConfig& config, const CameraBasis& camera, RenderOutput& output);
+
+// Renders a frame in which things turn or change their shape while the shutter is open. The interval is cut into up to
+// `steps` parts without gaps, each with its share of the samples and a scene of its own, and the image is the mean of all
+// samples. `part` returns what brings the session to the part [from, to] of the interval, where 0 is shutter open and 1
+// shutter close. Within a part the camera and all transforms move without steps; only points stand still.
+// The path tracing mode only, unless `steps` is 1, which is an ordinary render().
+UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+                            std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
+                            RenderOutput& output);
 
 }  // namespace sora::hal

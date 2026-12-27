@@ -70,6 +70,7 @@ endfunction()
 embed_shader(present kPresentShader strict ${shared_headers} include/sora/shared/optics.h src/hal/metal/present.metal)
 embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   include/sora/shared/lights.h
+  include/sora/shared/shutter.h
   src/hal/metal/gpu_common.metal
   src/hal/metal/wavefront.metal)
 embed_shader(fast kFastShader relaxed ${shared_headers}

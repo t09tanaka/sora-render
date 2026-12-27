@@ -47,6 +47,7 @@ SORA_CONSTANT u32 kFeatureRoughGlass = 128u;
 SORA_CONSTANT u32 kFeaturePanes = 256u;
 SORA_CONSTANT u32 kFeatureSun = 512u;
 SORA_CONSTANT u32 kFeatureSpots = 1024u;  // lamps that do not shine the same in all directions
+SORA_CONSTANT u32 kFeatureCameraMotion = 2048u;  // the camera moves while the shutter is open
 
 SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass
 

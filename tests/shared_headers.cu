@@ -7,6 +7,7 @@
 #include "sora/shared/filter.h"
 #include "sora/shared/lights.h"
 #include "sora/shared/restir.h"
+#include "sora/shared/shutter.h"
 #include "sora/shared/tonemap.h"
 
 __attribute__((device)) float use_shared_headers(sora::Material m, sora::Vec3 wo, sora::u32 i) {
@@ -24,6 +25,10 @@ __attribute__((device)) float use_cinema_headers(sora::Material m, sora::Fog fog
     const float hole = sora::hole_random(1u, i, i, sora::fog_segment(i, 0u), i, i) - sora::coverage(m, t.fy);
     return sora::fog_transmittance(fog, wo, g.wi, s.distance) * sora::phase_hg(fog.anisotropy_g, g.wi.z) * hole *
            sora::absorb(m.absorption, s.distance).x;
+}
+
+__attribute__((device)) sora::Vec3 use_shutter(sora::CameraBasis c, sora::Lens l, sora::CameraMotion m, float t) {
+    return sora::camera_at(c, m, t).forward * sora::lens_at(l, m, t).focus_distance;
 }
 
 __attribute__((device)) float use_layers(sora::Material m, sora::Vec3 wo, sora::Vec2 uv, sora::u32 i) {

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "sora/shared/lights.h"
+#include "sora/shared/shutter.h"
 
 namespace sora::scene {
 
@@ -134,6 +135,11 @@ struct Instance {
     friend bool operator==(const Instance&, const Instance&) = default;
 };
 
+struct CameraPose {
+    Vec3 position, target, up;
+    friend bool operator==(const CameraPose&, const CameraPose&) = default;
+};
+
 struct Camera {
     Vec3 position{0, 0, 5};
     Vec3 target{0, 0, 0};
@@ -153,7 +159,23 @@ struct Camera {
     float distortion_k1 = 0.0f;       // -0.3 to 0.3
     float distortion_k2 = 0.0f;       // -0.1 to 0.1
     float breathing = 0.0f;           // 0 to 1: how much focusing near narrows the view; 1 as a simple lens
+    // Motion blur. In the time of one frame the camera moves from its pose to `end`, if there is one: in a straight line
+    // and turning at a constant rate. The shutter is open from `shutter_open` to `shutter_close`, shares of that time
+    // from 0 to 1; 0 to 0.5 is the 180 degree shutter of film. The transforms of instances have their own two keys, which
+    // are those at shutter open and shutter close whatever these numbers are.
+    std::optional<CameraPose> end = {};
+    float shutter_open = 0.0f;
+    float shutter_close = 0.0f;
 };
+CameraPose pose_of(const Camera& camera);
+// The still camera `time` frames after the pose of `camera`. At time zero, or without another pose at the end, that is the
+// pose of `camera` to the bit.
+Camera camera_at(const Camera& camera, float time);
+// The same camera with the part [from, to] of its shutter interval, where 0 is shutter open and 1 shutter close.
+Camera shutter_part(const Camera& camera, float from, float to);
+// Relative to camera_at(camera, camera.shutter_open). All zero for a camera that stands still. What `breathing` makes of
+// a changing focus within the interval is left out.
+CameraMotion camera_motion(const Camera& camera);
 // Tangent of half the vertical field of view of the lens, from the focal length if there is one, and of the picture,
 // which breathing makes narrower.
 float half_height_tan(const Camera& camera);

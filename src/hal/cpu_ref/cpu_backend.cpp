@@ -119,6 +119,7 @@ public:
         if (!state_) throw std::logic_error("render() called before upload_snapshot()");
         const auto start = Clock::now();
         frame_ = make_frame_params(config, *state_, static_cast<std::uint32_t>(lights_.size()));
+        camera_motion_ = scene::camera_motion(state_->camera);
         features_ = scene::features(*state_);
         fog_ = state_->fog;
         out.stats = {};
@@ -134,28 +135,14 @@ public:
         out.stats.samples = std::uint64_t{config.width} * config.height * config.spp;
 
         const auto tone = Clock::now();
-        out.rgba8.resize(out.linear.size() * 4);
         const std::uint32_t pixels = static_cast<std::uint32_t>(out.linear.size());
         parallel_for(pixels, [&](std::uint32_t i) { out.linear[i] = out.linear[i] / static_cast<float>(config.spp); });
-        // What the lens and the film add goes to the displayed image only.
-        std::vector<Vec3> optics;
-        if (has_optics(config.look))
-            optics = apply_optics(config.look, out.linear, config.width, config.height, frame_.camera);
-        const Vec3* seen = optics.empty() ? out.linear.data() : optics.data();
-        parallel_for(pixels, [&](std::uint32_t i) {
-            const Vec3 c = apply_look(config.look, display_transform(config.look.film, seen[i], frame_.exposure_scale), config.seed,
-                                      i % config.width, i / config.width, config.height);
-            out.rgba8[i * 4 + 0] = static_cast<std::uint8_t>(quantize_unorm8(c.x));
-            out.rgba8[i * 4 + 1] = static_cast<std::uint8_t>(quantize_unorm8(c.y));
-            out.rgba8[i * 4 + 2] = static_cast<std::uint8_t>(quantize_unorm8(c.z));
-            out.rgba8[i * 4 + 3] = 255;
-        });
+        develop(config, frame_.camera, out);
         out.stats.stage_ms->tonemap = out.stats.post_ms = ms_since(tone);
         out.stats.trace_ms = ms_since(start) - out.stats.post_ms;
         out.stats.nan_count = nan_count_.exchange(0);
         out.stats.inf_count = inf_count_.exchange(0);
         out.stats.time_mismatch_count = time_mismatch_.exchange(0);
-        out.stats.mean_luminance = mean_luminance(out.linear);
         out.stats.render_ms = ms_since(start);
     }
 
@@ -250,11 +237,17 @@ private:
         bsdf_pdf_[path] = 0.0f;
         medium_[path] = kNoMedium;
         straight_[path] = kNoStraightWay;
-        Vec3 origin = frame_.camera.position;
-        Vec3 direction = distorted_direction(frame_.camera, frame_.optics, x, y, static_cast<float>(frame_.width),
+        CameraBasis camera = frame_.camera;
+        Lens lens = frame_.lens;
+        if (has(kFeatureCameraMotion)) {
+            camera = camera_at(camera, camera_motion_, time_[path]);
+            lens = lens_at(lens, camera_motion_, time_[path]);
+        }
+        Vec3 origin = camera.position;
+        Vec3 direction = distorted_direction(camera, frame_.optics, x, y, static_cast<float>(frame_.width),
                                              static_cast<float>(frame_.height));
-        if (frame_.lens.radius > 0.0f) {
-            const LensRay through = thin_lens_ray(frame_.camera, frame_.lens, frame_.optics, direction, random(w, path, kDimLens));
+        if (lens.radius > 0.0f) {
+            const LensRay through = thin_lens_ray(camera, lens, frame_.optics, direction, random(w, path, kDimLens));
             origin = through.origin;
             direction = through.direction;
         }
@@ -713,6 +706,7 @@ private:
     Bvh tlas_;
 
     FrameParams frame_{};
+    CameraMotion camera_motion_{};
     std::uint32_t features_ = 0;
     Fog fog_{};
     std::vector<float> time_;  // PathTimeSOA: the single source of truth for every ray's time

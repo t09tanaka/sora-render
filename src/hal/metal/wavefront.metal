@@ -18,6 +18,7 @@ constant bool kRoughGlass = (kFeatures & kFeatureRoughGlass) != 0;
 constant bool kPanes = (kFeatures & kFeaturePanes) != 0;
 constant bool kSun = (kFeatures & kFeatureSun) != 0;
 constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
+constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 
@@ -252,6 +253,7 @@ static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3
 
 kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant CameraMotion& motion [[buffer(kBufCameraMotion)]],
                    device float* time [[buffer(kBufTime)]],
                    device Vec3* throughput [[buffer(kBufThroughput)]],
                    device Vec3* radiance [[buffer(kBufRadiance)]],
@@ -271,13 +273,19 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     bsdf_pdf[path] = 0.0f;
     if (kGlass || kFog) medium[path] = kNoMedium;
     if (kPanes) straight[path] = kNoStraightWay;
+    CameraBasis camera = frame.camera;
+    Lens lens = frame.lens;
+    if (kCameraMotion) {
+        camera = camera_at(camera, motion, time[path]);
+        lens = lens_at(lens, motion, time[path]);
+    }
     RayItem ray;
-    ray.origin = frame.camera.position;
+    ray.origin = camera.position;
     ray.t_max = 1e30f;
-    ray.direction = distorted_direction(frame.camera, frame.optics, x, y, float(frame.width), float(frame.height));
-    if (frame.lens.radius > 0.0f) {
+    ray.direction = distorted_direction(camera, frame.optics, x, y, float(frame.width), float(frame.height));
+    if (lens.radius > 0.0f) {
         const LensRay through =
-            thin_lens_ray(frame.camera, frame.lens, frame.optics, ray.direction, path_random(frame, wave, path, kDimLens));
+            thin_lens_ray(camera, lens, frame.optics, ray.direction, path_random(frame, wave, path, kDimLens));
         ray.origin = through.origin;
         ray.direction = through.direction;
     }

@@ -80,6 +80,7 @@ SORA_CONSTANT u32 kBufStraight = 21u;  // of every path: how far it has gone str
 SORA_CONSTANT u32 kBufProfiles = 22u;  // EmissionProfile, by material
 SORA_CONSTANT u32 kBufSky = 23u;       // SkyLights
 SORA_CONSTANT u32 kBufSkyTable = 24u;  // SkyTexel
+SORA_CONSTANT u32 kBufCameraMotion = 25u;  // CameraMotion
 
 // Function constant of wavefront.metal: the kFeature* bits of the scene.
 SORA_CONSTANT u32 kConstantFeatures = 0u;
