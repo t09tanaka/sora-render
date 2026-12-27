@@ -90,8 +90,12 @@ SORA_CONSTANT u32 kBufSkyTable = 24u;  // SkyTexel
 SORA_CONSTANT u32 kBufCameraMotion = 25u;  // CameraMotion
 SORA_CONSTANT u32 kBufCones = 26u;  // of every path: RayCone, only with textures
 
-// Function constant of wavefront.metal: the kFeature* bits of the scene.
+SORA_CONSTANT u32 kBufAov = 27u;       // of every path: SurfaceAov, only when asked for
+SORA_CONSTANT u32 kBufAovFilm = 28u;   // sums of them by pixel
+
+// Function constants of wavefront.metal: the kFeature* bits of the scene, and whether SurfaceAov is wanted.
 SORA_CONSTANT u32 kConstantFeatures = 0u;
+SORA_CONSTANT u32 kConstantAov = 1u;
 
 // Display transform (present.metal).
 struct PresentParams {

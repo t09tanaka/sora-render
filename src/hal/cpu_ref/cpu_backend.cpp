@@ -159,6 +159,10 @@ public:
 
         const auto waves = plan_waves(config);
         allocate(waves.front().pixel_count * waves.front().sample_count);
+        aov_.resize(config.aov ? time_.size() : 0);
+        aov_film_.assign(config.aov ? out.linear.size() : 0, no_aov());
+        out.albedo = {};
+        out.normal = {};
         for (const WaveParams& w : waves) run_wave(w, out);
         out.stats.waves = static_cast<std::uint32_t>(waves.size());
         out.stats.samples = std::uint64_t{config.width} * config.height * config.spp;
@@ -166,6 +170,14 @@ public:
         const auto tone = Clock::now();
         const std::uint32_t pixels = static_cast<std::uint32_t>(out.linear.size());
         parallel_for(pixels, [&](std::uint32_t i) { out.linear[i] = out.linear[i] / static_cast<float>(config.spp); });
+        if (config.aov) {
+            out.albedo.resize(pixels);
+            out.normal.resize(pixels);
+            parallel_for(pixels, [&](std::uint32_t i) {
+                out.albedo[i] = aov_film_[i].albedo / static_cast<float>(config.spp);
+                out.normal[i] = aov_film_[i].normal / static_cast<float>(config.spp);
+            });
+        }
         develop(config, frame_.camera, out);
         out.stats.stage_ms->tonemap = out.stats.post_ms = ms_since(tone);
         out.stats.trace_ms = ms_since(start) - out.stats.post_ms;
@@ -248,6 +260,7 @@ private:
             timed(ms.shadow, shadows_.count, [&](std::uint32_t i) { shadow(w, depth, shadows_.items[i]); });
         }
         timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate(w, i, out.linear); });
+        if (!aov_.empty()) timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate_aov(w, i); });
     }
 
     bool has(std::uint32_t feature) const { return (features_ & feature) != 0; }
@@ -539,6 +552,7 @@ private:
         const std::uint32_t path = ray.path_id;
         Vec3 throughput = throughput_[path];
         if (hit.instance == kNoHit) {
+            if (depth == 0 && !aov_.empty()) aov_[path] = no_aov();
             radiance_[path] = radiance_[path] + throughput * sky_radiance(ray.direction, depth > 0, bsdf_pdf_[path]);
             return;
         }
@@ -580,6 +594,7 @@ private:
                 mapped_normal(normals.geometric, normals.shading, wo, tangents, n.value, material.normal_strength);
             material = with_spread(material, n.spread);
         }
+        if (depth == 0 && !aov_.empty()) aov_[path] = surface_aov(material, normals.shading);
 
         const bool sky_lit = has(kFeatureEnvironmentMap | kFeatureSun);
         if (normals.front && in.first_light != kNoLight) {
@@ -744,6 +759,22 @@ private:
         film[w.first_pixel + local_pixel] = film[w.first_pixel + local_pixel] + sum;
     }
 
+    void accumulate_aov(const WaveParams& w, std::uint32_t local_pixel) {
+        SurfaceAov sum = no_aov();
+        for (std::uint32_t s = 0; s < w.sample_count; ++s) {
+            const SurfaceAov a = aov_[local_pixel * w.sample_count + s];
+            if (!is_finite_aov(a)) {
+                nan_count_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            sum.albedo = sum.albedo + a.albedo;
+            sum.normal = sum.normal + a.normal;
+        }
+        SurfaceAov& film = aov_film_[w.first_pixel + local_pixel];
+        film.albedo = film.albedo + sum.albedo;
+        film.normal = film.normal + sum.normal;
+    }
+
     std::shared_ptr<const scene::SceneState> state_;
     std::vector<CpuMesh> meshes_;
     std::vector<Material> materials_;
@@ -768,6 +799,7 @@ private:
     std::atomic<std::uint32_t> medium_shadow_rays_{0};
     std::vector<RayCone> cones_;
     std::vector<HitItem> hits_;
+    std::vector<SurfaceAov> aov_, aov_film_;  // by path and by pixel; empty unless asked for
     Queue<RayItem> rays_[2];
     Queue<ShadowRayItem> shadows_;
     std::atomic<std::uint64_t> nan_count_{0}, inf_count_{0}, time_mismatch_{0};

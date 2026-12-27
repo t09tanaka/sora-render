@@ -6,6 +6,7 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 
 #include "hal/metal/metal_context.hpp"
 #include "hal/metal/metal_fast.hpp"
@@ -22,6 +23,7 @@ enum Stage { kRaygen, kTrace, kMedium, kShade, kShadow, kAccumulate, kPresent, k
 
 struct Pipelines {
     id<MTLComputePipelineState> raygen, prepare, intersect, medium, shade, shadow, accumulate;
+    id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
 };
 
 // Waves in one command buffer: enough to keep the GPU busy, few enough to let other programs draw in
@@ -51,7 +53,7 @@ public:
             presenter_.prepare();
             const std::uint32_t features = scene_.state() ? scene::features(*scene_.state()) : 0;
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
-            else pipelines_ = compile(scene_.moving(), features);
+            else pipelines_ = compile(scene_.moving(), features, config.aov);
         }
     }
 
@@ -70,7 +72,9 @@ public:
             }
             const WaveParams wave = plan_waves(config).front();
             sum.framebuffers += MetalContext::buffer_size(std::uint64_t{config.width} * config.height * sizeof(Vec3));
-            sum.path_state = path_bytes(wave.pixel_count * wave.sample_count, features);
+            sum.path_state = path_bytes(wave.pixel_count * wave.sample_count, features, config.aov);
+            sum.framebuffers += MetalContext::buffer_size(aov_entries(std::uint64_t{config.width} * config.height, config.aov) *
+                                                          sizeof(SurfaceAov));
             return sum;
         }
     }
@@ -86,6 +90,7 @@ public:
             else trace_paths(config, out.stats);
             if (!config.hidden) {
                 presenter_.read(config, out);
+                if (config.aov) read_aov(config, out);
                 count_invalid_pixels(out);
             }
             context_.track_memory();
@@ -105,19 +110,33 @@ private:
         }
     }
 
+    // Copies the sums of the last command buffer, which has completed, as means.
+    void read_aov(const RenderConfig& config, RenderOutput& out) const {
+        const SurfaceAov* film = static_cast<const SurfaceAov*>(aov_film_.contents);
+        const std::size_t pixels = std::size_t{config.width} * config.height;
+        out.albedo.resize(pixels);
+        out.normal.resize(pixels);
+        for (std::size_t i = 0; i < pixels; ++i) {
+            out.albedo[i] = film[i].albedo / static_cast<float>(config.spp);
+            out.normal[i] = film[i].normal / static_cast<float>(config.spp);
+        }
+    }
+
     // Kernels contain only what the scene needs, so that nobody pays for what others use.
-    const Pipelines& compile(bool moving, std::uint32_t features) {
+    const Pipelines& compile(bool moving, std::uint32_t features, bool aov) {
         features_ = features;
-        Pipelines& p = compiled_[{moving, features}];
+        aov_wanted_ = aov;
+        Pipelines& p = compiled_[{moving, features, aov}];
         if (p.accumulate) return p;
         if (!libraries_[moving])
             libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
         id<MTLLibrary> library = libraries_[moving];
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
         [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
+        [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
         p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), (features & kFeatureFog) ? make(@"medium") : nil,
-             make(@"shade"),  make(@"shadow"),  make(@"accumulate")};
+             make(@"shade"),  make(@"shadow"),  make(@"accumulate"), aov ? make(@"accumulate_aov") : nil};
         return p;
     }
 
@@ -132,8 +151,10 @@ private:
         return (features & kFeatureTextures) ? capacity : 1;
     }
 
-    // All that allocate() makes but the film. Keep the two alike.
-    static std::uint64_t path_bytes(std::uint64_t capacity, std::uint32_t features) {
+    static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
+
+    // All that allocate() makes but the films. Keep the two alike.
+    static std::uint64_t path_bytes(std::uint64_t capacity, std::uint32_t features, bool aov) {
         std::uint64_t sum = 0;
         for (const std::uint64_t bytes : {sizeof(float), sizeof(Vec3), sizeof(Vec3), sizeof(float), sizeof(RayItem),
                                           sizeof(RayItem), sizeof(HitItem), sizeof(ShadowRayItem)})
@@ -141,7 +162,8 @@ private:
         return sum + MetalContext::buffer_size(sizeof(QueueState)) +
                MetalContext::buffer_size(media(capacity, features) * sizeof(std::uint32_t)) +
                MetalContext::buffer_size(straight(capacity, features) * sizeof(float)) +
-               MetalContext::buffer_size(cones(capacity, features) * sizeof(RayCone));
+               MetalContext::buffer_size(cones(capacity, features) * sizeof(RayCone)) +
+               MetalContext::buffer_size(aov_entries(capacity, aov) * sizeof(SurfaceAov));
     }
 
     void allocate(std::uint32_t capacity, std::uint32_t pixels) {
@@ -164,6 +186,10 @@ private:
         grow(medium_, media(capacity_, features_) * sizeof(std::uint32_t));
         grow(straight_, straight(capacity_, features_) * sizeof(float));
         grow(cones_, cones(capacity_, features_) * sizeof(RayCone));
+        grow(aov_, aov_entries(capacity_, aov_wanted_) * sizeof(SurfaceAov));
+        const std::size_t aov_bytes = aov_entries(pixels, aov_wanted_) * sizeof(SurfaceAov);
+        if (!aov_film_ || aov_film_.length < aov_bytes)
+            aov_film_ = context_.buffer(aov_bytes, MTLResourceStorageModeShared);  // the host reads it
         if (pixels > film_pixels_) {
             film_ = context_.buffer(pixels * sizeof(Vec3), gpu_only);
             film_pixels_ = pixels;
@@ -248,6 +274,8 @@ private:
         [e setBytes:&camera_motion_ length:sizeof camera_motion_ atIndex:kBufCameraMotion];
         [e setBytes:&scene_.sky length:sizeof(SkyLights) atIndex:kBufSky];
         [e setBuffer:scene_.sky_table offset:0 atIndex:kBufSkyTable];
+        [e setBuffer:aov_ offset:0 atIndex:kBufAov];
+        [e setBuffer:aov_film_ offset:0 atIndex:kBufAovFilm];
         [e setThreadgroupMemoryLength:16 atIndex:0];  // two counters each, for the two queues shade() fills
         [e setThreadgroupMemoryLength:16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
@@ -286,6 +314,9 @@ private:
             dispatch_queue(next_stage(batch, kShade), p.shade, offsetof(QueueState, ray_groups));
         }
         dispatch(next_stage(batch, kAccumulate), p.accumulate, wave.pixel_count);
+        if (p.accumulate_aov) {  // of other buffers, so beside it
+            dispatch(batch.encoder, p.accumulate_aov, wave.pixel_count);
+        }
     }
 
     // Waits for the batch, if one is running, and adds its counters to the totals of the frame.
@@ -320,15 +351,17 @@ private:
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
     id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
-    std::map<std::pair<bool, std::uint32_t>, Pipelines> compiled_;  // by that and the features of the scene
+    std::map<std::tuple<bool, std::uint32_t, bool>, Pipelines> compiled_;  // by that, the features and aov
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
+    id<MTLBuffer> aov_, aov_film_;  // SurfaceAov by path and by pixel, one entry each unless asked for
     Batch batches_[2];
 
     // Of the frame being encoded.
     Pipelines pipelines_;
     std::uint32_t features_ = 0;
+    bool aov_wanted_ = false;
     FrameParams frame_{};
     CameraMotion camera_motion_{};
     WaveParams wave_{};

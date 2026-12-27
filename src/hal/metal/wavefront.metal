@@ -21,6 +21,7 @@ constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
 constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
+constant bool kAov [[function_constant(kConstantAov)]];
 
 // What kernels know about the scene.
 struct World {
@@ -405,12 +406,13 @@ struct Scattering {
 static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
                           device Vec3* radiance, device float* bsdf_pdf, device u32* media, device float* straight,
-                          device RayCone* cones, constant Fog& fog, World world, Sky sky) {
+                          device RayCone* cones, device SurfaceAov* aov, constant Fog& fog, World world, Sky sky) {
     Scattering out;
     out.continues = out.lit = false;
     const u32 path = ray.path_id;
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
+        if (kAov && stage.depth == 0) aov[path] = no_aov();
         add_radiance(radiance, path,
                      throughput * sky_radiance(world, sky, frame, ray.direction, stage.depth > 0, bsdf_pdf[path]));
         return out;
@@ -454,6 +456,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
             mapped_normal(normals.geometric, normals.shading, wo, tangents, n.value, material.normal_strength);
         material = with_spread(material, n.spread);
     }
+    if (kAov && stage.depth == 0) aov[path] = surface_aov(material, normals.shading);
 
     if (normals.front && in.first_light != kNoLight) {
         float weight = 1.0f;
@@ -613,6 +616,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device u32* media [[buffer(kBufMedium)]],
                   device float* straight [[buffer(kBufStraight)]],
                   device RayCone* cones [[buffer(kBufCones)]],
+                  device SurfaceAov* aov [[buffer(kBufAov)]],
                   device const RayItem* rays [[buffer(kBufRaysIn)]],
                   device RayItem* next_rays [[buffer(kBufRaysOut)]],
                   device const HitItem* hits [[buffer(kBufHits)]],
@@ -634,7 +638,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
         s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, cones,
-                    fog,
+                    aov, fog,
                     {instances, materials, lights, textures, profiles}, {sky, sky_table});
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
@@ -689,4 +693,31 @@ kernel void accumulate(constant WaveParams& wave [[buffer(kBufWave)]],
     film[pixel] = sum;
     if (nans > 0) atomic_fetch_add_explicit(&stats[2], nans, memory_order_relaxed);
     if (infs > 0) atomic_fetch_add_explicit(&stats[3], infs, memory_order_relaxed);
+}
+
+// The same for what a denoiser needs. Compiled only when that is asked for.
+kernel void accumulate_aov(constant WaveParams& wave [[buffer(kBufWave)]],
+                           device const SurfaceAov* paths [[buffer(kBufAov)]],
+                           device SurfaceAov* film [[buffer(kBufAovFilm)]],
+                           device atomic_uint* stats [[buffer(kBufStats)]],
+                           u32 local_pixel [[thread_position_in_grid]]) {
+    SurfaceAov sum = no_aov();
+    u32 nans = 0;
+    for (u32 s = 0; s < wave.sample_count; ++s) {
+        const SurfaceAov a = paths[local_pixel * wave.sample_count + s];
+        if (!is_finite_aov(a)) {
+            ++nans;
+            continue;
+        }
+        sum.albedo = sum.albedo + a.albedo;
+        sum.normal = sum.normal + a.normal;
+    }
+    const u32 pixel = wave.first_pixel + local_pixel;
+    if (wave.first_sample > 0) {
+        const SurfaceAov before = film[pixel];
+        sum.albedo = Vec3(before.albedo) + sum.albedo;
+        sum.normal = Vec3(before.normal) + sum.normal;
+    }
+    film[pixel] = sum;
+    if (nans > 0) atomic_fetch_add_explicit(&stats[2], nans, memory_order_relaxed);
 }

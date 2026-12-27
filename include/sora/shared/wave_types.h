@@ -139,6 +139,38 @@ SORA_HD SurfaceNormals orient_normals(Vec3 ng, Vec3 ns, Vec3 wo) {
     return r;
 }
 
+// What a denoiser is told about the first surface that a path meets, and the mean of it over the paths of a pixel.
+// Both are zero where a path meets nothing. The normal is the one that shades, in world space; a mean of several is
+// not of unit length. Glass and mirrors are not looked through: they are described by their own colour.
+struct SurfaceAov {
+    Vec3 albedo;
+    Vec3 normal;
+};
+static_assert(sizeof(SurfaceAov) == 24, "SurfaceAov layout");
+
+SORA_HD SurfaceAov no_aov() {
+    SurfaceAov a;
+    a.albedo = vec3(0.0f);
+    a.normal = vec3(0.0f);
+    return a;
+}
+
+// `material` with its textures applied; `shading` as it is used for this hit.
+SORA_HD SurfaceAov surface_aov(Material material, Vec3 shading) {
+    SurfaceAov a;
+    a.albedo = vec3(f_clamp(material.base_color.x, 0.0f, 1.0f), f_clamp(material.base_color.y, 0.0f, 1.0f),
+                    f_clamp(material.base_color.z, 0.0f, 1.0f));
+    a.normal = shading;
+    return a;
+}
+
+SORA_HD bool is_finite_aov(SurfaceAov a) {
+    const float v[6] = {a.albedo.x, a.albedo.y, a.albedo.z, a.normal.x, a.normal.y, a.normal.z};
+    for (u32 k = 0; k < 6; ++k)
+        if (is_nan_bits(v[k]) || is_inf_bits(v[k])) return false;
+    return true;
+}
+
 // Unbiased survival probability; depth counts scattering events so far.
 SORA_HD float roulette_survival(Vec3 throughput, u32 depth) {
     if (depth < kRouletteStart) return 1.0f;

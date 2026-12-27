@@ -43,6 +43,7 @@ struct RenderConfig {
     // Path tracing mode only: look textures up over what a ray stands for. False: at the points that rays hit, which is
     // what an unfiltered reference needs.
     bool texture_filter = true;
+    bool aov = false;  // path tracing mode only: also the images RenderOutput::albedo and ::normal
     std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
@@ -124,6 +125,7 @@ struct RenderOutput {
     std::uint32_t width = 0, height = 0;
     PixelArray<Vec3> linear;         // scene-referred, row 0 at the top
     PixelArray<std::uint8_t> rgba8;  // AgX, display-encoded
+    PixelArray<Vec3> albedo, normal;  // means of SurfaceAov, row 0 at the top; empty without RenderConfig::aov
     RenderStats stats;
 };
 

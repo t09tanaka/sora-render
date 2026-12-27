@@ -32,6 +32,8 @@ void validate(const RenderConfig& c) {
         if (std::uint64_t{c.width} * c.height * (std::uint64_t{c.spp} + 1) > UINT32_MAX)
             throw std::invalid_argument("too many samples in a frame of the fast mode");
     }
+    if (c.aov && c.mode != RenderMode::kPathTrace)
+        throw std::invalid_argument("albedo and normal images need the path tracing mode");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
     if (c.max_wave_rays == 0 || c.max_wave_rays > kMaxWaveRays)
         throw std::invalid_argument("max_wave_rays must be in [1, 1048576]");
@@ -187,6 +189,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
     UploadStats uploads;
     RenderStats stats;
     std::vector<Vec3> sum(std::size_t{config.width} * config.height, vec3(0.0f));
+    std::vector<Vec3> albedo(config.aov ? sum.size() : 0, vec3(0.0f)), normal(albedo);
     CameraBasis camera{};
     RenderConfig step = config;
     step.look = {};  // develop() applies it to the sum
@@ -203,11 +206,17 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
         add(stats, out.stats);
         parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
             sum[i] = sum[i] + out.linear[i] * parts[k].weight;
+            if (!config.aov) return;
+            albedo[i] = albedo[i] + out.albedo[i] * parts[k].weight;
+            normal[i] = normal[i] + out.normal[i] * parts[k].weight;
         });
         if (k + 1 == parts.size()) {
             const auto post = std::chrono::steady_clock::now();
             parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
                 out.linear[i] = sum[i] / static_cast<float>(config.spp);
+                if (!config.aov) return;
+                out.albedo[i] = albedo[i] / static_cast<float>(config.spp);
+                out.normal[i] = normal[i] / static_cast<float>(config.spp);
             });
             out.stats = std::move(stats);
             develop(config, camera, out);
