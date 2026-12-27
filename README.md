@@ -22,7 +22,7 @@ see [Known limits](#known-limits-in-v06).
 ## Build and test
 
 Requires macOS 13+ on a Metal 3 device with ray tracing, CMake 3.24+ and Xcode. There are no
-third-party dependencies.
+third-party dependencies, unless you ask for [OpenImageDenoise](#denoising-openexr-and-the-images-of-the-first-surface).
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -77,7 +77,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
-| `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode |
+| `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
 | `--max-bounces` | scattering events per path, default 8 |
@@ -177,6 +177,31 @@ A shot file may contain any subset of these keys; unknown keys are errors. `came
   "exposure_ev": 0.5, "spp": 32, "max_bounces": 8, "seed": 1, "time": 0.0
 }
 ```
+
+### Denoising, OpenEXR and the images of the first surface
+
+```sh
+# linear half-float OpenEXR with the layers albedo.R/G/B and normal.X/Y/Z
+./build/sora-cli --scene cinema_rain --spp 64 --out-exr beauty.exr --aov on
+python3 scripts/denoise_exr_blender.py beauty.exr denoised.exr   # with the OpenImageDenoise of Blender 5+
+
+# or inside sora-cli, before the tone mapping
+cmake -B build-oidn -DSORA_ENABLE_OIDN=ON -DCMAKE_PREFIX_PATH=/path/to/oidn && cmake --build build-oidn -j
+./build-oidn/sora-cli --scene cinema_rain --spp 64 --denoise oidn --out beauty.png
+```
+
+All of this is for `--mode pt`. `--out-exr` writes R, G and B without compression and needs no library; values
+above 65504 are clamped. `--out-albedo` and `--out-normal` write the two images on their own, as raw float32 or,
+with a name that ends in `.exr`, as EXR. Both are means over the samples of a pixel of what the first hit is:
+
+- albedo: the base colour with its textures. Glass and mirrors are not looked through, so what is seen in them
+  has no guide of its own.
+- normal: the shading normal in world space, turned towards the viewer. At edges the mean is shorter than 1.
+- both are zero where a ray leaves the scene. Without them asked for, images are exactly as before.
+
+`--denoise oidn` runs on the CPU with both as noisy guides, then tone-maps the result; `--out-hdr` and
+`--out-exr` get the denoised linear image. A build without `SORA_ENABLE_OIDN`, the default, or without
+an OpenImageDenoise 2 to be found, refuses the flag.
 
 ### Before rendering
 
