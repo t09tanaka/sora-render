@@ -109,5 +109,151 @@ class Shutter(unittest.TestCase):
             self.assertIn("0.001", run.stderr)
 
 
+@unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
+class Preflight(unittest.TestCase):
+    """--strict and --dry-run, and what a scene file makes of a glTF file, frame by frame."""
+    size = "--width", "48", "--height", "27", "--spp", "1"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def run_cli(self, *args, code=0, budget="4096"):
+        """The exit code is checked; returns the JSON of stdout, or None, and stderr."""
+        run = subprocess.run([CLI, *self.size, *map(str, args)], capture_output=True, text=True,
+                             env={**os.environ, "SORA_MAX_GPU_MIB": budget})
+        self.assertEqual(run.returncode, code, run.stderr)
+        return json.loads(run.stdout) if run.stdout else None, run.stderr
+
+    def scene(self, name="scene.json", **content):
+        path = self.dir / name
+        path.write_text(json.dumps({"meshes": {"box": {"primitive": "box"}}, "instances": [{"mesh": "box"}],
+                                    "environment": [0.5, 0.5, 0.5], **content}))
+        return "--scene-file", path
+
+    def features(self, report):
+        return {d["feature"] for d in report["dropped_features"]}
+
+    def test_strict_stops_what_the_fast_mode_leaves_out(self):
+        image, report = self.dir / "image.png", self.dir / "report.json"
+        sunny = self.scene(sun={"direction": [0, 1, 0]})
+        refused, _ = self.run_cli("--strict", *sunny, "--mode", "fast", "--out", image, "--diagnostics-json", report, code=4)
+        self.assertEqual((refused["status"], refused["problems"]), ("refused", ["dropped_features"]))
+        self.assertEqual(self.features(refused), {"sun"})
+        self.assertTrue(all(d["detail"] for d in refused["dropped_features"]))
+        self.assertEqual(json.loads(report.read_text()), refused)
+        self.assertFalse(image.exists())
+        # By default it renders, and says the same.
+        rendered, errors = self.run_cli(*sunny, "--mode", "fast", "--out", image)
+        self.assertEqual(rendered["dropped_features"], refused["dropped_features"])
+        self.assertIn("leaves out sun", errors)
+        self.assertTrue(image.exists())
+        # Nothing is left out here.
+        for args in ((*sunny, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
+            self.assertEqual(self.run_cli("--strict", *args)[0]["dropped_features"], [])
+
+    def test_every_feature_has_its_name(self):
+        lamp = {"lamp": {"emission": 1, "spot": {"beam_angle_deg": 30}}}
+        lit = [{"mesh": "box", "material": "lamp"}]
+        moving = {"position": [0, 0, 5], "target": [0, 0, 0], "position_end": [1, 0, 5], "shutter_angle": 180}
+        for expected, content, args in (
+                ("spots", {"materials": lamp, "instances": lit}, ()),
+                ("layers", {"materials": {"lamp": {"clearcoat": 1}}, "instances": lit}, ()),
+                ("rough_glass", {"materials": {"lamp": {"transmission": 1, "transmission_roughness": 0.4}}, "instances": lit}, ()),
+                ("panes", {"materials": {"lamp": {"transmission": 1, "roughness": 0, "thin": 1}}, "instances": lit}, ()),
+                ("motion_blur", {"camera": moving}, ()),
+                (None, {"camera": moving}, ("--shutter-angle", 0)),
+                (None, {"camera": {"shutter_angle": 180}}, ()),  # nothing moves
+                ("motion_blur", {"camera": {"shutter_angle": 180}}, ("--handheld", 1)),
+                ("lens_distortion", {}, ("--distortion", "-0.1")),
+                ("depth_of_field", {"camera": {"aperture": 0.1}}, ())):
+            with self.subTest(expected=expected, args=args):
+                report, _ = self.run_cli("--strict", *self.scene(**content), "--mode", "fast", *args, code=4 if expected else 0)
+                self.assertEqual(self.features(report), {expected} if expected else set())
+
+    def test_memory_is_known_before_it_is_taken(self):
+        report, _ = self.run_cli("--dry-run", "--scene", "cornell")
+        self.assertEqual((report["status"], report["problems"], report["warnings"]), ("dry_run", [], []))
+        memory = report["memory_estimate"]
+        self.assertTrue(memory["fits_budget"])
+        self.assertEqual(memory["budget_bytes"], 4096 << 20)
+        self.assertEqual(memory["total_bytes"], sum(v for k, v in memory.items() if k not in ("total_bytes", "budget_bytes", "fits_budget")))
+        huge = "--scene", "cornell", "--width", 3840, "--height", 2160, "--mode", "fast"
+        report, _ = self.run_cli("--dry-run", *huge)
+        self.assertEqual((report["status"], report["problems"]), ("dry_run", ["memory_budget"]))
+        self.assertIn("SORA_MAX_GPU_MIB", report["warnings"][0])
+        self.assertEqual(self.run_cli("--strict", *huge, code=4)[0]["status"], "refused")
+        self.assertEqual(self.run_cli("--strict", "--scene", "cornell", budget="8", code=4)[0]["problems"], ["memory_budget"])
+        rendered, _ = self.run_cli("--strict", "--scene", "cornell", "--frames", 2)
+        self.assertEqual((len(rendered["frames"]), rendered["dropped_features"]), (2, []))
+        self.assertLess(abs(rendered["memory_estimate"]["total_bytes"] / rendered["frames"][1]["peak_gpu_bytes"] - 1), 0.2)
+        self.assertIsNone(self.run_cli("--dry-run", "--scene", "cornell", "--backend", "cpu")[0]["memory_estimate"])
+
+    def test_the_look_of_a_scene_file(self):
+        def pixels(*args):
+            self.run_cli(*args, "--out-qoi", self.dir / "image.qoi")
+            return (self.dir / "image.qoi").read_bytes()
+        plain = self.scene("plain.json")
+        flags = "--tone-map", "film", "--film-stock", "vision_500t", "--vignette", 0.8, "--grain", 0.3
+        look = {"tone_map": "film", "film_stock": "vision_500t", "vignette": 0.8, "grain": 0.3}
+        styled = self.scene(look=look)
+        self.assertEqual(pixels(*styled), pixels(*plain, *flags))
+        self.assertNotEqual(pixels(*styled), pixels(*plain))
+        self.assertEqual(pixels(*styled, "--tone-map", "agx", "--vignette", 0, "--grain", 0), pixels(*plain))  # flags win
+        for bad in ({"grain": 2}, {"film_stock": "log"}, {"tone_map": "aces"}, {"glow": 1}, {"tone_map": "film", "film_stock": "x"}):
+            self.assertIn("look.", self.run_cli(*self.scene(look=bad), code=1)[1])
+
+    def plate(self, name="plate \"é\""):
+        """A dark plate that slides out of view within a second, and a camera that turns away from it."""
+        floats = [[-1, -1, 0, 1, -1, 0, 0, 1, 0], [0, 1], [0, 0, 0, 8, 0, 0], [0, 0, 6, 0, 0, 60]]
+        data = b"".join(struct.pack(f"<{len(f)}f", *f) for f in floats)
+        views = [{"buffer": 0, "byteOffset": 4 * sum(map(len, floats[:i])), "byteLength": 4 * len(f)} for i, f in enumerate(floats)]
+        (self.dir / "plate.gltf").write_text(json.dumps({
+            "asset": {"version": "2.0"}, "bufferViews": views,
+            "buffers": [{"byteLength": len(data), "uri": "data:;base64," + base64.b64encode(data).decode()}],
+            "accessors": [{"bufferView": i, "componentType": 5126, "count": n, "type": kind}
+                          for i, (n, kind) in enumerate(((3, "VEC3"), (2, "SCALAR"), (2, "VEC3"), (2, "VEC3")))],
+            "materials": [{"name": name, "pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, 1], "metallicFactor": 0}}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+            "cameras": [{"type": "perspective", "perspective": {"yfov": 0.6, "znear": 0.1}}],
+            "nodes": [{"mesh": 0}, {"camera": 0, "translation": [0, 0, 6]}],
+            "animations": [{"samplers": [{"input": 1, "output": 2}, {"input": 1, "output": 3}],
+                            "channels": [{"sampler": i, "target": {"node": i, "path": "translation"}} for i in (0, 1)]}]}))
+        return name
+
+    def light(self, *args):
+        out = self.dir / "image.bin"
+        report, _ = self.run_cli(*args, "--out-hdr", out)
+        self.assertEqual((report["nan_count"], report["inf_count"]), (0, 0))
+        return struct.unpack(f"<{48 * 27 * 3}f", out.read_bytes())
+
+    def test_a_gltf_file_in_a_scene_file(self):
+        name = self.plate()
+        look = {"environment": [0.25, 0.25, 0.25], "meshes": {}, "instances": []}
+        camera = {"position": [0, 0, 6], "target": [0, 0, 0], "vfov_deg": 0.6 * 180 / 3.14159265}
+        both = "--spp", 16
+        # The camera of the scene file stands still while the plate leaves; that of the glTF file moves away.
+        fixed = self.scene("fixed.json", **look, gltf="plate.gltf", camera=camera)
+        own = self.scene("own.json", **look, gltf={"path": "plate.gltf"})
+        middle = 3 * (13 * 48 + 24)
+        for scene in (fixed, own):
+            self.assertLess(self.light(*scene, *both, "--frame", 0)[middle], 0.2)
+        away = self.light(*fixed, *both, "--frame", 24)
+        self.assertTrue(all(abs(v - 0.25) < 1e-6 for v in away))
+        # A shutter that is open all the time shows the plate on its way: neither here nor gone.
+        fast = self.light(*fixed, "--spp", 64, "--frame", 2, "--shutter-angle", 360)
+        self.assertNotEqual(fast, self.light(*fixed, "--spp", 64, "--frame", 2))
+        # A change of the material holds in the last frame as in the first, and while the shutter is open.
+        glowing = self.scene("glowing.json", **look, camera={**camera, "position": [8, 0, 6], "target": [8, 0, 0]},
+                             gltf={"path": "plate.gltf", "material_overrides": {name: {"emission": [7, 0, 0]}}})
+        for args in ((), ("--shutter-angle", 180)):
+            self.assertGreater(self.light(*glowing, *both, "--frame", 24, *args)[middle], 6.9)
+        # Names from files are text, whatever is in them.
+        report, _ = self.run_cli("--dry-run", *self.scene("typo.json", gltf="plate.gltf", materials={name + "\n": {}}))
+        self.assertIn(json.dumps(name + "\n", ensure_ascii=False)[1:-5], json.dumps(report["warnings"], ensure_ascii=False))
+        self.assertIn("glTF", self.run_cli(*fixed, "--export-scene-json", self.dir / "e.json", code=1)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

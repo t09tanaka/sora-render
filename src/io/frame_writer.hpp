@@ -14,7 +14,11 @@
 namespace sora::io {
 
 class FrameWriter {
+    static constexpr std::size_t kPending = 3;
+
 public:
+    // Images that exist at once at most: those that wait or are being written, and the one that is being rendered.
+    static constexpr std::uint32_t kImages = kPending;
     // Where a frame goes; an empty path means that this kind of file is not wanted.
     struct Files {
         std::string png, qoi, hdr;
@@ -37,7 +41,6 @@ public:
     std::vector<double> finish();
 
 private:
-    static constexpr std::size_t kPending = 3;
     struct Job {
         hal::RenderOutput output;
         Files files;
