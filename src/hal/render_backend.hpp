@@ -43,6 +43,7 @@ struct RenderConfig {
     // Path tracing mode only: look textures up over what a ray stands for. False: at the points that rays hit, which is
     // what an unfiltered reference needs.
     bool texture_filter = true;
+    std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
     // Fast mode only.

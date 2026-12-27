@@ -66,7 +66,7 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.environment_tex = state.environment_map ? scene::kEnvironmentView : kNoTexture;
     // Samples share the pixel, so each stands for less of it the more there are, and the image converges to the
     // unfiltered one.
-    if (c.texture_filter) f.cone_scale = 1.0f / std::sqrt(static_cast<float>(c.spp));
+    if (c.texture_filter) f.cone_scale = 1.0f / std::sqrt(static_cast<float>(std::max(c.spp, c.image_spp)));
     f.lens = scene::camera_lens(camera);
     // The fast mode is a plain pinhole, without distortion.
     if (c.mode == RenderMode::kPathTrace) f.optics = scene::camera_optics(camera);
@@ -163,6 +163,7 @@ UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session
     CameraBasis camera{};
     RenderConfig step = config;
     step.look = {};  // develop() applies it to the sum
+    step.image_spp = config.spp;
     double render_ms = 0.0;
     for (std::uint32_t k = 0; k < steps; ++k) {
         const auto first = static_cast<std::uint32_t>(std::uint64_t{config.spp} * k / steps);
