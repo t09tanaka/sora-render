@@ -591,14 +591,15 @@ static LightPick choose_light(constant FastParams& f, constant FastBindings& r, 
 
 // One estimate of the light that a segment of length `end` scatters from lights towards its start, for fog that scatters
 // all that it takes out of a ray. As in choose_light(), one of `count` candidates is traced. Each is a point on a light
-// and one on the segment.
+// and one on the segment, and counts with all the light that it brings unless something is in the way.
 static Vec3 fog_light(constant FastParams& f, constant FastBindings& r, Tlas tlas, Vec3 origin, Vec3 direction, float end,
                       float t, u32 count, Sample2 pick, Sample2 point, float along, HoleKey key,
                       thread u32& shadow_rays) {
     const Fog fog = f.fog;
+    const float opacity = fog_opacity(fog, origin, direction, end);
     Selection s = begin_selection(pick.y);
     Vec3 value = vec3(0.0f), place = vec3(0.0f), to_light = vec3(0.0f, 1.0f, 0.0f);
-    float target = 0.0f, reached = 0.0f;
+    float target = 0.0f;
     for (u32 i = 0; i < count; ++i) {
         const LightSlot slot = light_slot((float(i) + pick.x) / float(count), f.light_count);
         const AliasEntry entry = r.light_table[slot.index];
@@ -606,14 +607,15 @@ static Vec3 fog_light(constant FastParams& f, constant FastBindings& r, Tlas tla
         const Sample2 b = sample_triangle(rotate_r2(point, i));
         const LightTriangle l = light_at(r, index, t, b.x, b.y);
         const Vec3 light = l.v0 + l.edge1 * b.x + l.edge2 * b.y;
-        const DistanceSample d = sample_equiangular(origin, direction, end, light, fraction(along + float(i) * 0.61803399f));
+        const DistanceSample d =
+            sample_fog_distance(fog, origin, direction, end, opacity, light, fraction(along + float(i) * 0.61803399f));
         if (!(d.pdf > 0.0f)) continue;
         const Vec3 p = origin + direction * d.distance, way = light - p;
         const float distance2 = dot(way, way), distance = f_sqrt(distance2);
         const float facing = -dot(l.area_normal, way) / distance;  // area times cosine
         if (!(facing > 0.0f)) continue;
         const Vec3 emission = kSpots ? shaped(r, l, index, b.x, b.y, p, t).emission : l.emission;
-        const Vec3 v = emission * (fog_density(fog, p.y) * phase_hg(fog.anisotropy_g, dot(direction, way) / distance) *
+        const Vec3 v = emission * (fog_scattering(fog, origin, direction, d.distance, p, way / distance, distance) *
                                    facing / distance2);
         const float weight = luminance(v);
         s = select(s, weight / (l.pick_pdf * d.pdf * float(count)));
@@ -622,15 +624,12 @@ static Vec3 fog_light(constant FastParams& f, constant FastBindings& r, Tlas tla
             target = weight;
             place = p;
             to_light = way;
-            reached = d.distance;
         }
     }
     if (!(target > 0.0f)) return vec3(0.0f);
     const float distance = length(to_light);
     const Vec3 wi = to_light / distance;
-    value = value * (contribution_weight(s.sum, target) * fog_transmittance(fog, origin, direction, reached) *
-                     fog_transmittance(fog, place, wi, distance));
-    if (is_black(value)) return vec3(0.0f);
+    value = value * contribution_weight(s.sum, target);
     ++shadow_rays;
     return visible(f, r, tlas, place, wi, distance, t, key) ? value : vec3(0.0f);
 }
