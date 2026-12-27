@@ -305,6 +305,16 @@ Camera shutter_part(const Camera& camera, float from, float to) {
     return c;
 }
 
+std::vector<float> fewer_cuts(std::vector<float> cuts, std::size_t parts) {
+    while (cuts.size() > parts + 1 && cuts.size() > 2) {
+        std::size_t least = 1;
+        for (std::size_t i = 2; i + 1 < cuts.size(); ++i)
+            if (cuts[i + 1] - cuts[i - 1] < cuts[least + 1] - cuts[least - 1]) least = i;
+        cuts.erase(cuts.begin() + static_cast<std::ptrdiff_t>(least));
+    }
+    return cuts;
+}
+
 CameraMotion camera_motion(const Camera& c) {
     const float time = c.shutter_close - c.shutter_open;
     if (!(time > 0.0f)) return {};
@@ -327,13 +337,14 @@ float framing_tan(const Camera& c) {
     return tan_half / (1.0f + c.breathing * focal / std::max(focus - focal, focal));
 }
 
-Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame) {
+Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame, float later) {
     if (strength == 0.0f) return camera;
     // Smooth value noise, five octaves from 0.7 Hz, each half as strong as the one below.
-    const auto noise = [frame](std::uint32_t channel) {
+    const auto noise = [frame, later](std::uint32_t channel) {
         float sum = 0.0f, amplitude = 1.0f, frequency = 0.7f / 24.0f;
         for (std::uint32_t octave = 0; octave < 5; ++octave, amplitude *= 0.5f, frequency *= 2.0f) {
-            const float x = static_cast<float>(frame) * frequency + 0.37f * static_cast<float>(octave + 1);
+            float x = static_cast<float>(frame) * frequency + 0.37f * static_cast<float>(octave + 1);
+            if (later != 0.0f) x += later * frequency;
             const auto i = static_cast<std::uint32_t>(x);
             const float t = x - static_cast<float>(i);
             const float a = unit_float(pcg3d(i, channel, octave).x), b = unit_float(pcg3d(i + 1u, channel, octave).x);

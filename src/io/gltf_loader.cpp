@@ -749,7 +749,7 @@ float turn_deg(const Affine& a, const Affine& b) {
     float angle = 0;
     for (const auto& [u, v] : {std::pair{a.c0, b.c0}, {a.c1, b.c1}, {a.c2, b.c2}}) {
         const float sine = length(cross(u, v)), cosine = dot(u, v);  // both times the lengths; zero for an axis of length zero
-        if (sine > 0) angle = std::max(angle, std::atan2(sine, cosine) * 180.0f / kPi);
+        if (sine > 0 || cosine < 0) angle = std::max(angle, std::atan2(sine, cosine) * 180.0f / kPi);
     }
     return angle;
 }
@@ -761,15 +761,23 @@ scene::MotionTransform motion(const Affine& open, const Affine& close) {
     return {open, close};
 }
 
+scene::Camera moving_camera(const GltfData& data, const Affine& open, const Affine& close) {
+    scene::Camera camera = node_camera(open, data.camera.vfov_deg);
+    if (open == close) return camera;
+    camera.end = scene::pose_of(node_camera(close, data.camera.vfov_deg));
+    camera.shutter_close = 1.0f;
+    return camera;
+}
+
 // The changes that bring the scene to the interval from `open_sec` to `close_sec`.
 scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
     scene::SceneDelta delta;
     const bool open_shutter = close_sec > open_sec;
-    const std::vector<Affine> world_open = anim::evaluate_pose(data.skeleton, open_sec);
+    const float middle = open_shutter ? 0.5f * (open_sec + close_sec) : open_sec;
+    const std::vector<Affine> world_open = anim::evaluate_pose(data.skeleton, open_sec, middle);
     const std::vector<Affine> world_close =
-        open_shutter ? anim::evaluate_pose(data.skeleton, close_sec) : world_open;
-    const std::vector<Affine> world =
-        open_shutter ? anim::evaluate_pose(data.skeleton, 0.5f * (open_sec + close_sec)) : world_open;
+        open_shutter ? anim::evaluate_pose(data.skeleton, close_sec, middle) : world_open;
+    const std::vector<Affine> world = open_shutter ? anim::evaluate_pose(data.skeleton, middle) : world_open;
     for (const GltfSkinned& s : data.skinned) {
         if (!s.animated) continue;
         anim::SkinnedPoints points = anim::skin_points(s.mesh, s.skin, data.skeleton, world);
@@ -784,9 +792,92 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
         if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m.open)], i.material, m, true});
         else delta.set_transform(i.handle, m);
     }
-    if (data.camera_animated) delta.set_camera(node_camera(world_open[*data.camera_node], data.camera.vfov_deg));
+    if (data.camera_animated)
+        delta.set_camera(moving_camera(data, world_open[*data.camera_node], world_close[*data.camera_node]));
     return delta;
 }
+
+// The times between `open_sec` and `close_sec` at which a channel has a key, or only those at which one jumps.
+std::vector<float> keys_between(const anim::Skeleton& skeleton, float open_sec, float close_sec, bool jumps_only) {
+    std::vector<float> times;
+    for (const anim::AnimationChannel& c : skeleton.channels) {
+        const bool step = c.interpolation == anim::Interpolation::Step;
+        if (jumps_only && !step) continue;
+        const std::size_t size = c.path == anim::Path::Rotation ? 4 : 3;
+        for (auto it = std::upper_bound(c.times.begin(), c.times.end(), open_sec); it != c.times.end() && *it < close_sec; ++it) {
+            const auto key = static_cast<std::size_t>(it - c.times.begin()) * size;
+            if (step && (key == 0 || std::equal(&c.values[key], &c.values[key] + size, &c.values[key - size]))) continue;
+            times.push_back(*it);
+        }
+    }
+    std::sort(times.begin(), times.end());
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    return times;
+}
+
+// A stretch of the shutter interval in which nothing jumps, and how many parts it needs. That may be a fraction.
+struct Stretch {
+    float open, close;
+    double parts;
+    bool jump;  // something jumps where it begins
+};
+
+std::vector<Stretch> stretches(const GltfData& data, float open_sec, float close_sec, std::uint32_t skin_steps) {
+    // A little below the limit, because the speed changes within a stretch as well.
+    constexpr double kTurn = 0.98 * kMaxTurnDeg;
+    constexpr double kFineTurn = 0.2 * kMaxTurnDeg;
+    constexpr int kStretches = 16, kMostHalvings = 8;
+    std::vector<Stretch> list;
+    bool deforms = false;
+    // Turns add up over short stretches, so that a whole revolution is not taken for standing still.
+    const auto measure = [&](auto&& self, float from, float to, float middle, const std::vector<Affine>& a,
+                             const std::vector<Affine>& b, bool jump, int halvings) -> void {
+        float turn = 0.0f;
+        for (const GltfNodeInstance& i : data.moving) turn = std::max(turn, turn_deg(a[i.node], b[i.node]));
+        const float half = 0.5f * (from + to);
+        if (static_cast<double>(turn) > kFineTurn && halvings > 0 && from < half && half < to) {
+            const std::vector<Affine> now = anim::evaluate_pose(data.skeleton, half, middle);
+            self(self, from, half, middle, a, now, jump, halvings - 1);
+            self(self, half, to, middle, now, b, false, halvings - 1);
+            return;
+        }
+        for (const GltfSkinned& s : data.skinned)
+            deforms = deforms || (s.animated && std::any_of(s.skin.joints.begin(), s.skin.joints.end(),
+                                                            [&](std::uint32_t j) { return !(a[j] == b[j]); }));
+        list.push_back({from, to, static_cast<double>(turn) / kTurn, jump});
+    };
+    const float least = 1e-4f * (close_sec - open_sec);  // a jump this near to an end is one of rounding
+    std::vector<float> jumps = keys_between(data.skeleton, open_sec + least, close_sec - least, true);
+    jumps.push_back(close_sec);
+    float begin = open_sec;
+    for (const float end : jumps) {
+        const float middle = 0.5f * (begin + end);
+        std::vector<float> edges = keys_between(data.skeleton, begin, end, false);
+        for (int k = 1; k < kStretches; ++k)
+            if (const float t = f_lerp(open_sec, close_sec, static_cast<float>(k) / kStretches); t > begin && t < end)
+                edges.push_back(t);
+        edges.push_back(end);
+        std::sort(edges.begin(), edges.end());
+        float from = begin;
+        std::vector<Affine> before = anim::evaluate_pose(data.skeleton, from, middle);
+        for (const float to : edges) {
+            if (!(to > from)) continue;
+            std::vector<Affine> now = anim::evaluate_pose(data.skeleton, to, middle);
+            measure(measure, from, to, middle, before, now, from == begin && begin > open_sec, kMostHalvings);
+            before = std::move(now);
+            from = to;
+        }
+        begin = end;
+    }
+    if (deforms)
+        for (Stretch& s : list)
+            s.parts = std::max(s.parts, static_cast<double>(skin_steps) * static_cast<double>(s.close - s.open) /
+                                            static_cast<double>(close_sec - open_sec));
+    return list;
+}
+
+// Parts for a need that is a sum of many fractions.
+std::uint32_t whole_parts(double need) { return static_cast<std::uint32_t>(std::max(std::ceil(need - 1e-3), 1.0)); }
 
 }  // namespace
 
@@ -800,26 +891,57 @@ scene::SceneDelta GltfScene::evaluate_between(float open_sec, float close_sec) c
     return pose(*data, open_sec, close_sec);
 }
 
+scene::Camera GltfScene::camera_between(float open_sec, float close_sec) const {
+    if (!data->camera_animated || !(close_sec > open_sec)) return camera_at(open_sec);
+    const float middle = 0.5f * (open_sec + close_sec);
+    return moving_camera(*data, anim::evaluate_pose(data->skeleton, open_sec, middle)[*data->camera_node],
+                         anim::evaluate_pose(data->skeleton, close_sec, middle)[*data->camera_node]);
+}
+
+std::vector<float> GltfScene::shutter_cuts(float open_sec, float close_sec, std::uint32_t skin_steps) const {
+    if (!(close_sec > open_sec)) return {0.0f, 1.0f};
+    const std::vector<Stretch> list = stretches(*data, open_sec, close_sec, skin_steps);
+    // From one jump to the next, the need adds up and is divided evenly.
+    struct Run {
+        std::size_t first, last;
+        double parts;
+    };
+    std::vector<Run> runs;
+    double total = 0.0;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (i == 0 || list[i].jump) runs.push_back({i, i, 0.0});
+        runs.back().last = i;
+        runs.back().parts += list[i].parts;
+        total += list[i].parts;
+    }
+    // Rounding up adds less than one part to every run.
+    const double room = std::max(static_cast<double>(kMaxShutterSteps) - static_cast<double>(runs.size()), 0.0);
+    const double scale = total > room ? room / total : 1.0;
+    const auto share = [&](float t) { return (t - open_sec) / (close_sec - open_sec); };
+    std::vector<float> cuts = {0.0f};
+    for (const Run& run : runs) {
+        const std::uint32_t count = whole_parts(run.parts * scale);
+        const double each = run.parts / count;
+        double sum = 0.0;
+        std::uint32_t k = 1;
+        for (std::size_t i = run.first; i <= run.last; ++i) {
+            const Stretch& s = list[i];
+            for (; k < count && sum + s.parts >= each * k; ++k)
+                cuts.push_back(share(f_lerp(s.open, s.close, static_cast<float>((each * k - sum) / s.parts))));
+            sum += s.parts;
+        }
+        cuts.push_back(share(list[run.last].close));
+    }
+    cuts.back() = 1.0f;
+    return scene::fewer_cuts(std::move(cuts), kMaxShutterSteps);
+}
+
 std::uint32_t GltfScene::shutter_steps(float open_sec, float close_sec, std::uint32_t skin_steps) const {
     if (!(close_sec > open_sec)) return 1;
-    // Turns add up over short stretches, so that a whole revolution is not taken for standing still.
-    constexpr int kStretches = 16;
-    std::vector<float> turn(data->moving.size(), 0.0f);
-    bool deforms = false;
-    std::vector<Affine> before = anim::evaluate_pose(data->skeleton, open_sec);
-    for (int k = 1; k <= kStretches; ++k) {
-        const float share = static_cast<float>(k) / kStretches;
-        std::vector<Affine> now = anim::evaluate_pose(data->skeleton, f_lerp(open_sec, close_sec, share));
-        for (std::size_t i = 0; i < turn.size(); ++i)
-            turn[i] += turn_deg(before[data->moving[i].node], now[data->moving[i].node]);
-        for (const GltfSkinned& s : data->skinned)
-            deforms = deforms || (s.animated && std::any_of(s.skin.joints.begin(), s.skin.joints.end(),
-                                                            [&](std::uint32_t j) { return !(before[j] == now[j]); }));
-        before = std::move(now);
-    }
-    const float most = turn.empty() ? 0.0f : *std::max_element(turn.begin(), turn.end());
-    const float rigid = std::min(std::ceil(most / kMaxTurnDeg), static_cast<float>(kMaxShutterSteps));
-    return std::clamp(std::max(static_cast<std::uint32_t>(rigid), deforms ? skin_steps : 1u), 1u, kMaxShutterSteps);
+    double most = 0.0;
+    for (const Stretch& s : stretches(*data, open_sec, close_sec, skin_steps))
+        most = std::max(most, s.parts * static_cast<double>(close_sec - open_sec) / static_cast<double>(s.close - s.open));
+    return std::min(whole_parts(std::min(most, 1e6)), kMaxShutterSteps);
 }
 
 GltfScene load_gltf(const std::string& path) {

@@ -413,6 +413,20 @@ int run(Options o) {
         throw std::invalid_argument("shutter_steps must be from 1 to 64");
     const sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
+    // The camera during frame k: from its pose at that frame to the one at the next.
+    const auto camera_in_frame = [&base, handheld](std::uint32_t k, bool tracked) {
+        const auto at = [&](std::uint32_t frame) {
+            sora::scene::Camera camera = tracked ? sora::scene::track_camera(base, frame) : base;
+            if (frame > k && !tracked && base.end)
+                camera.position = base.end->position, camera.target = base.end->target, camera.up = base.end->up;
+            return sora::scene::handheld_camera(camera, handheld, frame);
+        };
+        sora::scene::Camera camera = at(k);
+        camera.end.reset();
+        if (camera.shutter_close > 0.0f) camera.end = sora::scene::pose_of(at(k + 1));
+        return camera;
+    };
+
     if (!o.export_scene.empty()) {
         if (sora::scene::camera_lens(base).radius > 0.0f)
             throw std::invalid_argument("--export-scene-json has no thin lens");
@@ -421,10 +435,12 @@ int run(Options o) {
         if (base.shutter_close > base.shutter_open) throw std::invalid_argument("--export-scene-json has no motion blur");
         std::vector<sora::scene::Camera> cameras;
         for (std::uint32_t k = 0; k < sora::scene::kTrackFrames; ++k)
-            cameras.push_back(sora::scene::handheld_camera(sora::scene::track_camera(base, k), handheld, k));
-        // Export the state at the shot time without disturbing the session that renders.
+            cameras.push_back(sora::scene::camera_at(camera_in_frame(k, true), base.shutter_open));
+        // Export the state at the shot time without disturbing the session that renders. What was asked for decides
+        // about its shutter, not the file.
         auto exported = make_scene();
-        const auto snapshot = exported.session.commit(exported.evaluate(shot.time.value_or(0.0f)));
+        exported.session.commit(exported.evaluate(shot.time.value_or(0.0f)));
+        const auto snapshot = exported.session.commit(sora::scene::SceneDelta().set_camera(base));
         sora::io::write_text(o.export_scene, sora::io::scene_json(scene_name, *snapshot.state, o.config, cameras));
         if (o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.diagnostics.empty()) return 0;
     }
@@ -474,31 +490,38 @@ int run(Options o) {
 
         const auto frame_start = Clock::now();
         const float time = shot.time.value_or(static_cast<float>(k / kGltfFps));
-        // The camera of this frame, and of the next one, `later` seconds after it.
-        const auto camera_of = [&](std::uint32_t frame, float later) {
-            sora::scene::Camera camera = gltf      ? with_shot(gltf->camera_at(time + later))
-                                         : tracked ? sora::scene::track_camera(base, frame)
-                                                   : base;
-            if (frame > k && !gltf && !tracked && base.end)
-                camera.position = base.end->position, camera.target = base.end->target, camera.up = base.end->up;
-            return sora::scene::handheld_camera(camera, handheld, frame);
-        };
         constexpr auto kFrameSeconds = static_cast<float>(1.0 / kGltfFps);
-        sora::scene::Camera camera = camera_of(k, 0.0f);
-        const bool shutter = camera.shutter_close > camera.shutter_open;
-        camera.end.reset();
-        if (shutter) camera.end = sora::scene::pose_of(camera_of(k + 1, kFrameSeconds));
-        const auto seconds = [&](const sora::scene::Camera& c) {
-            return std::pair{time + c.shutter_open * kFrameSeconds, time + c.shutter_close * kFrameSeconds};
+        const sora::scene::Camera camera = camera_in_frame(k, tracked);
+        // A file knows where its camera is at any time, so it is asked for the very interval, not for whole frames.
+        const auto file_camera = [&](float open_sec, float close_sec) {
+            const sora::scene::Camera own = gltf->camera_between(open_sec, close_sec);
+            const auto at = [&](const sora::scene::CameraPose& pose, float sec) {
+                sora::scene::Camera c = own;
+                c.end.reset();
+                c.position = pose.position, c.target = pose.target, c.up = pose.up;
+                return sora::scene::handheld_camera(with_shot(c), handheld, k, (sec - time) / kFrameSeconds);
+            };
+            sora::scene::Camera part = at(sora::scene::pose_of(own), open_sec);
+            part.end = sora::scene::pose_of(at(own.end.value_or(sora::scene::pose_of(own)), close_sec));
+            part.shutter_open = 0.0f;
+            part.shutter_close = close_sec > open_sec ? 1.0f : 0.0f;
+            return part;
         };
-        const std::uint32_t steps =
-            gltf && shutter ? gltf->shutter_steps(seconds(camera).first, seconds(camera).second, shutter_steps) : 1;
+        const auto seconds = [&](float share) {
+            return time + sora::f_lerp(base.shutter_open, base.shutter_close, share) * kFrameSeconds;
+        };
+        const std::vector<float> cuts = gltf && base.shutter_close > base.shutter_open
+                                            ? gltf->shutter_cuts(seconds(0.0f), seconds(1.0f), shutter_steps)
+                                            : std::vector<float>{0.0f, 1.0f};
         info.frame_upload = sora::hal::render_in_steps(
-            *backend, program.session, info.config, steps,
+            *backend, program.session, info.config, cuts,
             [&](float from, float to) {
-                const sora::scene::Camera part = sora::scene::shutter_part(camera, from, to);
-                if (gltf) delta = gltf->evaluate_between(seconds(part).first, seconds(part).second);
-                delta.set_camera(part);
+                if (gltf) {
+                    delta = gltf->evaluate_between(seconds(from), seconds(to));
+                    delta.set_camera(file_camera(seconds(from), seconds(to)));
+                } else {
+                    delta.set_camera(sora::scene::shutter_part(camera, from, to));
+                }
                 return std::exchange(delta, {});
             },
             output);

@@ -178,6 +178,8 @@ CameraPose pose_of(const Camera& camera);
 Camera camera_at(const Camera& camera, float time);
 // The same camera with the part [from, to] of its shutter interval, where 0 is shutter open and 1 shutter close.
 Camera shutter_part(const Camera& camera, float from, float to);
+// The same ascending cuts with at most `parts` parts between them: the shortest ones are joined with a neighbour.
+std::vector<float> fewer_cuts(std::vector<float> cuts, std::size_t parts);
 // Relative to camera_at(camera, camera.shutter_open). All zero for a camera that stands still. What `breathing` makes of
 // a changing focus within the interval is left out.
 CameraMotion camera_motion(const Camera& camera);
@@ -188,8 +190,8 @@ float framing_tan(const Camera& camera);
 LensOptics camera_optics(const Camera& camera);
 // The camera in an operator's hand at frame `frame` of 24 per second: pan, tilt and roll by low-frequency noise
 // with a 1/f spectrum, up to half a degree (roll a quarter) at strength 1, from 0 to 4. The same for the same
-// frame; strength 0 returns the camera as it is.
-Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame);
+// frame; strength 0 returns the camera as it is. `later` is added to the frame, for times in between.
+Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame, float later = 0.0f);
 // Throws std::invalid_argument for a camera that has no image. Every backend gets its camera from camera_basis(), which
 // checks it too.
 void validate(const Camera& camera);

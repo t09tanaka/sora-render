@@ -55,6 +55,9 @@ struct Skeleton {
 void validate(const Skeleton& skeleton);
 // World matrix of every joint at `time_sec`. Times outside a channel's keys hold the first or last one.
 std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec);
+// The same, but Step channels show what they hold at `step_sec`. They jump instead of moving, so both ends of a motion
+// have to agree about them.
+std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec, float step_sec);
 
 struct SkinMesh {
     std::vector<Vec3> rest_positions;

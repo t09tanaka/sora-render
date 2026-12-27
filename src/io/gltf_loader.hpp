@@ -56,11 +56,17 @@ struct GltfScene {
     scene::Camera camera_at(float time_sec) const;
     // Like evaluate(), for a shutter that is open from `open_sec` to `close_sec`: rigid parts move from one pose to the
     // other, skinned points stand still at the time in the middle. Equal times are evaluate() at that time.
-    // The camera is the one at `open_sec`.
+    // The camera is camera_between(). What jumps at a key (STEP) stands still where it is in the middle, so an interval
+    // must not reach across such a key if both sides of it are to be seen: see shutter_cuts().
     scene::SceneDelta evaluate_between(float open_sec, float close_sec) const;
-    // Into how many parts to cut that interval, see render_in_steps(): `skin_steps` if skinned points move in it, and at
-    // least enough for a part to turn nothing by more than kMaxTurnDeg, but never more than kMaxShutterSteps. A matrix
-    // that is interpolated over a larger angle visibly shrinks things on the way.
+    // The camera at `open_sec`, on its way to where it is at `close_sec` with a shutter that is open from 0 to 1.
+    scene::Camera camera_between(float open_sec, float close_sec) const;
+    // Where to cut that interval, for render_in_steps(): ascending shares of it, from 0 to 1. There is a cut at every
+    // key at which something jumps. In between nothing turns by more than kMaxTurnDeg within a part, however unevenly it
+    // turns, and skinned points that move have at least `skin_steps` parts in all. A matrix that is interpolated over a
+    // larger angle visibly shrinks things on the way. Never more than kMaxShutterSteps parts, whatever that takes.
+    std::vector<float> shutter_cuts(float open_sec, float close_sec, std::uint32_t skin_steps) const;
+    // The number of parts of equal length that keep the same limits, jumps aside. With uneven motion that is more.
     std::uint32_t shutter_steps(float open_sec, float close_sec, std::uint32_t skin_steps) const;
 };
 

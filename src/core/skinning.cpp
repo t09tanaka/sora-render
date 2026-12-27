@@ -111,11 +111,15 @@ void validate(const Skeleton& skeleton) {
 }
 
 std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec) {
+    return evaluate_pose(skeleton, time_sec, time_sec);
+}
+
+std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec, float step_sec) {
     const std::size_t count = skeleton.joints.size();
     std::vector<Trs> local(count);
     for (std::size_t i = 0; i < count; ++i) local[i] = skeleton.joints[i].rest;
     for (const AnimationChannel& c : skeleton.channels) {
-        const std::array<float, 4> v = sample(c, time_sec);
+        const std::array<float, 4> v = sample(c, c.interpolation == Interpolation::Step ? step_sec : time_sec);
         Trs& trs = local[c.joint];
         if (c.path == Path::Translation) trs.translation = vec3(v[0], v[1], v[2]);
         else if (c.path == Path::Scale) trs.scale = vec3(v[0], v[1], v[2]);

@@ -143,14 +143,17 @@ void add(RenderStats& sum, const RenderStats& s) {
     sum.time_mismatch_count += s.time_mismatch_count;
 }
 
-}  // namespace
+// A part of the shutter interval. `weight` is what its mean counts for; all of them add up to the samples of the frame.
+struct Part {
+    float from, to;
+    std::uint32_t samples;
+    float weight;
+};
 
-UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
-                            std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
-                            RenderOutput& out) {
-    validate(config);
-    steps = std::clamp(steps, 1u, config.spp);
-    if (steps == 1) {
+UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+                         const std::vector<Part>& parts,
+                         const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out) {
+    if (parts.size() == 1) {
         const UploadStats upload = backend.upload_snapshot(session.commit(part(0.0f, 1.0f)));
         backend.render(config, out);
         return upload;
@@ -165,23 +168,19 @@ UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session
     step.look = {};  // develop() applies it to the sum
     step.image_spp = config.spp;
     double render_ms = 0.0;
-    for (std::uint32_t k = 0; k < steps; ++k) {
-        const auto first = static_cast<std::uint32_t>(std::uint64_t{config.spp} * k / steps);
-        const auto last = static_cast<std::uint32_t>(std::uint64_t{config.spp} * (k + 1) / steps);
-        // The time that a part covers is in proportion to its samples, so that all of them count the same.
-        const auto share = [&](std::uint32_t s) { return static_cast<float>(s) / static_cast<float>(config.spp); };
-        const scene::Snapshot snapshot = session.commit(part(share(first), share(last)));
+    for (std::uint32_t k = 0; k < parts.size(); ++k) {
+        const scene::Snapshot snapshot = session.commit(part(parts[k].from, parts[k].to));
         add(uploads, backend.upload_snapshot(snapshot));
         const auto start = std::chrono::steady_clock::now();
         if (k == 0) camera = make_frame_params(config, *snapshot.state, 0).camera;
-        step.spp = last - first;
+        step.spp = parts[k].samples;
         step.seed = config.seed + k * 0x9e3779b9u;  // far away from the seeds of the frames before and after
         backend.render(step, out);
         add(stats, out.stats);
         parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
-            sum[i] = sum[i] + out.linear[i] * static_cast<float>(step.spp);
+            sum[i] = sum[i] + out.linear[i] * parts[k].weight;
         });
-        if (k + 1 == steps) {
+        if (k + 1 == parts.size()) {
             const auto post = std::chrono::steady_clock::now();
             parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
                 out.linear[i] = sum[i] / static_cast<float>(config.spp);
@@ -194,6 +193,55 @@ UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session
     }
     out.stats.render_ms = render_ms;
     return uploads;
+}
+
+}  // namespace
+
+UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+                            std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
+                            RenderOutput& out) {
+    validate(config);
+    steps = std::clamp(steps, 1u, config.spp);
+    // The time that a part covers is in proportion to its samples, so that all of them count the same.
+    const auto edge = [&](std::uint32_t k) { return static_cast<std::uint32_t>(std::uint64_t{config.spp} * k / steps); };
+    const auto share = [&](std::uint32_t s) { return static_cast<float>(s) / static_cast<float>(config.spp); };
+    std::vector<Part> parts;
+    for (std::uint32_t k = 0; k < steps; ++k) {
+        const std::uint32_t first = edge(k), last = edge(k + 1);
+        parts.push_back({share(first), share(last), last - first, static_cast<float>(last - first)});
+    }
+    return render_parts(backend, session, config, parts, part, out);
+}
+
+UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+                            const std::vector<float>& cuts,
+                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out) {
+    validate(config);
+    if (cuts.size() < 2 || cuts.front() != 0.0f || cuts.back() != 1.0f ||
+        std::adjacent_find(cuts.begin(), cuts.end(), [](float a, float b) { return !(a < b); }) != cuts.end())
+        throw std::invalid_argument("the parts of a frame need ascending cuts from 0 to 1");
+    const std::vector<float> edges = scene::fewer_cuts(cuts, config.spp);
+    std::vector<Part> parts;
+    std::uint32_t left = config.spp;
+    for (std::size_t k = 0; k + 1 < edges.size(); ++k) {
+        const float weight = (edges[k + 1] - edges[k]) * static_cast<float>(config.spp);
+        const auto samples = std::max(static_cast<std::uint32_t>(weight), 1u);
+        parts.push_back({edges[k], edges[k + 1], samples, weight});
+    }
+    // What rounding has left over goes to the parts in which a sample stands for the most, and is taken from the others.
+    for (const Part& p : parts) left -= std::min(left, p.samples);
+    const auto load = [](const Part& a, const Part& b) {
+        return a.weight / static_cast<float>(a.samples) < b.weight / static_cast<float>(b.samples);
+    };
+    for (; left > 0; --left) ++std::max_element(parts.begin(), parts.end(), load)->samples;
+    std::uint64_t total = 0;
+    for (const Part& p : parts) total += p.samples;
+    for (; total > config.spp; --total) {
+        // The least harm is done where a sample stands for the least once one is gone.
+        const auto after = [](const Part& p) { return p.samples > 1 ? p.weight / static_cast<float>(p.samples - 1) : INFINITY; };
+        --std::min_element(parts.begin(), parts.end(), [&](const Part& a, const Part& b) { return after(a) < after(b); })->samples;
+    }
+    return render_parts(backend, session, config, parts, part, out);
 }
 
 }  // namespace sora::hal

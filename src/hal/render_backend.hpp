@@ -141,5 +141,10 @@ void develop(const RenderConfig& config, const CameraBasis& camera, RenderOutput
 UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
                             std::uint32_t steps, const std::function<scene::SceneDelta(float from, float to)>& part,
                             RenderOutput& output);
+// The same with parts of any length: `cuts` are the ascending times from 0 to 1 at which they begin and end. Every part
+// gets at least one sample, and its mean counts by its length. With fewer samples than parts, the shortest are joined.
+UploadStats render_in_steps(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+                            const std::vector<float>& cuts,
+                            const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& output);
 
 }  // namespace sora::hal

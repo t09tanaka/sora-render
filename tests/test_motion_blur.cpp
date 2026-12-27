@@ -349,6 +349,184 @@ void animated_files() {
     }
 }
 
+// A plate at the origin that one node animation moves, before a camera that another one moves. Without a lamp the
+// environment lights it.
+std::vector<std::uint8_t> plate(const std::string& path, const std::string& interpolation, const std::vector<float>& times,
+                                const std::vector<float>& values, int node = 0, bool shines = false) {
+    test::arm::Glb g;
+    const int points = g.add(std::vector<float>{-1, -0.2f, 0, 1, -0.2f, 0, 1, 0.2f, 0, -1, 0.2f, 0}, 5126, "VEC3", 3);
+    const int index = g.add(std::vector<std::uint16_t>{0, 1, 2, 0, 2, 3}, 5123, "SCALAR", 1);
+    const int keys = g.add(times, 5126, "SCALAR", 1);
+    const bool turns = path == "rotation";
+    const int poses = g.add(values, 5126, turns ? "VEC4" : "VEC3", turns ? 4 : 3);
+    const auto n = [](int v) { return std::to_string(v); };
+    return g.finish("\"nodes\":[{\"mesh\":0},{\"camera\":0,\"translation\":[0,0,5]}],"
+                    "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":0.6,\"znear\":0.1}}],"
+                    "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.05,0.05,0.05,1],\"metallicFactor\":0}" +
+                    std::string(shines ? ",\"emissiveFactor\":[1,1,1]" : "") + "}],"
+                    "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":" + n(points) + "},\"indices\":" + n(index) +
+                    ",\"material\":0}]}],"
+                    "\"animations\":[{\"samplers\":[{\"input\":" + n(keys) + ",\"output\":" + n(poses) +
+                    ",\"interpolation\":\"" + interpolation + "\"}],"
+                    "\"channels\":[{\"sampler\":0,\"target\":{\"node\":" + n(node) + ",\"path\":\"" + path + "\"}}]}]");
+}
+
+// The transform of the plate in the part of the interval [open, close] from one share of it to another.
+MotionTransform plate_in(const io::GltfScene& scene, float open, float close, float from = 0.0f, float to = 1.0f) {
+    auto session = scene.program.session;
+    return session.commit(scene.evaluate_between(f_lerp(open, close, from), f_lerp(open, close, to))).state->instances[0]
+        .value->transform;
+}
+float degrees_between(Vec3 a, Vec3 b) { return std::atan2(length(cross(a, b)), dot(a, b)) * 180.0f / kPi; }
+
+void half_turns() {
+    // Its axes are exactly opposite, so the sine between them is zero and the matrix halfway is singular.
+    const auto scene = load("sora_test_half_turn.glb", plate("rotation", "LINEAR", {0, 1}, {0, 0, 0, 1, 0, 0, 1, 0}, 0, true));
+    const MotionTransform whole = plate_in(scene, 0, 1);
+    CHECK(whole.open == whole.close && whole.open.c0.x == 1.0f);
+    CHECK(scene.shutter_steps(0, 1, 8) >= 36 && scene.shutter_steps(0, 1, 8) <= 38);
+    for (const char* name : {"cpu", "metal"}) {
+        auto backend = hal::make_backend(name);
+        auto session = scene.program.session;
+        for (const std::vector<float>& cuts : {std::vector<float>{0, 1}, scene.shutter_cuts(0, 1, 8)}) {
+            hal::RenderOutput out;
+            hal::render_in_steps(*backend, session, settings(48, 27, 64, 2), cuts,
+                                 [&](float from, float to) { return scene.evaluate_between(from, to); }, out);
+            CHECK(out.stats.nan_count == 0 && out.stats.inf_count == 0 && out.stats.mean_luminance > 0);
+        }
+    }
+}
+
+// Nothing turns by more than 5 degrees within a part, however unevenly it turns.
+void uneven_turns() {
+    const float h = std::sqrt(0.5f);
+    const std::vector<float> quarter = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, h, h, 0, 0, h, h};
+    // In-tangent, value and out-tangent of two keys: slow at both ends, fast in between.
+    const std::vector<float> spline = {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, h, h, 0, 0, 0, 0};
+    // A swing and back again: at the end of the interval it is where it began.
+    const std::vector<float> swing = {0, 0, 0, 1, 0, 0, h, h, 0, 0, 0, 1};
+    const struct {
+        const char* name;
+        std::vector<std::uint8_t> file;
+        double angle;
+    } cases[] = {{"sudden quarter", plate("rotation", "LINEAR", {0, 0.45f, 0.55f, 1}, quarter), 90},
+                 {"very sudden", plate("rotation", "LINEAR", {0, 0.5f, 0.501f, 1}, quarter), 90},
+                 {"spline", plate("rotation", "CUBICSPLINE", {0, 1}, spline), 90},
+                 {"swing", plate("rotation", "LINEAR", {0, 0.3f, 1}, swing), 180}};
+    for (const auto& c : cases) {
+        const auto scene = load("sora_test_uneven_turn.glb", c.file);
+        const std::vector<float> cuts = scene.shutter_cuts(0, 1, 8);
+        float most = 0, sum = 0, shortest = 1;
+        for (std::size_t k = 0; k + 1 < cuts.size(); ++k) {
+            const MotionTransform part = plate_in(scene, 0, 1, cuts[k], cuts[k + 1]);
+            const float angle = degrees_between(part.open.c0, part.close.c0);
+            most = std::max(most, angle);
+            sum += angle;
+            shortest = std::min(shortest, length(lerp(part.open, part.close, 0.5f).c0));
+        }
+        std::printf("%s: %zu parts, %.2f degrees at most, %.1f in all, length %.5f\n", c.name, cuts.size() - 1, most, sum, shortest);
+        CHECK(cuts.front() == 0.0f && cuts.back() == 1.0f && cuts.size() - 1 <= 40);
+        CHECK(most <= 5.0f && std::abs(sum - c.angle) < 5.0 && shortest > 0.999f);
+    }
+    // Parts of equal length need to be as short as the fastest moment asks for.
+    const auto sudden = load("sora_test_uneven_turn.glb", plate("rotation", "LINEAR", {0, 0.4f, 0.8f, 1}, quarter));
+    const std::uint32_t steps = sudden.shutter_steps(0, 1, 8);
+    for (std::uint32_t k = 0; k < steps; ++k) {
+        const MotionTransform part = plate_in(sudden, 0, 1, static_cast<float>(k) / static_cast<float>(steps),
+                                              static_cast<float>(k + 1) / static_cast<float>(steps));
+        CHECK(degrees_between(part.open.c0, part.close.c0) <= 5.0f);
+    }
+    // More than the parts allow is still divided, and never into more.
+    std::vector<float> times, spins;
+    for (int k = 0; k <= 40; ++k) {
+        times.push_back(static_cast<float>(k) / 40);
+        const float a = static_cast<float>(k) * kPi / 4;
+        spins.insert(spins.end(), {0, 0, std::sin(a), std::cos(a)});
+    }
+    const std::vector<float> many = load("sora_test_uneven_turn.glb", plate("rotation", "LINEAR", times, spins)).shutter_cuts(0, 1, 8);
+    CHECK(many.size() > 48 && many.size() <= 65);
+}
+
+// A key without interpolation is a cut: things are in one place and then in another, never on the way.
+void jumps() {
+    const std::vector<float> there = {-0.8f, 0, 0, 0.9f, 0, 0};
+    const auto scene = load("sora_test_jump.glb", plate("translation", "STEP", {0, 0.25f}, there));
+    const std::vector<float> cuts = scene.shutter_cuts(0, 1, 8);
+    CHECK(cuts.size() == 3 && std::abs(cuts[1] - 0.25f) < 1e-6f);
+    const MotionTransform before = plate_in(scene, 0, 1, 0, cuts[1]), after = plate_in(scene, 0, 1, cuts[1], 1);
+    CHECK(before.open == before.close && before.open.t.x == -0.8f && after.open == after.close && after.open.t.x == 0.9f);
+    // Without a cut there, it stays where it is for longer.
+    const MotionTransform whole = plate_in(scene, 0, 1);
+    CHECK(whole.open == whole.close && whole.open.t.x == 0.9f);
+    // No cut where nothing jumps: before and after the key, right at it, or if the value stays the same.
+    for (auto [open, close] : {std::pair{0.0f, 0.2f}, {0.0f, 0.25f}, {0.25f, 0.5f}, {0.3f, 0.5f}})
+        CHECK(scene.shutter_cuts(open, close, 8).size() == 2);
+    CHECK(plate_in(scene, 0, 0.25f).close.t.x == -0.8f && plate_in(scene, 0.25f, 0.5f).open.t.x == 0.9f);
+    const auto calm = load("sora_test_jump.glb", plate("translation", "STEP", {0, 0.5f}, {1, 0, 0, 1, 0, 0}));
+    CHECK(calm.shutter_cuts(0, 1, 8).size() == 2);
+
+    // The camera likewise.
+    const auto shot = load("sora_test_jump.glb", plate("translation", "STEP", {0, 0.25f}, {0, 0, 5, 1, 0, 3}, 1));
+    CHECK(shot.shutter_cuts(0, 1, 8).size() == 3);
+    const Camera first = shot.camera_between(0, 0.25f), second = shot.camera_between(0.25f, 1);
+    CHECK(first.position.z == 5 && scene::camera_motion(first).travel == vec3(0.0f));
+    CHECK(second.position.z == 3 && scene::camera_motion(second).travel == vec3(0.0f));
+    // One that does move goes from where it is at shutter open to where it is at shutter close.
+    const Camera dolly = load("sora_test_jump.glb", plate("translation", "LINEAR", {0, 1}, {0, 0, 5, 0, 0, 1}, 1)).camera_between(0.25f, 0.5f);
+    CHECK(std::abs(dolly.position.z - 4) < 1e-6f && dolly.end && std::abs(dolly.end->position.z - 3) < 1e-6f);
+    CHECK(dolly.shutter_open == 0.0f && dolly.shutter_close == 1.0f);
+
+    // The image is the mean of both places by the time that is spent there.
+    for (const char* name : {"cpu", "metal"})
+        for (const io::GltfScene* s : {&scene, &shot}) {
+            auto backend = hal::make_backend(name);
+            const auto config = settings(96, 54, 256, 1);
+            const auto render_cuts = [&](float open, float close) {
+                auto session = s->program.session;
+                hal::RenderOutput out;
+                hal::render_in_steps(*backend, session, config, s->shutter_cuts(open, close, 8), [&](float from, float to) {
+                    return s->evaluate_between(f_lerp(open, close, from), f_lerp(open, close, to));
+                }, out);
+                CHECK(out.stats.nan_count == 0 && out.stats.samples == std::uint64_t{96} * 54 * 256);
+                return test::to_image(out);
+            };
+            const auto both = render_cuts(0, 1), a = render_cuts(0, 0.2f), b = render_cuts(0.3f, 1);
+            test::Image expected(both.size());
+            for (std::size_t i = 0; i < both.size(); ++i) expected[i] = 0.25 * a[i] + 0.75 * b[i];
+            const double off = difference(shrink(both, 96), shrink(expected, 96));
+            std::printf("%-5s jump of the %s: %.4f from the mean of both places\n", name, s == &scene ? "plate" : "camera", off);
+            CHECK(off < 0.005);
+        }
+}
+
+// Parts of any length count by it, also when they have more or fewer samples than their share.
+void parts_of_any_length() {
+    using namespace scene;
+    CHECK(fewer_cuts({0, 0.1f, 0.2f, 0.9f, 1}, 9).size() == 5);
+    CHECK((fewer_cuts({0, 0.1f, 0.2f, 0.9f, 1}, 3) == std::vector<float>{0, 0.2f, 0.9f, 1}));
+    CHECK((fewer_cuts({0, 0.1f, 0.2f, 0.9f, 1}, 1) == std::vector<float>{0, 1}));
+    auto cpu = hal::make_cpu_backend();
+    Builder b;
+    b.instance(b.mesh(make_quad()), b.material(make_material(vec3(0.5f))), translation({0, -100, 0}));
+    auto program = b.finish();
+    for (std::uint32_t spp : {1u, 2u, 3u, 5u, 16u, 100u}) {
+        auto config = settings(8, 8, spp, 0);
+        std::vector<float> seen = {0.0f};
+        hal::RenderOutput out;
+        hal::render_in_steps(*cpu, program.session, config, {0, 0.01f, 0.015f, 0.4f, 1}, [&](float from, float to) {
+            CHECK(from == seen.back());
+            seen.push_back(to);
+            return SceneDelta().set_environment(vec3(from + to));  // on average over the interval, one
+        }, out);
+        CHECK(seen.size() == std::min(spp, 4u) + 1 && seen.back() == 1.0f && out.stats.samples == 64 * spp);
+        for (Vec3 c : out.linear) CHECK(std::abs(c.x - 1.0f) < 1e-5f);
+    }
+    const auto still = [](float, float) { return SceneDelta(); };
+    hal::RenderOutput out;
+    for (const std::vector<float>& bad : {std::vector<float>{}, {0}, {0, 0.5f}, {0.1f, 1}, {0, 0.5f, 0.5f, 1}, {0, NAN, 1}})
+        CHECK(test::throws([&] { hal::render_in_steps(*cpu, program.session, settings(8, 8, 4, 0), bad, still, out); }));
+}
+
 // Every sample counts the same, however they are divided up, and the look is applied once, to the finished image.
 void uneven_parts() {
     using namespace scene;
@@ -434,6 +612,10 @@ int main() {
     }
     both_backends_agree();
     animated_files();
+    half_turns();
+    uneven_turns();
+    jumps();
+    parts_of_any_length();
     uneven_parts();
     files();
     return test::finish();
