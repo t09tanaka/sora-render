@@ -1,0 +1,47 @@
+{
+  "camera": { "position": [0.4, 1.7, 7.6], "target": [0.1, 1.05, 0], "vfov_deg": 34 },
+  "environment_map": {
+    "sky": { "zenith": [0.05, 0.09, 0.2], "horizon": [0.42, 0.3, 0.24], "ground": [0.42, 0.3, 0.24],
+             "sun_direction": [-1, 0.38, -0.35], "sun_glow": [1.2, 0.6, 0.25] },
+    "scale": 0.5
+  },
+  "sun": { "direction": [-1, 0.38, -0.35], "angular_diameter_deg": 0.53, "radiance": [130000, 82000, 45000] },
+  "materials": {
+    "sand": { "base_color": [0.52, 0.38, 0.25], "roughness": 0.95, "specular": 0.3 },
+    "plaster": { "base_color": [0.62, 0.56, 0.48], "roughness": 0.9, "specular": 0.3 },
+    "steel": { "base_color": [0.75, 0.74, 0.72], "roughness": 0.4, "metallic": 1 },
+    "paint": { "base_color": [0.08, 0.22, 0.3], "roughness": 0.35, "clearcoat": 1, "clearcoat_roughness": 0.35 },
+    "housing": { "base_color": 0.05, "roughness": 0.5 },
+    "blind lamp": {
+      "base_color": 0, "specular": 0, "emission": [5200, 3700, 2000],
+      "spot": { "beam_angle_deg": 40, "falloff_angle_deg": 56,
+                "gobo": { "period": 0.12, "open": 0.55, "softness": 0.25, "angle_deg": 90 } }
+    },
+    "headlight": {
+      "base_color": 0, "specular": 0, "emission": [2600, 2900, 3300],
+      "spot": { "beam_angle_deg": 12, "falloff_angle_deg": 46, "curve": [1, 0.75, 0.35, 0.1, 0.02, 0, 0, 0] }
+    }
+  },
+  "meshes": {
+    "quad": { "primitive": "quad" },
+    "box": { "primitive": "box" },
+    "ball": { "primitive": "sphere" }
+  },
+  "instances": [
+    { "mesh": "quad", "material": "sand", "transform": { "scale": [200, 1, 200] } },
+    { "mesh": "box", "material": "plaster", "transform": { "translate": [0.3, 1.3, -0.9], "scale": [3.6, 2.6, 0.3] } },
+    { "mesh": "box", "material": "plaster", "transform": { "translate": [-1.55, 1.3, 0.2], "scale": [0.3, 2.6, 2] } },
+    { "mesh": "ball", "material": "steel", "transform": { "translate": [0.2, 0.42, 0.35], "scale": 0.42 } },
+    { "mesh": "box", "material": "paint",
+      "transform": { "translate": [1.25, 0.35, 0.2], "rotate_deg": [0, 28, 0], "scale": 0.7 } },
+    { "mesh": "box", "material": "sand",
+      "transform": { "translate": [-2.9, 0.8, 0.8], "rotate_deg": [0, 15, 0], "scale": [0.25, 1.6, 0.25] } },
+    { "mesh": "quad", "material": "blind lamp",
+      "transform": { "translate": [0.2, 3.3, 3.6], "rotate_deg": [-116, 0, 0], "scale": 0.05 } },
+    { "mesh": "box", "material": "housing", "transform": { "translate": [4.2, 0.55, 1.55], "scale": [0.2, 0.3, 0.9] } },
+    { "mesh": "quad", "material": "headlight",
+      "transform": { "translate": [4.05, 0.55, 1.85], "rotate_deg": [0, 0, 98], "scale": 0.12 } },
+    { "mesh": "quad", "material": "headlight",
+      "transform": { "translate": [4.05, 0.55, 1.25], "rotate_deg": [0, 0, 98], "scale": 0.12 } }
+  ]
+}

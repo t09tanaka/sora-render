@@ -202,6 +202,30 @@ void test_layered_materials() {
     CHECK(contains(complaint([&] { load(R"({"thin": 2})"); }), "thin"));
 }
 
+// The sun and spots arrive as they are written, and what is left out keeps its default.
+void test_sun_and_spots() {
+    const auto load = [](const std::string& sun, const std::string& spot) {
+        const std::string path = write("sun.json", R"({"sun": )" + sun + R"(, "materials": {"plain": {},
+            "lamp": {"emission": 5, "spot": )" + spot + R"(}}, "meshes": {"quad": {"primitive": "quad"}},
+            "instances": [{"mesh": "quad", "material": "lamp"}, {"mesh": "quad", "material": "plain"}]})");
+        return io::load_scene(path).session.current();
+    };
+    const auto all = load(R"({"direction": [0, 2, 1], "angular_diameter_deg": 1.5, "radiance": [3, 2, 1]})",
+                          R"({"beam_angle_deg": 20, "falloff_angle_deg": 35, "curve": [1, 0.5, 0],
+                              "gobo": {"period": 0.25, "open": 0.75, "softness": 0.5, "angle_deg": 30}})");
+    CHECK(all.state->sun == (SunDesc{{0, 2, 1}, 1.5f, {3, 2, 1}, true}));
+    CHECK(all.state->spots.size() == 1);
+    CHECK(all.state->spots.begin()->second == (SpotDesc{20, 35, {1, 0.5f, 0}, 0.25f, 0.75f, 0.5f, 30}));
+    CHECK(features(*all.state) == (kFeatureSun | kFeatureSpots));
+    const auto little = load(R"({"radiance": 7, "enabled": 0})", R"({"falloff_angle_deg": 50})");
+    CHECK(little.state->sun == (SunDesc{.radiance = vec3(7.0f), .enabled = false}));
+    CHECK(little.state->spots.begin()->second == (SpotDesc{.beam_angle_deg = 0, .falloff_angle_deg = 50}));
+    CHECK(features(*little.state) == kFeatureSpots);
+    CHECK(load("{}", R"({"beam_angle_deg": 50})").state->spots.begin()->second ==
+          (SpotDesc{.beam_angle_deg = 50, .falloff_angle_deg = 50}));
+    CHECK(load("{}", "{}").state->spots.empty());
+}
+
 // A file with everything in it gives the same image as the same scene in code.
 void test_scene() {
     write("sub/tri.obj", "mtllib tri.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl m\nf 1/1 2/2 3/3\n");
@@ -331,11 +355,18 @@ void test_scene() {
     complains(R"({"materials": {"a": {"emission": [1, 1e39, 1]}}})", "\"materials.a.emission\" must be finite");
     complains(R"({"materials": {"a": {"ior": -1}}})", "index of refraction");
     complains(R"({"environment_map": {}})", "is needed");
+    complains(R"({"sun": {"direction": [0, 0, 0]}})", "the sun needs a direction");
+    complains(R"({"sun": {"enabled": 2}})", "\"sun.enabled\" must be 0 or 1");
+    complains(R"({"sun": {"size": 2}})", "\"sun.size\" is not a known key");
+    complains(R"({"materials": {"a": {"spot": {}}}})", "\"materials.a.spot\" needs an emission");
+    complains(R"({"materials": {"a": {"emission": 1, "spot": {"curve": [1]}}}})", "2 to 32 values");
+    complains(R"({"materials": {"a": {"emission": 1, "spot": {"gobo": {}}}}})", "\"materials.a.spot.gobo.period\" is missing");
 }
 
 void test_example_and_show_scene() {
     const auto metal = hal::make_backend("metal"), cpu = hal::make_backend("cpu");
     for (const Snapshot& s : {io::load_scene(std::string(SORA_EXAMPLES) + "/still_life.json").session.current(),
+                              io::load_scene(std::string(SORA_EXAMPLES) + "/sun_and_spots.json").session.current(),
                               make_builtin_scene("cinema_rain").session.current()}) {
         const auto a = render(*metal, s), b = render(*cpu, s);
         double difference = 0, total = 0;
@@ -356,6 +387,7 @@ int main() {
     directory = pattern;
     test_obj();
     test_images();
+    test_sun_and_spots();
     test_scene();
     test_layered_materials();
     test_example_and_show_scene();

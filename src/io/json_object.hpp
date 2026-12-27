@@ -72,6 +72,11 @@ public:
         for (id v in array(key)) list.push_back(to_integer(key, v));
         return list;
     }
+    std::vector<float> numbers(const std::string& key) {
+        std::vector<float> list;
+        for (id v in array(key)) list.push_back(to_number(key, v));
+        return list;
+    }
     std::vector<Vec3> triples(const std::string& key) {
         std::vector<Vec3> list;
         for (id v in array(key)) list.push_back(to_triple(key, v));

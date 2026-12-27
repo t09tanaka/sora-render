@@ -5,7 +5,7 @@ C++ code, renders are one command, and every run can explain itself in machine-r
 
 **Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with textures,
 normal maps, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
-lights, environment maps, fog, a thin lens, bloom and halation, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
+lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, instance motion blur, AgX, and a Metal 3 backend with
 two integrators:
 
 - `--mode pt`, the default: an unbiased wavefront path tracer, validated against two CPU renderers.
@@ -13,8 +13,8 @@ two integrators:
   pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
   with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max. Textures,
-  cutouts, smooth glass, environment maps and fog cost more. It leaves out normal maps and layered materials,
-  and refuses an aperture.
+  cutouts, smooth glass, environment maps and fog cost more. It leaves out normal maps, layered materials,
+  the sun and the shape of spots, and refuses an aperture.
 
 A CUDA backend for Linux has both integrators for opaque, untextured scenes in clear air. It is experimental:
 see [Known limits](#known-limits-in-v05).
@@ -51,6 +51,7 @@ compiler, pkg-config, libpng and json-c.
 
 # a scene of your own
 ./build/sora-cli --scene-file examples/still_life.json --spp 64 --out out/still_life.png
+./build/sora-cli --scene-file examples/sun_and_spots.json --spp 1024 --max-bounces 5 --out out/sun_and_spots.png
 
 # a glTF 2.0 file with its camera and animation; Blender scenes become one with scripts/export_blender_to_sora.py
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
@@ -306,9 +307,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
   have been checked for syntax and run on a CPU only, so their speed is not known. The backend
-  refuses textures, cutouts, glass, environment maps, fog and layered materials.
+  refuses textures, cutouts, glass, environment maps, fog, layered materials, a sun and spots.
 - The fast mode draws scenes with normal maps, coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
-  thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
+  thin panes without them, leaves out the sun and lets spots shine everywhere, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
+- Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
+  spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
 - `--scene-file` works on macOS only. The glTF loader ignores textures and morph targets.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.

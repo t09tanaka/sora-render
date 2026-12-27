@@ -1,7 +1,7 @@
 # Scene files
 
 `sora-cli --scene-file scene.json` renders a scene of your own. [examples/still_life.json](../examples/still_life.json)
-is a small one to start from. What the parameters mean exactly is in the
+is a small one to start from, and [examples/sun_and_spots.json](../examples/sun_and_spots.json) shows the sun and spots. What the parameters mean exactly is in the
 [rendering contract](RENDERING_CONTRACT.md).
 
 Every key is optional unless stated otherwise, and unknown keys are errors. File names are relative to the scene file.
@@ -12,13 +12,17 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9) |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
 | `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
+| `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0). `--mode pt` only |
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
 | `materials` | by name, see below |
 | `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions` |
 | `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
 
-- **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1.
+- **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1. The glow has no disc in
+  it; add a `sun` in the same direction for that.
+- **sun**: a white surface that faces it reflects its `radiance` times `(angular_diameter_deg / 114.6)^2`. At the default size
+  that is 1 / 47,000, so useful values are around 100,000.
 - **materials**: `base_color`, `roughness`, `metallic`, `specular`, `ior`, `emission`, `transmission`, `absorption`,
   `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex` and `emission_tex` name textures, which multiply the
   values. All of the following are zero or neutral by default:
@@ -30,6 +34,13 @@ Where a colour is expected, a single number stands for three equal ones, except 
   - `multiscatter`: 1 gives back the light that rough metals lose.
   - `transmission_roughness`: frosted glass. `"thin": 1` on smooth glass is for window panes, which then let the light of
     lamps through without noise. Not for lenses or water.
+- **spot** in a material with `emission`, `--mode pt` only: makes its lamps shine unevenly. Its light leaves along the front
+  normal of the mesh, which is +y for a `quad`.
+  - `beam_angle_deg` and `falloff_angle_deg`: full angles of the cones of full brightness and of any light at all. One
+    alone means a hard edge (`beam_angle_deg`) or a soft one from the middle on (`falloff_angle_deg`).
+  - `curve`: 2 to 32 factors from 0 to 1, at evenly spaced angles from 0 to 90 degrees off the normal.
+  - `gobo`: bars like those of a blind. `period` (required) is the width of a slit and a bar on a wall at distance one,
+    `open` (0.5) the share of the slit, `softness` (0) goes to 1, `angle_deg` turns them.
 - **meshes** with `positions` also need `indices`, three per triangle, and may have `normals` and `uvs`, one per
   position: `{"positions": [[0,0,0], [1,0,0], [0,1,0]], "uvs": [[0,0], [1,0], [0,1]], "indices": [0,1,2]}`.
 - **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four

@@ -32,6 +32,7 @@ public:
         if (auto camera = root.object("camera")) read_camera(*camera);
         assign_environment(root);
         if (auto fog = root.object("fog")) read_fog(*fog);
+        if (auto sun = root.object("sun")) read_sun(*sun);
         each(root, "textures", [&](const std::string& name, JsonObject& o) { read_texture(name, o); });
         each(root, "materials", [&](const std::string& name, JsonObject& o) { read_material(name, o); });
         each(root, "meshes", [&](const std::string& name, JsonObject& o) { read_mesh(name, o); });
@@ -142,6 +143,41 @@ private:
         builder_.delta.set_fog(f);
     }
 
+    void read_sun(JsonObject& o) {
+        SunDesc s;
+        assign(s.direction, o.triple("direction"));
+        assign(s.angular_diameter_deg, o.number("angular_diameter_deg"));
+        assign(s.radiance, o.scale("radiance"));
+        if (const auto enabled = o.integer("enabled")) {
+            if (*enabled > 1u) o.fail("enabled", "must be 0 or 1");
+            s.enabled = *enabled == 1u;
+        }
+        o.finish();
+        builder_.delta.set_sun(s);
+    }
+
+    static SpotDesc read_spot(JsonObject& o) {
+        SpotDesc s;
+        // The outer cone alone means a soft edge from the middle on, the inner one alone a hard edge.
+        const auto beam = o.number("beam_angle_deg"), falloff = o.number("falloff_angle_deg");
+        if (beam || falloff) {
+            s.beam_angle_deg = beam.value_or(0.0f);
+            s.falloff_angle_deg = falloff.value_or(s.beam_angle_deg);
+        }
+        s.curve = o.numbers("curve");
+        if (auto gobo = o.object("gobo")) {
+            const auto period = gobo->number("period");
+            if (!period) gobo->fail("period", "is missing");
+            s.gobo_period = *period;
+            assign(s.gobo_open, gobo->number("open"));
+            assign(s.gobo_softness, gobo->number("softness"));
+            assign(s.gobo_angle_deg, gobo->number("angle_deg"));
+            gobo->finish();
+        }
+        o.finish();
+        return s;
+    }
+
     void read_texture(const std::string& name, JsonObject& o) {
         const auto image = o.string("image");
         if (!image) o.fail("image", "is missing");
@@ -183,7 +219,11 @@ private:
         reference("roughness_tex", m.roughness_tex);
         reference("emission_tex", m.emission_tex);
         reference("normal_texture", m.normal_tex);
-        materials_.insert({name, builder_.material(m)});
+        auto spot = o.object("spot");
+        if (spot && is_black(m.emission)) o.fail("spot", "needs an emission");
+        const auto handle = builder_.material(m);
+        if (spot) builder_.delta.set_spot(handle, read_spot(*spot));
+        materials_.insert({name, handle});
     }
 
     Handle<MaterialDesc> obj_material(const ObjMaterial& source) {
