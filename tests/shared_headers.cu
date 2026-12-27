@@ -6,6 +6,7 @@
 #include "sora/shared/film.h"
 #include "sora/shared/filter.h"
 #include "sora/shared/lights.h"
+#include "sora/shared/manifold.h"
 #include "sora/shared/restir.h"
 #include "sora/shared/shutter.h"
 #include "sora/shared/texture.h"
@@ -59,6 +60,15 @@ __attribute__((device)) float use_lights(sora::SkyLights sky, sora::EmissionProf
     const sora::u32 texel = sora::texel_at(sora::texel_uv(i, i, c.u.x, c.u.y, 4u, 2u), 4u, 2u);
     const float pdf = sora::in_sun(sky, d) ? sora::sun_pdf(sky) : sora::map_pdf((float)texel, d);
     return pdf * sora::emission_shape(p, n, d, d) * sora::table_slot(c.share, 4u).fraction;
+}
+
+__attribute__((device)) float use_mirrors(sora::MirrorTriangle t, sora::MirrorNode n, sora::MirrorQuery q, sora::Sample2 u) {
+    const sora::Sample2 slope = sora::sample_mirror_slope(u);
+    if (!sora::may_reflect(n, q, t.shape.n0, slope.x) || !sora::faces_light(t.shape, q, t.shape.n0)) return 0.0f;
+    const sora::MirrorPatch patch = sora::mirror_patch(t.shape, slope.x, slope.y);
+    const sora::MirrorSolution s = sora::settle_mirror(patch, q, sora::next_mirror(patch, q, 1u));
+    const sora::Vec3 density = sora::mirror_density(t.shape, s.b1, s.b2, q.from, q.light, t.width);
+    return sora::mis_with_mirrors(0.5f, sora::mirror_density_at(density, 0.0f)) * sora::mirror_weight(u.x, 1.0f, 1.0f, u.y);
 }
 
 struct OneTexel {
