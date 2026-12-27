@@ -113,10 +113,15 @@ struct Camera {
     float vfov_deg = 40.0f;
     // Thin lens. Without an aperture the camera is a pinhole, sharp everywhere.
     float aperture_radius = 0.0f;  // in scene units
-    float f_stop = 0.0f;           // if positive, decides the radius instead: 35 mm film, scene units in metres
+    float f_stop = 0.0f;           // if positive, decides the radius instead, scene units in metres
     float focus_distance = 0.0f;   // along the view; 0 for the distance of the target
     std::uint32_t aperture_blades = 0;  // 0 for a round aperture, else 5 to 9
+    // Sensor gate. The default is full frame, 36 x 24 mm; only its height matters.
+    float sensor_height_mm = 24.0f;
+    float focal_length_mm = 0.0f;  // if positive, decides the field of view instead of vfov_deg
 };
+// Tangent of half the vertical field of view, from the focal length if there is one.
+float half_height_tan(const Camera& camera);
 // Throws std::invalid_argument for a camera that has no image. Every backend gets its camera from camera_basis(), which
 // checks it too.
 void validate(const Camera& camera);

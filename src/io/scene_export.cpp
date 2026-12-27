@@ -136,7 +136,7 @@ std::string scene_json(const std::string& scene, const scene::SceneState& state,
         out += ",\"up\":";
         triple(out, c.up);
         out += ",\"vfov_deg\":";
-        number(out, c.vfov_deg);
+        number(out, c.focal_length_mm > 0.0f ? std::atan(scene::half_height_tan(c)) * 360.0f / kPi : c.vfov_deg);
         out += '}';
     });
     out += "}\n";

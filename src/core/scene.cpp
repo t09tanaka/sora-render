@@ -178,13 +178,24 @@ void validate(const Camera& c) {
         throw std::invalid_argument("the camera's aperture, f_stop and focus_distance must be finite and not negative");
     if (c.aperture_blades != 0 && (c.aperture_blades < 5 || c.aperture_blades > 9))
         throw std::invalid_argument("the camera's aperture_blades must be 0 or from 5 to 9");
+    if (!(c.sensor_height_mm > 0.0f && c.sensor_height_mm <= 1000.0f))
+        throw std::invalid_argument("the camera's sensor height must be above 0 and at most 1000 mm");
+    if (!(c.focal_length_mm >= 0.0f && c.focal_length_mm <= 10000.0f))
+        throw std::invalid_argument("the camera's focal length must be from 0 to 10000 mm");
+}
+
+float half_height_tan(const Camera& c) {
+    if (c.focal_length_mm > 0.0f) return 0.5f * c.sensor_height_mm / c.focal_length_mm;
+    return std::tan(c.vfov_deg * kPi / 360.0f);
 }
 
 Lens camera_lens(const Camera& c) {
     float radius = c.aperture_radius;
     if (c.f_stop > 0.0f) {
-        // Half the height of 35 mm film is 12 mm; the focal length follows from the field of view.
-        const float focal = 0.012f / std::tan(c.vfov_deg * kPi / 360.0f);
+        // In metres. Without a focal length it follows from the field of view and the height of the sensor;
+        // 24 mm / 2000 is, to the bit, the 0.012 of full frame.
+        const float focal = c.focal_length_mm > 0.0f ? c.focal_length_mm / 1000.0f
+                                                     : c.sensor_height_mm / 2000.0f / half_height_tan(c);
         radius = focal / (2.0f * c.f_stop);
     }
     const float focus = c.focus_distance > 0.0f ? c.focus_distance : length(c.target - c.position);
@@ -196,7 +207,7 @@ CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_
     const Vec3 forward = normalize(camera.target - camera.position);
     const Vec3 right = normalize(cross(forward, camera.up));
     const Vec3 up = cross(right, forward);
-    const float tan_half = std::tan(camera.vfov_deg * kPi / 360.0f);
+    const float tan_half = half_height_tan(camera);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     return {camera.position, forward, right * (tan_half * aspect), up * tan_half};
 }

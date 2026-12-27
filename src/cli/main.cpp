@@ -60,7 +60,10 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --ca <strength>              look: lateral chromatic aberration, 0 to 1
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
-  --f-stop <n>                 the same as an f-number on 35 mm film, scene units in metres
+  --f-stop <n>                 the same as an f-number, scene units in metres
+  --sensor <gate>              full_frame (24 mm high, default), super35 (14), aps_c (15.6) or a
+                               height in mm
+  --focal-length <mm>          decides the field of view from the sensor height
   --focus-distance <d>         distance of the sharp plane, default: that of the camera target
   --aperture-blades <n>        shape of the bokeh: 0 (default) round, 5 to 9 a polygon
   --seed <n>                   sampler seed, default: 1
@@ -95,6 +98,7 @@ struct Options {
     std::optional<bool> restir, denoise;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
+    std::optional<float> sensor_height, focal_length;
     sora::hal::RenderConfig config;
 };
 
@@ -127,6 +131,14 @@ float parse_non_negative(std::string_view flag, const char* text) {
     if (end == text || *end != '\0' || !(value >= 0.0f && value <= 1e9f))
         throw UsageError{std::string(flag) + " expects a non-negative number, got '" + text + "'"};
     return value;
+}
+
+float parse_sensor(std::string_view flag, const char* text) {
+    const std::string_view name = text;
+    if (name == "full_frame") return 24.0f;
+    if (name == "super35") return 14.0f;
+    if (name == "aps_c") return 15.6f;
+    return parse_non_negative(flag, text);
 }
 
 bool parse_switch(std::string_view flag, std::string_view text) {
@@ -172,6 +184,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--f-stop") o.f_stop = parse_non_negative(flag, value);
         else if (flag == "--focus-distance") o.focus_distance = parse_non_negative(flag, value);
         else if (flag == "--aperture-blades") o.aperture_blades = parse_count(flag, value);
+        else if (flag == "--sensor") o.sensor_height = parse_sensor(flag, value);
+        else if (flag == "--focal-length") o.focal_length = parse_non_negative(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -284,12 +298,14 @@ int run(Options o) {
             if (focus) camera.focus_distance = *focus;
             if (blades) camera.aperture_blades = *blades;
         };
+        if (o.sensor_height) camera.sensor_height_mm = *o.sensor_height;
+        if (o.focal_length) camera.focal_length_mm = *o.focal_length;
         lens(o.aperture, o.f_stop, o.focus_distance, o.aperture_blades);
         lens(shot.aperture, shot.f_stop, shot.focus_distance, shot.aperture_blades);
         if (shot.camera_position) camera.position = *shot.camera_position;
         if (shot.camera_target) camera.target = *shot.camera_target;
         if (shot.camera_up) camera.up = *shot.camera_up;
-        if (shot.camera_vfov_deg) camera.vfov_deg = *shot.camera_vfov_deg;
+        if (shot.camera_vfov_deg) camera.vfov_deg = *shot.camera_vfov_deg, camera.focal_length_mm = 0.0f;
         return camera;
     };
     const sora::scene::Camera base = with_shot(program.session.current().state->camera);
