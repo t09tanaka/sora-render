@@ -44,6 +44,8 @@ public:
                                          MTLFunctionConstantValues* constants = nil);
 
     id<MTLBuffer> buffer(std::size_t bytes, MTLResourceOptions options);
+    // For the CPU to fill and kernels to read; counts against the memory budget like a buffer.
+    id<MTLTexture> texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels);
     template <class T>
     id<MTLBuffer> shared_buffer(const std::vector<T>& data) {
         id<MTLBuffer> result = buffer(data.size() * sizeof(T), MTLResourceStorageModeShared);

@@ -19,6 +19,7 @@ static_assert(sizeof(Texel) == 16, "Texel layout");
 // The four texels around a point, by their index in the image, and where the point is between them.
 struct BilinearTap {
     u32 i00, i10, i01, i11;
+    u32 left, right, top, bottom;  // the same as columns and rows
     float fx, fy;
 };
 
@@ -42,6 +43,10 @@ SORA_HD BilinearTap bilinear_tap(Vec2 uv, u32 width, u32 height, bool clamp_rows
     t.i10 = top * width + right;
     t.i01 = bottom * width + left;
     t.i11 = bottom * width + right;
+    t.left = left;
+    t.right = right;
+    t.top = top;
+    t.bottom = bottom;
     t.fx = x - x0;
     t.fy = y - y0;
     return t;

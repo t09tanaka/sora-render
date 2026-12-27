@@ -63,7 +63,7 @@ private:
 
     std::uint32_t texture(const std::string& path, bool srgb) {
         const auto [it, inserted] = images_.try_emplace({path, srgb}, 0u);
-        if (inserted) it->second = builder_.texture(load_image(path, srgb));
+        if (inserted) it->second = builder_.texture(compact(load_image(path, srgb)));
         return it->second;
     }
 

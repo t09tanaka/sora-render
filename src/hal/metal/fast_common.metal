@@ -76,43 +76,42 @@ static bool shows_one_surface(half needed) { return (as_type<metal::ushort>(need
 
 // --- Materials ------------------------------------------------------------------------------------
 
-static Texel sample_texture(constant FastBindings& r, u32 index, Vec2 uv, bool clamp_rows) {
-    const GpuTexture texture = r.textures[index];
-    const BilinearTap t = bilinear_tap(uv, texture.width, texture.height, clamp_rows);
-    return mix_texels(t, texture.texels[t.i00], texture.texels[t.i10], texture.texels[t.i01], texture.texels[t.i11]);
-}
-
-static Vec2 surface_uv(device const GpuInstance& in, u32 primitive, float b1, float b2) {
-    if (!in.uvs) return vec2(0.0f, 0.0f);
-    return Vec2(in.uvs[in.indices[primitive * 3]]) * (1.0f - b1 - b2) +
-           Vec2(in.uvs[in.indices[primitive * 3 + 1]]) * b1 + Vec2(in.uvs[in.indices[primitive * 3 + 2]]) * b2;
-}
-
 static float surface_coverage(constant FastBindings& r, device const GpuInstance& in, u32 primitive, float b1, float b2) {
     const Material m = r.materials[in.material];
     float alpha = 1.0f;
     if (m.base_color_tex != kNoTexture)
-        alpha = sample_texture(r, m.base_color_tex, surface_uv(in, primitive, b1, b2), false).alpha;
+        alpha = surface_alpha(r.textures, m.base_color_tex, in, primitive, b1, b2);
     return coverage(m, alpha);
 }
 
-static Material textured(constant FastBindings& r, Material m, Vec2 uv) {
-    if (m.base_color_tex != kNoTexture) m.base_color = m.base_color * sample_texture(r, m.base_color_tex, uv, false).color;
-    if (m.roughness_tex != kNoTexture) m.roughness = m.roughness * sample_texture(r, m.roughness_tex, uv, false).color.y;
-    if (m.metallic_tex != kNoTexture) m.metallic = m.metallic * sample_texture(r, m.metallic_tex, uv, false).color.z;
-    if (m.emission_tex != kNoTexture) m.emission = m.emission * sample_texture(r, m.emission_tex, uv, false).color;
-    return m;
-}
-static Material material_at(constant FastBindings& r, RayHit hit) {
+static Affine transform_at(device const GpuInstance& in, float t);
+
+// What a surface shows to a ray from `direction` whose cone is `width` wide there. `first` says that it comes from the
+// camera, whose rays share their light with no light samples. The normals of its normal map are not
+// used in this mode, but they widen the highlights where they are too small to be seen.
+static Material material_at(constant FastBindings& r, RayHit hit, Vec3 direction, float width, float t, bool first) {
     device const GpuInstance& in = r.instances[hit.instance];
     const Material m = r.materials[in.material];
-    return kTextures ? textured(r, m, surface_uv(in, hit.primitive, hit.b1, hit.b2)) : m;
+    if (!kTextures) return m;
+    const Vec2 uv = surface_uv(in, hit.primitive, hit.b1, hit.b2);
+    TextureFootprint footprint = no_footprint();
+    if (in.uvs) {
+        const Affine at = transform_at(in, t);
+        const Vec3 p0 = in.positions[in.indices[hit.primitive * 3]];
+        const Vec3 e1 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 1]]) - p0),
+                   e2 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 2]]) - p0);
+        footprint = cone_footprint(triangle_map(in, hit.primitive, e1, e2), direction, width, first);
+    }
+    const GpuImages images = {r.textures};
+    const Material seen = textured(images, m, uv, footprint, first);
+    return m.normal_tex == kNoTexture ? seen
+                                      : with_spread(seen, sample_normals(images.image(m.normal_tex), uv, footprint).spread);
 }
 
 // Radiance from beyond everything.
 static Vec3 sky(constant FastParams& f, constant FastBindings& r, Vec3 direction) {
     if (!kEnvironmentMap) return f.environment;
-    return f.environment + sample_texture(r, f.environment_tex, equirect_uv(direction), true).color;
+    return f.environment + sample_texture(r.textures, f.environment_tex, equirect_uv(direction), true).color;
 }
 
 // Part of the light that passes a segment, in the glass `medium` or outside of any.
@@ -455,7 +454,7 @@ static LightTriangle light_at(constant FastBindings& r, u32 index, float t, floa
         device const GpuInstance& in = r.instances[item.instance];
         const u32 texture = r.materials[in.material].emission_tex;
         if (kTextures && texture != kNoTexture)
-            l.emission = l.emission * sample_texture(r, texture, surface_uv(in, item.primitive, b1, b2), false).color;
+            l.emission = l.emission * sample_texture(r.textures, texture, surface_uv(in, item.primitive, b1, b2), false).color;
         if (kCutouts) l.emission = l.emission * surface_coverage(r, in, item.primitive, b1, b2);
     }
     return l;
@@ -591,65 +590,6 @@ struct Sight {
     u32 first_instance;
 };
 
-// The material on average over a pixel, which there is no smaller version of the textures for. `spread` is the width and
-// the height of a pixel at the surface, across the ray.
-static Material average_material(constant FastBindings& r, RayHit hit, Surface s, Vec3 direction, Vec3 spread_x,
-                                 Vec3 spread_y, float t) {
-    device const GpuInstance& in = r.instances[hit.instance];
-    Material m = r.materials[in.material];
-    if (!in.uvs) return textured(r, m, vec2(0.0f, 0.0f));
-    metal::float2 texels(0.0f);
-    for (u32 texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex})
-        if (texture != kNoTexture)
-            texels = metal::max(texels, metal::float2(r.textures[texture].width, r.textures[texture].height));
-    const Vec2 centre = surface_uv(in, hit.primitive, hit.b1, hit.b2);
-    if (texels.x == 0.0f) return m;
-    const Affine at = transform_at(in, t);
-    const u32 i0 = in.indices[hit.primitive * 3], i1 = in.indices[hit.primitive * 3 + 1],
-              i2 = in.indices[hit.primitive * 3 + 2];
-    const Vec3 p0 = in.positions[i0];
-    const Vec3 e1 = transform_vector(at, Vec3(in.positions[i1]) - p0), e2 = transform_vector(at, Vec3(in.positions[i2]) - p0);
-    const Vec3 n = cross(e1, e2);
-    const Vec2 uv0 = Vec2(in.uvs[i0]) * -1.0f, uv1 = Vec2(in.uvs[i1]) + uv0, uv2 = Vec2(in.uvs[i2]) + uv0;
-    const float n2 = dot(n, n), slope = dot(n, direction);
-    Vec2 steps[2];
-    u32 counts[2];
-    for (u32 k = 0; k < 2u; ++k) {
-        Vec3 d = k == 0u ? spread_x : spread_y;
-        if (slope * slope > 1e-6f * n2) d = d - direction * (dot(n, d) / slope);  // onto the triangle
-        steps[k] = uv1 * (dot(cross(d, e2), n) / n2) + uv2 * (dot(cross(e1, d), n) / n2);
-        const float covered = f_max(f_abs(steps[k].x) * texels.x, f_abs(steps[k].y) * texels.y);
-        counts[k] = u32(f_clamp(metal::ceil(covered), 1.0f, kPixelTexels));  // one for whatever is not a number
-    }
-    Vec3 color = vec3(0.0f), emission = vec3(0.0f);
-    float roughness = 0.0f, metallic = 0.0f, solid = 0.0f;
-    for (u32 j = 0; j < counts[1]; ++j)
-        for (u32 i = 0; i < counts[0]; ++i) {
-            const Vec2 uv = centre + steps[0] * ((float(i) + 0.5f) / float(counts[0]) - 0.5f) +
-                            steps[1] * ((float(j) + 0.5f) / float(counts[1]) - 0.5f);
-            // What is not there has no colour.
-            float there = 1.0f;
-            if (m.base_color_tex != kNoTexture) {
-                const Texel texel = sample_texture(r, m.base_color_tex, uv, false);
-                if (kCutouts) there = coverage(m, texel.alpha);
-                color = color + texel.color * there;
-            }
-            if (m.roughness_tex != kNoTexture)
-                roughness += sample_texture(r, m.roughness_tex, uv, false).color.y * there;
-            if (m.metallic_tex != kNoTexture)
-                metallic += sample_texture(r, m.metallic_tex, uv, false).color.z * there;
-            if (m.emission_tex != kNoTexture)
-                emission = emission + sample_texture(r, m.emission_tex, uv, false).color * there;
-            solid += there;
-        }
-    if (!(solid > 0.0f)) return textured(r, m, centre);
-    if (m.base_color_tex != kNoTexture) m.base_color = m.base_color * color / solid;
-    if (m.roughness_tex != kNoTexture) m.roughness = m.roughness * (roughness / solid);
-    if (m.metallic_tex != kNoTexture) m.metallic = m.metallic * (metallic / solid);
-    if (m.emission_tex != kNoTexture) m.emission = m.emission * emission / solid;
-    return m;
-}
-
 // Follows a ray from the camera to the surface that is seen at its end. `centre` tells that it stands for a whole pixel.
 // `branches` has two functions: add() gets the other ways that light may take at glass, and segment() every part of the way
 // that leads through fog.
@@ -685,13 +625,9 @@ static Sight look_along(constant FastParams& f, constant FastBindings& r, Tlas t
         s.distance += end;
         const Vec3 wo = -s.direction;
         s.surface = surface_at(r, s.hit, wo, t);
-        if (kTextures && centre) {
-            const float depth = s.distance * dot(direction, f.camera.forward);
-            s.material = average_material(r, s.hit, s.surface, s.direction, f.camera.right * (2.0f * depth / float(f.width)),
-                                          f.camera.up * (2.0f * depth / float(f.height)), t);
-        } else {
-            s.material = material_at(r, s.hit);
-        }
+        // Rays other than the centre of a pixel share it with others, which average what they see.
+        s.material = material_at(r, s.hit, s.direction,
+                                 centre ? s.distance * pixel_spread(f.camera, direction, f.height) : 0.0f, t, true);
         if (s.surface.cos_front > 0.0f) s.shown = s.shown + s.weight * s.material.emission;
         if (!kGlass || s.material.transmission <= 0.0f) return s;
         if (s.events >= f.max_bounces) {

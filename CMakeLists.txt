@@ -34,6 +34,7 @@ set(shared_headers  # dependency order
   include/sora/shared/sampling.h
   include/sora/shared/brdf.h
   include/sora/shared/surface.h
+  include/sora/shared/texture.h
   include/sora/shared/layers.h
   include/sora/shared/volume.h
   include/sora/shared/wave_types.h
@@ -72,6 +73,7 @@ embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   include/sora/shared/lights.h
   include/sora/shared/shutter.h
   src/hal/metal/gpu_common.metal
+  src/hal/metal/textures.metal
   src/hal/metal/wavefront.metal)
 embed_shader(fast kFastShader relaxed ${shared_headers}
   src/hal/metal/gpu_common.metal
@@ -79,6 +81,7 @@ embed_shader(fast kFastShader relaxed ${shared_headers}
   include/sora/shared/filter.h
   include/sora/shared/coverage.h
   src/hal/metal/fast_types.h
+  src/hal/metal/textures.metal
   src/hal/metal/fast_common.metal
   src/hal/metal/fast_light.metal
   src/hal/metal/fast_filter.metal)
@@ -90,6 +93,7 @@ add_library(sora STATIC
   src/core/scene.cpp
   src/core/lighting.cpp
   src/core/texture.cpp
+  src/core/baked_texture.cpp
   src/core/builtin_scenes.cpp
   src/core/cinema_rain.cpp
   src/core/skinning.cpp

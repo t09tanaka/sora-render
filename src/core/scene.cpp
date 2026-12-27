@@ -32,22 +32,6 @@ Slot<T>& slot_for(std::vector<Slot<T>>& slots, std::uint32_t index, std::uint32_
 bool finite(Vec2 v) { return std::isfinite(v.x) && std::isfinite(v.y); }
 bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 
-void validate(const Mesh& mesh) {
-    if (mesh.positions.empty() || mesh.indices.empty() || mesh.indices.size() % 3 != 0)
-        throw std::invalid_argument("mesh needs positions and a multiple of three indices");
-    if (!mesh.normals.empty() && mesh.normals.size() != mesh.positions.size())
-        throw std::invalid_argument("mesh normals must be empty or match positions");
-    if (!mesh.uvs.empty() && mesh.uvs.size() != mesh.positions.size())
-        throw std::invalid_argument("mesh uvs must be empty or match positions");
-    const auto all_finite = [](const auto& values) {
-        return std::all_of(values.begin(), values.end(), [](auto v) { return finite(v); });
-    };
-    if (!all_finite(mesh.positions) || !all_finite(mesh.normals) || !all_finite(mesh.uvs))
-        throw std::invalid_argument("mesh contains non-finite values");
-    for (auto i : mesh.indices)
-        if (i >= mesh.positions.size()) throw std::invalid_argument("mesh index out of range");
-}
-
 void validate(const MotionTransform& m) {
     for (const Affine& a : {m.open, m.close})
         if (!finite(a.c0) || !finite(a.c1) || !finite(a.c2) || !finite(a.t))
@@ -82,8 +66,9 @@ void validate(const TextureDesc& t) {
     if (t.width == 0 || t.height == 0 || t.width > kMaxTextureSide || t.height > kMaxTextureSide)
         throw std::invalid_argument("texture width and height must be in [1, " + std::to_string(kMaxTextureSide) + "]");
     const std::size_t values = std::size_t{t.width} * t.height * 4;
-    if (t.linear.size() + t.srgb8.size() != values || (!t.linear.empty() && !t.srgb8.empty()))
-        throw std::invalid_argument("a texture needs four values per texel, either linear or srgb8");
+    if (t.linear.size() + t.srgb8.size() + t.unorm8.size() != values ||
+        std::max({t.linear.size(), t.srgb8.size(), t.unorm8.size()}) != values)
+        throw std::invalid_argument("a texture needs four values per texel, in one of linear, srgb8 and unorm8");
     if (!std::all_of(t.linear.begin(), t.linear.end(), [](float v) { return std::isfinite(v) && v >= 0.0f; }))
         throw std::invalid_argument("texture values must be finite and not negative");
 }
@@ -91,8 +76,9 @@ void validate(const TextureDesc& t) {
 bool translucent(const TextureDesc& t) {
     for (std::size_t i = 3; i < t.linear.size(); i += 4)
         if (t.linear[i] < 1.0f) return true;
-    for (std::size_t i = 3; i < t.srgb8.size(); i += 4)
-        if (t.srgb8[i] < 255) return true;
+    for (const auto* bytes : {&t.srgb8, &t.unorm8})
+        for (std::size_t i = 3; i < bytes->size(); i += 4)
+            if ((*bytes)[i] < 255) return true;
     return false;
 }
 
@@ -141,6 +127,22 @@ struct Overloaded : F... {
 };
 
 }  // namespace
+
+void validate(const Mesh& mesh) {
+    if (mesh.positions.empty() || mesh.indices.empty() || mesh.indices.size() % 3 != 0)
+        throw std::invalid_argument("mesh needs positions and a multiple of three indices");
+    if (!mesh.normals.empty() && mesh.normals.size() != mesh.positions.size())
+        throw std::invalid_argument("mesh normals must be empty or match positions");
+    if (!mesh.uvs.empty() && mesh.uvs.size() != mesh.positions.size())
+        throw std::invalid_argument("mesh uvs must be empty or match positions");
+    const auto all_finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(), [](auto v) { return finite(v); });
+    };
+    if (!all_finite(mesh.positions) || !all_finite(mesh.normals) || !all_finite(mesh.uvs))
+        throw std::invalid_argument("mesh contains non-finite values");
+    for (auto i : mesh.indices)
+        if (i >= mesh.positions.size()) throw std::invalid_argument("mesh index out of range");
+}
 
 MaterialDesc make_material(Vec3 base_color, float roughness, float metallic, float specular, float ior) {
     MaterialDesc m{};
@@ -602,13 +604,6 @@ std::uint32_t features(const SceneState& state) {
             bits |= kFeatureCutouts;
     }
     return bits;
-}
-
-std::vector<std::shared_ptr<const TextureDesc>> all_textures(const SceneState& state) {
-    std::vector<std::shared_ptr<const TextureDesc>> list;
-    for (const auto& slot : state.textures) list.push_back(slot.value ? slot.value->data : nullptr);
-    if (state.environment_map) list.push_back(state.environment_map);
-    return list;
 }
 
 bool same_lighting(const SceneState& a, const SceneState& b) {

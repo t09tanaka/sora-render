@@ -131,6 +131,24 @@ id<MTLBuffer> MetalContext::buffer(std::size_t bytes, MTLResourceOptions options
     return result;
 }
 
+id<MTLTexture> MetalContext::texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+    d.pixelFormat = format;
+    d.width = width;
+    d.height = height;
+    d.mipmapLevelCount = levels;
+    d.storageMode = MTLStorageModeShared;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!device.hasUnifiedMemory) d.storageMode = MTLStorageModeManaged;  // graphics cards cannot share textures
+#pragma clang diagnostic pop
+    d.usage = MTLTextureUsageShaderRead;
+    check_budget([device heapTextureSizeAndAlignWithDescriptor:d].size, "Metal texture allocation");
+    id<MTLTexture> result = [device newTextureWithDescriptor:d];
+    if (!result) throw std::runtime_error("Metal texture allocation failed");
+    return result;
+}
+
 void MetalContext::track_memory() { peak_bytes_ = std::max<std::uint64_t>(peak_bytes_, device.currentAllocatedSize); }
 
 void GpuTimer::begin(MetalContext& context, std::size_t max_encoders) {

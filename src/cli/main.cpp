@@ -92,6 +92,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --export-scene-json <file>   scene, materials and the whole camera track; renders nothing
                                unless an image or diagnostics output is also requested
   --diagnostics-json <file>    machine-readable statistics
+  --texture-filter <on|off>    pt mode: look textures up over what a ray stands for, default: on.
+                               off is for unfiltered references with many samples
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
   --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time,
@@ -113,7 +115,7 @@ struct Options {
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise;
+    std::optional<bool> restir, denoise, texture_filter;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
@@ -243,6 +245,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--handheld") o.handheld = parse_number(flag, value);
         else if (flag == "--shutter-angle") o.shutter_angle = parse_non_negative(flag, value);
         else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
+        else if (flag == "--texture-filter") o.texture_filter = parse_switch(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -275,6 +278,9 @@ Options parse(int argc, char** argv) {
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
     o.config.look.film = parse_film(o);
+    if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--texture-filter needs --mode pt"};
+    o.config.texture_filter = o.texture_filter.value_or(true);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)

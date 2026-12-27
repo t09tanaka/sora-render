@@ -51,15 +51,20 @@ struct Mesh {
     std::vector<Vec2> uvs = {};          // empty, which means (0, 0) everywhere, or one per position
 };
 
+void validate(const Mesh& mesh);
+
 inline constexpr std::uint32_t kMaxTextureSide = 16384;
 
-// An image with row 0 at the top, in exactly one of two forms: linear values, or sRGB-encoded colours with a linear
-// alpha, which are decoded before they are interpolated. RGBA, not premultiplied.
+// An image with row 0 at the top, in exactly one of three forms: linear values, sRGB-encoded colours with a linear
+// alpha, which are decoded before they are interpolated, or linear values in 1 / 255. RGBA, not premultiplied.
 struct TextureDesc {
     std::uint32_t width = 0, height = 0;
     std::vector<float> linear;
     std::vector<std::uint8_t> srgb8;
+    std::vector<std::uint8_t> unorm8 = {};
 };
+// The same image in a quarter of the memory, if its linear values are all multiples of 1 / 255.
+TextureDesc compact(TextureDesc texture);
 std::vector<Texel> texels(const TextureDesc& texture);
 // Normal map of a surface whose height is the red channel, where one stands for `scale` texels. Repeats, like textures.
 TextureDesc normals_from_height(const TextureDesc& height, float scale);
@@ -280,8 +285,6 @@ struct SceneState {
 
 // kFeature* bits of everything that is drawn.
 std::uint32_t features(const SceneState& state);
-// The textures by their index, null where there is none, then the environment map if there is one.
-std::vector<std::shared_ptr<const TextureDesc>> all_textures(const SceneState& state);
 
 // Do two states of a session look the same from every camera, however they came about?
 bool same_world(const SceneState& a, const SceneState& b);

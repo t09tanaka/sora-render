@@ -3,7 +3,9 @@
 // queue records mirror src/hal/metal/wavefront.metal; ray traversal is this file's own.
 #include <atomic>
 #include <chrono>
+#include <cstring>
 
+#include "core/baked_texture.hpp"
 #include "hal/cpu_ref/bvh.hpp"
 #include "hal/cpu_ref/parallel.hpp"
 #include "hal/render_backend.hpp"
@@ -34,9 +36,33 @@ struct CpuMesh {
     Bvh blas;
 };
 
+// The smaller versions included, as the templates of sora/shared/texture.h take it.
+struct CpuImage {
+    const scene::BakedTexture* baked;
+    std::uint32_t width, height, levels;
+
+    Texel texel(std::uint32_t level, std::uint32_t x, std::uint32_t y) const {
+        const std::uint32_t channels = scene::channels_of(baked->format), size = scene::bytes_per_texel(baked->format) / channels;
+        const std::uint8_t* p =
+            &baked->levels[level][(std::size_t{y} * level_side(width, level) + x) * channels * size];
+        float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        for (std::uint32_t k = 0; k < channels; ++k, p += size) {
+            std::uint16_t half;
+            if (size == 1) v[k] = static_cast<float>(*p) / 255.0f;
+            else if (size == 4) std::memcpy(&v[k], p, 4);
+            else std::memcpy(&half, p, 2), v[k] = static_cast<float>(half) / 65535.0f;
+        }
+        if (baked->use == scene::TextureUse::Normal) return direction_texel(v[0], v[1]);
+        if (baked->srgb) return {{srgb_to_linear(v[0]), srgb_to_linear(v[1]), srgb_to_linear(v[2])}, v[3]};
+        return {{v[0], v[1], v[2]}, v[3]};
+    }
+    float spread(std::uint32_t level, std::uint32_t x, std::uint32_t y) const {
+        return static_cast<float>(baked->spread[level - 1][std::size_t{y} * level_side(width, level) + x]) / 255.0f;
+    }
+};
 struct CpuTexture {
-    std::shared_ptr<const scene::TextureDesc> source;
-    std::vector<Texel> texels;
+    scene::TextureView source;
+    std::shared_ptr<const scene::BakedTexture> baked;  // or null
 };
 
 struct Triangle {
@@ -78,14 +104,17 @@ public:
         meshes_.resize(state.meshes.size());
         for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);
 
-        materials_.assign(state.materials.size(), {});
-        for (std::size_t i = 0; i < materials_.size(); ++i)
-            if (state.materials[i].value) materials_[i] = *state.materials[i].value;
-        const auto images = scene::all_textures(state);
-        textures_.resize(images.size());
-        for (std::size_t i = 0; i < images.size(); ++i)
-            if (textures_[i].source != images[i])
-                textures_[i] = {images[i], images[i] ? scene::texels(*images[i]) : std::vector<Texel>{}};
+        scene::TextureViews views = scene::texture_views(state);
+        materials_ = std::move(views.materials);
+        std::vector<CpuTexture> textures;
+        for (const scene::TextureView& view : views.list) {
+            const auto old = std::find_if(textures_.begin(), textures_.end(), [&](const CpuTexture& t) { return t.source == view; });
+            CpuTexture& t = textures.emplace_back(view, old != textures_.end() ? old->baked : nullptr);
+            if (!view.image || t.baked) continue;
+            t.baked = std::make_shared<const scene::BakedTexture>(scene::bake(view));
+            stats.texture_bytes += t.baked->bytes();
+        }
+        textures_ = std::move(textures);
         scene::DrawList list = scene::build_draw_list(state);
         if (state.environment_map != sky_source_) {
             sky_table_ = state.environment_map ? scene::build_sky_table(*state.environment_map) : scene::SkyTable{};
@@ -183,6 +212,7 @@ private:
         bsdf_pdf_.resize(capacity);
         medium_.resize(capacity);
         straight_.resize(capacity);
+        cones_.resize(capacity);
         hits_.resize(capacity);
         rays_[0].items.resize(capacity);
         rays_[1].items.resize(capacity);
@@ -246,6 +276,7 @@ private:
         Vec3 origin = camera.position;
         Vec3 direction = distorted_direction(camera, frame_.optics, x, y, static_cast<float>(frame_.width),
                                              static_cast<float>(frame_.height));
+        cones_[path] = {0.0f, frame_.cone_scale * pixel_spread(camera, direction, frame_.height)};
         if (lens.radius > 0.0f) {
             const LensRay through = thin_lens_ray(camera, lens, frame_.optics, direction, random(w, path, kDimLens));
             origin = through.origin;
@@ -254,10 +285,13 @@ private:
         rays_[0].items[path] = {origin, 1e30f, direction, path};
     }
 
+    CpuImage image(std::uint32_t index) const {
+        const scene::BakedTexture& t = *textures_[index].baked;
+        return {&t, t.width, t.height, static_cast<std::uint32_t>(t.levels.size())};
+    }
+    // The image itself, at a point.
     Texel sample_texture(std::uint32_t index, Vec2 uv, bool clamp_rows) const {
-        const CpuTexture& texture = textures_[index];
-        const BilinearTap t = bilinear_tap(uv, texture.source->width, texture.source->height, clamp_rows);
-        return mix_texels(t, texture.texels[t.i00], texture.texels[t.i10], texture.texels[t.i01], texture.texels[t.i11]);
+        return sample_level(image(index), 0u, uv, clamp_rows);
     }
 
     Vec2 surface_uv(const CpuMesh& mesh, std::uint32_t primitive, float b1, float b2) const {
@@ -282,17 +316,20 @@ private:
                                     : 1.0f);
     }
 
-    Material textured(Material m, Vec2 uv) const {
-        if (m.base_color_tex != kNoTexture)
-            m.base_color = m.base_color * sample_texture(m.base_color_tex, uv, false).color;
-        if (m.roughness_tex != kNoTexture)
-            m.roughness = m.roughness * sample_texture(m.roughness_tex, uv, false).color.y;
-        if (m.metallic_tex != kNoTexture)
-            m.metallic = m.metallic * sample_texture(m.metallic_tex, uv, false).color.z;
-        if (m.emission_tex != kNoTexture)
-            m.emission = m.emission * sample_texture(m.emission_tex, uv, false).color;
-        return m;
+    // How the texture coordinates of a triangle change along its edges in the world.
+    static TriangleMap triangle_map(const CpuMesh& mesh, std::uint32_t primitive, const Triangle& t) {
+        TriangleMap map{t.v1 - t.v0, t.v2 - t.v0, vec2(0.0f, 0.0f), vec2(0.0f, 0.0f)};
+        if (!mesh.uvs.empty()) {
+            const Vec2 uv0 = mesh.uvs[mesh.indices[primitive * 3]] * -1.0f;
+            map.uv1 = mesh.uvs[mesh.indices[primitive * 3 + 1]] + uv0;
+            map.uv2 = mesh.uvs[mesh.indices[primitive * 3 + 2]] + uv0;
+        }
+        return map;
     }
+    struct Images {
+        const CpuBackend& backend;
+        CpuImage image(std::uint32_t index) const { return backend.image(index); }
+    };
 
     struct LightPoint;
     // Light that a point of an emitter sends towards d, on average over the rays that find a hole there.
@@ -372,7 +409,8 @@ private:
             const scene::DrawInstance& in = instances_[hit.instance];
             Material m = materials_[in.material];
             if (!is_pane(m)) break;
-            if (has(kFeatureTextures)) m = textured(m, surface_uv(meshes_[in.mesh], hit.primitive, hit.b1, hit.b2));
+            if (m.base_color_tex != kNoTexture)  // nothing else counts for a pane
+                m.base_color = m.base_color * sample_texture(m.base_color_tex, surface_uv(meshes_[in.mesh], hit.primitive, hit.b1, hit.b2), false).color;
             const Triangle tri = world_triangle(in, hit.primitive, lerp(in.transform.open, in.transform.close, t));
             const float cosine = -dot(normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)), direction);
             c = cross_face(c, m, hit.distance, f_abs(cosine), cosine > 0.0f);
@@ -510,9 +548,16 @@ private:
         const scene::DrawInstance& in = instances_[hit.instance];
         const CpuMesh& mesh = meshes_[in.mesh];
         Material material = materials_[in.material];
-        if (has(kFeatureTextures)) material = textured(material, surface_uv(mesh, hit.primitive, hit.b1, hit.b2));
         const Affine m = lerp(in.transform.open, in.transform.close, t);
         const Triangle tri = world_triangle(in, hit.primitive, m);
+        const Vec2 uv = surface_uv(mesh, hit.primitive, hit.b1, hit.b2);
+        TextureFootprint footprint = no_footprint();
+        RayCone cone = cones_[path];
+        cone.width += cone.spread * hit.distance;
+        if (has(kFeatureTextures)) {
+            footprint = cone_footprint(triangle_map(mesh, hit.primitive, tri), ray.direction, cone.width, depth == 0);
+            material = textured(Images{*this}, material, uv, footprint, false);
+        }
         const float b0 = 1.0f - hit.b1 - hit.b2;
         const Vec3 position = tri.v0 * b0 + tri.v1 * hit.b1 + tri.v2 * hit.b2;
         const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
@@ -528,11 +573,12 @@ private:
         const Vec3 wo = -ray.direction;
         SurfaceNormals normals = orient_normals(ng, ns, wo);
         const Tangents tangents = triangle_tangents(mesh, hit.primitive, tri);
-        if (has(kFeatureNormalMaps) && material.normal_tex != kNoTexture)
-            normals.shading = mapped_normal(
-                normals.geometric, normals.shading, wo, tangents,
-                sample_texture(material.normal_tex, surface_uv(mesh, hit.primitive, hit.b1, hit.b2), false).color,
-                material.normal_strength);
+        if (has(kFeatureNormalMaps) && material.normal_tex != kNoTexture) {
+            const NormalSample n = sample_normals(image(material.normal_tex), uv, footprint);
+            normals.shading =
+                mapped_normal(normals.geometric, normals.shading, wo, tangents, n.value, material.normal_strength);
+            material = with_spread(material, n.spread);
+        }
 
         const bool sky_lit = has(kFeatureEnvironmentMap | kFeatureSun);
         if (normals.front && in.first_light != kNoLight) {
@@ -670,6 +716,8 @@ private:
         throughput_[path] = throughput / survival;
         bsdf_pdf_[path] = pdf;
         straight_[path] = way;
+        if (!(way > 0.0f)) cone.spread += frame_.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
+        cones_[path] = cone;
         next.push({next_origin, 1e30f, wi, path});
     }
 
@@ -698,7 +746,7 @@ private:
     std::shared_ptr<const scene::SceneState> state_;
     std::vector<CpuMesh> meshes_;
     std::vector<Material> materials_;
-    std::vector<CpuTexture> textures_;  // the last one is the environment map, if there is one
+    std::vector<CpuTexture> textures_;  // by scene::TextureViews
     std::vector<scene::DrawInstance> instances_;
     std::vector<LightItem> lights_;
     SkyLights sky_{};
@@ -717,6 +765,7 @@ private:
     std::vector<std::uint32_t> medium_;  // the glass a path is in, by its material, or kNoMedium
     std::vector<float> straight_;        // how far a path has gone straight on through panes, see layers.h
     std::atomic<std::uint32_t> medium_shadow_rays_{0};
+    std::vector<RayCone> cones_;
     std::vector<HitItem> hits_;
     Queue<RayItem> rays_[2];
     Queue<ShadowRayItem> shadows_;

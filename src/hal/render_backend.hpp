@@ -40,6 +40,9 @@ struct RenderConfig {
     float exposure_ev = 0.0f;                    // display only
     Look look;                                   // display only
     std::uint32_t max_wave_rays = kMaxWaveRays;  // batch capacity, at most kMaxWaveRays
+    // Path tracing mode only: look textures up over what a ray stands for. False: at the points that rays hit, which is
+    // what an unfiltered reference needs.
+    bool texture_filter = true;
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
     // Fast mode only.
@@ -54,6 +57,7 @@ struct UploadStats {
     std::uint64_t vertex_upload_bytes = 0;    // meshes the backend had not seen before
     std::uint64_t vertex_reupload_bytes = 0;  // vertex data sent again for a known mesh
     std::uint64_t index_bytes = 0;
+    std::uint64_t texture_bytes = 0;  // of new images with their smaller versions, as they are kept
     std::uint32_t blas_builds = 0;
     std::uint32_t tlas_builds = 0;
     double build_ms = 0.0;

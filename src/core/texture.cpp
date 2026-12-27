@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "core/scene.hpp"
+#include "sora/shared/texture.h"
 
 namespace sora::scene {
 
@@ -17,14 +18,27 @@ std::vector<Texel> texels(const TextureDesc& texture) {
     }
     std::array<float, 256> decoded;
     for (std::size_t i = 0; i < decoded.size(); ++i) {
-        const double v = static_cast<double>(i) / 255.0;
-        decoded[i] = static_cast<float>(v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+        const float v = static_cast<float>(i) / 255.0f;
+        decoded[i] = texture.srgb8.empty() ? v : srgb_to_linear(v);
     }
+    const std::vector<std::uint8_t>& bytes = texture.srgb8.empty() ? texture.unorm8 : texture.srgb8;
     for (std::size_t i = 0; i < out.size(); ++i) {
-        const std::uint8_t* v = &texture.srgb8[i * 4];
+        const std::uint8_t* v = &bytes[i * 4];
         out[i] = {{decoded[v[0]], decoded[v[1]], decoded[v[2]]}, static_cast<float>(v[3]) / 255.0f};
     }
     return out;
+}
+
+TextureDesc compact(TextureDesc texture) {
+    std::vector<std::uint8_t> bytes(texture.linear.size());
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const float v = texture.linear[i];
+        if (!(v >= 0.0f && v <= 1.0f)) return texture;
+        bytes[i] = static_cast<std::uint8_t>(v * 255.0f + 0.5f);
+        if (static_cast<float>(bytes[i]) / 255.0f != v) return texture;
+    }
+    if (!bytes.empty()) texture = {texture.width, texture.height, {}, {}, std::move(bytes)};
+    return texture;
 }
 
 TextureDesc normals_from_height(const TextureDesc& height, float scale) {

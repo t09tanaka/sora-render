@@ -1,5 +1,6 @@
 #include "hal/render_backend.hpp"
 
+#include "core/baked_texture.hpp"
 #include "hal/cpu_ref/parallel.hpp"
 #include "sora/shared/tonemap.h"
 
@@ -62,7 +63,10 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.max_bounces = c.max_bounces;
     f.light_count = light_count;
     f.total_spp = c.spp;
-    f.environment_tex = state.environment_map ? static_cast<std::uint32_t>(state.textures.size()) : kNoTexture;
+    f.environment_tex = state.environment_map ? scene::kEnvironmentView : kNoTexture;
+    // Samples share the pixel, so each stands for less of it the more there are, and the image converges to the
+    // unfiltered one.
+    if (c.texture_filter) f.cone_scale = 1.0f / std::sqrt(static_cast<float>(c.spp));
     f.lens = scene::camera_lens(camera);
     // The fast mode is a plain pinhole, without distortion.
     if (c.mode == RenderMode::kPathTrace) f.optics = scene::camera_optics(camera);
@@ -112,6 +116,7 @@ namespace {
 void add(UploadStats& sum, const UploadStats& s) {
     sum.vertex_upload_bytes += s.vertex_upload_bytes;
     sum.vertex_reupload_bytes += s.vertex_reupload_bytes;
+    sum.texture_bytes += s.texture_bytes;
     sum.index_bytes += s.index_bytes;
     sum.blas_builds += s.blas_builds;
     sum.tlas_builds += s.tlas_builds;

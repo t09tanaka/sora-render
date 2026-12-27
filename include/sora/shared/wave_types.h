@@ -106,8 +106,9 @@ struct FrameParams {
     u32 environment_tex;  // or kNoTexture
     Lens lens;
     LensOptics optics;
+    float cone_scale;  // share of the footprint of a pixel that a sample stands for in textures, zero for a point
 };
-static_assert(sizeof(FrameParams) == 128, "FrameParams layout");
+static_assert(sizeof(FrameParams) == 132, "FrameParams layout");
 
 // One batch: `pixel_count * sample_count` paths, path_id = pixel * sample_count + sample.
 struct WaveParams {

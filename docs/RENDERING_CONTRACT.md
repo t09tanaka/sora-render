@@ -94,8 +94,26 @@ Single scattering only, unless `multiscatter` (3.5) asks for more.
 
 Meshes may carry texture coordinates `(u, v)`, interpolated like positions; without them they are `(0, 0)`. `(0, 0)` is
 the lower left corner of the image and `(1, 1)` the upper right one. Images repeat. Values are interpolated bilinearly
-between texel centres, after sRGB data have been decoded. There is no other filter: samples within the pixel do that.
+between texel centres, after sRGB data have been decoded.
 The base colour is multiplied by the RGB of its texture, the roughness by green, metallic by blue, the emission by RGB.
+
+Every path carries a cone, and base colour, roughness, metallic and normals are averaged over what it covers. With `n`
+samples per pixel the cone from the camera is `1 / sqrt(n)` as wide as the pixel, so the image converges to that of the
+image textures at the points that rays hit, which is what `--texture-filter off` shows with any number of samples.
+
+- A scattering event with the density `p` widens the cone by `1 / (4 sqrt(n p))` per unit of length. A perfect mirror does
+  not widen it, nor does its curvature.
+- At the first hit the cone covers an ellipse, with the axes `w` and `w / cosine`; later the circle `w`. Up to 8 lookups lie
+  along the longer axis. Each takes the level at which a texel is as large as what is left of the ellipse, or two levels
+  and what lies between them. Where the ellipse is not larger than a texel, that is the image itself, unfiltered.
+- Each level has half the width and height of the one before, rounded down, and the mean of the area that a texel covers.
+  Colours are averaged linearly, weighted by alpha. Roughness is averaged as `alpha^2 = roughness^4`, the measure in
+  which the variances of slopes add up. Normals are added up; the length `L` of the mean, before it is normalised, says
+  how far they spread, `s = 2 (1 - L) / L` (Toksvig), and the widths of the specular lobe and the coat become
+  `sqrt(alpha^2 + normal_strength^2 s)`, one at most.
+- Holes, emission and the environment map are always read from the image itself. The first are decisions of single rays,
+  and light samples have to see the same light as the rays that find it.
+
 
 ### 3.2 Holes
 
@@ -244,8 +262,8 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   something in front of the light, be it a part of its own mesh, or another light; or the light also
   scatters light, so that both have to be seen together. Detail of the light on a surface below the size of
   a pixel is lost.
-- **Textures and glass.** Colour and roughness of a textured surface are averaged over the pixel, with up to 8 x 8
-  lookups. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
+- **Textures and glass.** Colour, roughness, metallic and emission of a textured surface are averaged over the whole pixel as in
+  3.1, whatever `spp` is. Normal maps are left out but for their spread, which widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
   surface that is lit and filtered as if it were seen directly.
 - **Veil.** Light of lamps scattered in fog on the way to that surface, and whatever glass shows besides it, are
   estimated apart from it, with a history and a filter of their own.

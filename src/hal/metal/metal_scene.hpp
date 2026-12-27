@@ -3,6 +3,7 @@
 
 #include <vector>
 
+#include "core/baked_texture.hpp"
 #include "hal/metal/fast_types.h"
 #include "hal/metal/metal_context.hpp"
 #include "hal/render_backend.hpp"
@@ -32,7 +33,7 @@ public:
     id<MTLBuffer> instances, materials, lights;  // GpuInstance, Material, LightItem
     id<MTLBuffer> light_triangles, light_table;  // LightTriangle, AliasEntry
     id<MTLBuffer> light_motion;                  // LightMotion
-    id<MTLBuffer> textures;                      // GpuTexture; the last one is the environment map, if there is one
+    id<MTLBuffer> textures;                      // GpuTexture, by scene::TextureViews
 
     // Only the path tracing mode uses these.
     SkyLights sky{};
@@ -46,8 +47,9 @@ private:
     };
 
     struct Texture {
-        std::shared_ptr<const scene::TextureDesc> source;
-        id<MTLBuffer> texels;
+        scene::TextureView source;
+        id<MTLTexture> image, spread;  // nil without a source; the second one only of normal maps
+        GpuTexture gpu;
     };
 
     // What a light is, whatever else is drawn before it.
@@ -60,7 +62,7 @@ private:
 
     void replace(const scene::Snapshot& snapshot, UploadStats& stats);
     void sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& mesh, UploadStats& stats);
-    void sync_textures(const scene::SceneState& state);
+    void sync_textures(const std::vector<scene::TextureView>& views, UploadStats& stats);
     void sync_sky(const scene::SceneState& state, const scene::DrawList& list);
     void build_instances(const scene::DrawList& list);
     void build_tlas(const scene::DrawList& list);

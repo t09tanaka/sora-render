@@ -5,6 +5,38 @@
 
 namespace sora::hal {
 
+namespace {
+
+MTLPixelFormat pixel_format(scene::TexelFormat format) {
+    switch (format) {
+        case scene::TexelFormat::R8: return MTLPixelFormatR8Unorm;
+        case scene::TexelFormat::RG8: return MTLPixelFormatRG8Unorm;
+        case scene::TexelFormat::RGBA8: return MTLPixelFormatRGBA8Unorm;
+        case scene::TexelFormat::R16: return MTLPixelFormatR16Unorm;
+        case scene::TexelFormat::RG16: return MTLPixelFormatRG16Unorm;
+        case scene::TexelFormat::RGBA16: return MTLPixelFormatRGBA16Unorm;
+        case scene::TexelFormat::R32F: return MTLPixelFormatR32Float;
+        case scene::TexelFormat::RG32F: return MTLPixelFormatRG32Float;
+        case scene::TexelFormat::RGBA32F: return MTLPixelFormatRGBA32Float;
+    }
+    return MTLPixelFormatInvalid;
+}
+
+id<MTLTexture> make_texture(MetalContext& context, scene::TexelFormat format, std::uint32_t width, std::uint32_t height,
+                            const std::vector<std::vector<std::uint8_t>>& levels) {
+    id<MTLTexture> texture = context.texture(pixel_format(format), width, height, levels.size());
+    for (std::uint32_t k = 0; k < levels.size(); ++k) {
+        const std::uint32_t w = level_side(width, k), h = level_side(height, k);
+        [texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                   mipmapLevel:k
+                     withBytes:levels[k].data()
+                   bytesPerRow:std::size_t{w} * scene::bytes_per_texel(format)];
+    }
+    return texture;
+}
+
+}  // namespace
+
 UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
     const auto start = Clock::now();
     UploadStats stats;
@@ -26,11 +58,9 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::DrawList list = scene::build_draw_list(state);
     meshes_.resize(state.meshes.size());
     for (std::size_t i = 0; i < meshes_.size(); ++i) sync_mesh(state.meshes[i], meshes_[i], stats);
-    sync_textures(state);
-    std::vector<Material> values(state.materials.size());
-    for (std::size_t i = 0; i < values.size(); ++i)
-        if (state.materials[i].value) values[i] = *state.materials[i].value;
-    materials = context_->shared_buffer(values);
+    const scene::TextureViews views = scene::texture_views(state);
+    sync_textures(views.list, stats);
+    materials = context_->shared_buffer(views.materials);
     moving_ = std::any_of(list.instances.begin(), list.instances.end(), [](const scene::DrawInstance& in) {
         return !(in.transform.open == in.transform.close);
     });
@@ -103,15 +133,38 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
     dst.points_version = src.points_version;
 }
 
-void MetalScene::sync_textures(const scene::SceneState& state) {
-    const auto images = scene::all_textures(state);
-    textures_.resize(images.size());
-    std::vector<GpuTexture> data(images.size());
-    for (std::size_t i = 0; i < images.size(); ++i) {
-        if (textures_[i].source != images[i])
-            textures_[i] = {images[i], images[i] ? context_->shared_buffer(scene::texels(*images[i])) : nil};
-        if (images[i]) data[i] = {textures_[i].texels.gpuAddress, images[i]->width, images[i]->height};
+void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, UploadStats& stats) {
+    std::vector<Texture> next;
+    std::vector<GpuTexture> data;
+    for (const scene::TextureView& view : views) {
+        const auto old = std::find_if(textures_.begin(), textures_.end(), [&](const Texture& t) { return t.source == view; });
+        Texture& t = next.emplace_back(old != textures_.end() ? *old : Texture{view, nil, nil, {}});
+        if (view.image && !t.image) {
+            const scene::BakedTexture baked = scene::bake(view);
+            t.image = make_texture(*context_, baked.format, baked.width, baked.height, baked.levels);
+            t.gpu = {t.image.gpuResourceID._impl, 0, baked.width, baked.height, static_cast<u32>(baked.levels.size()),
+                     (baked.srgb ? kTexelSrgb : 0u) | (baked.use == scene::TextureUse::Normal ? kTexelDirection : 0u) |
+                         (baked.opaque ? kTexelOpaque : 0u)};
+            if (!baked.spread.empty()) {
+                t.spread = make_texture(*context_, scene::TexelFormat::R8, level_side(baked.width, 1),
+                                        level_side(baked.height, 1), baked.spread);
+                t.gpu.spread = t.spread.gpuResourceID._impl;
+            }
+            stats.texture_bytes += baked.bytes();
+        }
+        data.push_back(t.gpu);
     }
+    if (stats.texture_bytes > 0) {  // what the CPU has written is not laid out the way the GPU reads best
+        id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        for (const Texture& t : next)
+            for (id<MTLTexture> image : {t.image, t.spread})
+                if (image) [blit optimizeContentsForGPUAccess:image];
+        [blit endEncoding];
+        [commands commit];
+        wait_for(commands);
+    }
+    textures_ = std::move(next);
     textures = context_->shared_buffer(data);
 }
 
@@ -152,8 +205,10 @@ void MetalScene::build_tlas(const scene::DrawList& list) {
         if (m.normals) resident_.push_back(m.normals);
         if (m.uvs) resident_.push_back(m.uvs);
     }
-    for (const Texture& t : textures_)
-        if (t.texels) resident_.push_back(t.texels);
+    for (const Texture& t : textures_) {
+        if (t.image) resident_.push_back(t.image);
+        if (t.spread) resident_.push_back(t.spread);
+    }
 
     static_assert(sizeof(MTLPackedFloat4x3) == sizeof(Affine));
     MTLInstanceAccelerationStructureDescriptor* descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];

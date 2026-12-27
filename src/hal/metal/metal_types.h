@@ -2,12 +2,15 @@
 #ifndef SORA_HAL_METAL_TYPES_H
 #define SORA_HAL_METAL_TYPES_H
 
+#include "sora/shared/texture.h"
 #include "sora/shared/wave_types.h"
 
 #if defined(__METAL_VERSION__)
 #define SORA_GPU_POINTER(type) device const type*
+#define SORA_GPU_TEXTURE metal::texture2d<float>
 #else
 #define SORA_GPU_POINTER(type) unsigned long long  // MTLBuffer.gpuAddress
+#define SORA_GPU_TEXTURE unsigned long long        // MTLTexture.gpuResourceID
 #endif
 
 namespace sora {
@@ -23,11 +26,16 @@ struct GpuInstance {
 };
 static_assert(sizeof(GpuInstance) == 136, "GpuInstance layout");
 
+// What is special about the texels of an image: bits of GpuTexture::kind.
+SORA_CONSTANT u32 kTexelSrgb = 1u;
+SORA_CONSTANT u32 kTexelDirection = 2u;  // see direction_texel()
+SORA_CONSTANT u32 kTexelOpaque = 4u;     // every alpha is one
 struct GpuTexture {
-    SORA_GPU_POINTER(Texel) texels;
-    u32 width, height;
+    SORA_GPU_TEXTURE image;
+    SORA_GPU_TEXTURE spread;  // of normal maps with more than one level, starting with that of level 1
+    u32 width, height, levels, kind;
 };
-static_assert(sizeof(GpuTexture) == 16, "GpuTexture layout");
+static_assert(sizeof(GpuTexture) == 32, "GpuTexture layout");
 
 // Queue lengths and indirect dispatch arguments, rewritten by the GPU for every bounce.
 struct QueueState {
@@ -81,6 +89,7 @@ SORA_CONSTANT u32 kBufProfiles = 22u;  // EmissionProfile, by material
 SORA_CONSTANT u32 kBufSky = 23u;       // SkyLights
 SORA_CONSTANT u32 kBufSkyTable = 24u;  // SkyTexel
 SORA_CONSTANT u32 kBufCameraMotion = 25u;  // CameraMotion
+SORA_CONSTANT u32 kBufCones = 26u;  // of every path: RayCone, only with textures
 
 // Function constant of wavefront.metal: the kFeature* bits of the scene.
 SORA_CONSTANT u32 kConstantFeatures = 0u;

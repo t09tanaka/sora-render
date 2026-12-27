@@ -8,6 +8,7 @@
 #include "sora/shared/lights.h"
 #include "sora/shared/restir.h"
 #include "sora/shared/shutter.h"
+#include "sora/shared/texture.h"
 #include "sora/shared/tonemap.h"
 
 __attribute__((device)) float use_shared_headers(sora::Material m, sora::Vec3 wo, sora::u32 i) {
@@ -58,4 +59,18 @@ __attribute__((device)) float use_lights(sora::SkyLights sky, sora::EmissionProf
     const sora::u32 texel = sora::texel_at(sora::texel_uv(i, i, c.u.x, c.u.y, 4u, 2u), 4u, 2u);
     const float pdf = sora::in_sun(sky, d) ? sora::sun_pdf(sky) : sora::map_pdf((float)texel, d);
     return pdf * sora::emission_shape(p, n, d, d) * sora::table_slot(c.share, 4u).fraction;
+}
+
+struct OneTexel {
+    sora::u32 width, height, levels;
+    __attribute__((device)) sora::Texel texel(sora::u32, sora::u32, sora::u32) const { return {sora::vec3(1.0f), 1.0f}; }
+    __attribute__((device)) float spread(sora::u32, sora::u32, sora::u32) const { return 0.0f; }
+};
+struct OneImage {
+    __attribute__((device)) OneTexel image(sora::u32) const { return {1u, 1u, 1u}; }
+};
+__attribute__((device)) sora::Material use_textures(sora::Material m, sora::TriangleMap t, sora::Vec3 d, float width) {
+    const sora::TextureFootprint f = sora::cone_footprint(t, d, width, true);
+    m = sora::textured(OneImage{}, m, t.uv1, f, true);
+    return sora::with_spread(m, sora::sample_normals(OneTexel{1u, 1u, 1u}, t.uv1, f).spread);
 }

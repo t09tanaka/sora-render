@@ -122,6 +122,8 @@ private:
         const std::size_t straight = (features_ & kFeaturePanes) ? capacity_ : 1;
         if (!straight_ || straight_.length < straight * sizeof(float))
             straight_ = context_.buffer(straight * sizeof(float), gpu_only);
+        const std::size_t cones = (features_ & kFeatureTextures) ? capacity_ : 1;
+        if (!cones_ || cones_.length < cones * sizeof(RayCone)) cones_ = context_.buffer(cones * sizeof(RayCone), gpu_only);
         if (pixels > film_pixels_) {
             film_ = context_.buffer(pixels * sizeof(Vec3), gpu_only);
             film_pixels_ = pixels;
@@ -201,6 +203,7 @@ private:
         [e setBytes:&scene_.state()->fog length:sizeof(Fog) atIndex:kBufFog];
         [e setBuffer:medium_ offset:0 atIndex:kBufMedium];
         [e setBuffer:straight_ offset:0 atIndex:kBufStraight];
+        [e setBuffer:cones_ offset:0 atIndex:kBufCones];
         [e setBuffer:scene_.profiles offset:0 atIndex:kBufProfiles];
         [e setBytes:&camera_motion_ length:sizeof camera_motion_ atIndex:kBufCameraMotion];
         [e setBytes:&scene_.sky length:sizeof(SkyLights) atIndex:kBufSky];
@@ -280,7 +283,7 @@ private:
     std::map<std::pair<bool, std::uint32_t>, Pipelines> compiled_;  // by that and the features of the scene
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
-    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, rays_[2], hits_, shadows_, queues_, film_;
+    id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
     Batch batches_[2];
 
     // Of the frame being encoded.

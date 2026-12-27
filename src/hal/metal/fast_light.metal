@@ -538,7 +538,7 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     if (hit.instance == kNoHit) return throughput * sky(f, r, direction);
     const Vec3 wo = -direction;
     const Surface s = surface_at(r, hit, wo, t);
-    Material m = kTextures ? material_at(r, hit) : r.materials[s.material];
+    Material m = kTextures ? material_at(r, hit, direction, hit.distance * bounce_spread(pdf), t, false) : r.materials[s.material];
     if (kGlass && solid) m.transmission = 0.0f;
     Vec3 light = vec3(0.0f);
     if (s.cos_front > 0.0f && s.first_light != kNoLight) {

@@ -52,18 +52,6 @@ static Triangle world_triangle(device const GpuInstance& in, u32 primitive, Affi
     return t;
 }
 
-static Texel sample_texture(World world, u32 index, Vec2 uv, bool clamp_rows) {
-    const GpuTexture texture = world.textures[index];
-    const BilinearTap t = bilinear_tap(uv, texture.width, texture.height, clamp_rows);
-    return mix_texels(t, texture.texels[t.i00], texture.texels[t.i10], texture.texels[t.i01], texture.texels[t.i11]);
-}
-
-static Vec2 surface_uv(device const GpuInstance& in, u32 primitive, float b1, float b2) {
-    if (!in.uvs) return vec2(0.0f, 0.0f);
-    return Vec2(in.uvs[in.indices[primitive * 3]]) * (1.0f - b1 - b2) +
-           Vec2(in.uvs[in.indices[primitive * 3 + 1]]) * b1 + Vec2(in.uvs[in.indices[primitive * 3 + 2]]) * b2;
-}
-
 static Tangents triangle_tangents(device const GpuInstance& in, u32 primitive, Triangle t) {
     Vec2 a = vec2(0.0f, 0.0f), b = a;
     if (in.uvs) {
@@ -78,20 +66,8 @@ static float surface_coverage(World world, device const GpuInstance& in, u32 pri
     const Material m = world.materials[in.material];
     float alpha = 1.0f;
     if (m.base_color_tex != kNoTexture)
-        alpha = sample_texture(world, m.base_color_tex, surface_uv(in, primitive, b1, b2), false).alpha;
+        alpha = surface_alpha(world.textures, m.base_color_tex, in, primitive, b1, b2);
     return coverage(m, alpha);
-}
-
-static Material textured(World world, Material m, Vec2 uv) {
-    if (m.base_color_tex != kNoTexture)
-        m.base_color = m.base_color * sample_texture(world, m.base_color_tex, uv, false).color;
-    if (m.roughness_tex != kNoTexture)
-        m.roughness = m.roughness * sample_texture(world, m.roughness_tex, uv, false).color.y;
-    if (m.metallic_tex != kNoTexture)
-        m.metallic = m.metallic * sample_texture(world, m.metallic_tex, uv, false).color.z;
-    if (m.emission_tex != kNoTexture)
-        m.emission = m.emission * sample_texture(world, m.emission_tex, uv, false).color;
-    return m;
 }
 
 // Closest hit farther away than `from`, or with `any` any hit, at shutter time t. A ray that finds a hole starts over
@@ -135,7 +111,9 @@ static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, floa
         device const GpuInstance& in = world.instances[hit.instance];
         Material m = world.materials[in.material];
         if (!is_pane(m)) break;
-        if (kTextures) m = textured(world, m, surface_uv(in, hit.primitive, hit.b1, hit.b2));
+        if (kTextures && m.base_color_tex != kNoTexture)  // nothing else counts for a pane
+            m.base_color = m.base_color * sample_texture(world.textures, m.base_color_tex,
+                                                         surface_uv(in, hit.primitive, hit.b1, hit.b2), false).color;
         const Triangle tri = world_triangle(in, hit.primitive, lerp(Affine(in.open), Affine(in.close), t));
         const float cosine = -dot(normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)), direction);
         c = cross_face(c, m, hit.distance, f_abs(cosine), cosine > 0.0f);
@@ -191,7 +169,7 @@ static Vec3 light_emission(World world, LightPoint p, Vec3 d) {
     if (kTextures) {
         const u32 texture = world.materials[in.material].emission_tex;
         const Vec2 uv = surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
-        if (texture != kNoTexture) emission = emission * sample_texture(world, texture, uv, false).color;
+        if (texture != kNoTexture) emission = emission * sample_texture(world.textures, texture, uv, false).color;
     }
     if (kCutouts)
         emission = emission * surface_coverage(world, in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
@@ -229,7 +207,7 @@ static SkyPoint sample_sky(World world, Sky sky, u32 environment_tex, u32 source
     const u32 column = v.y < in_columns.threshold ? x.index : in_columns.alias;
     const Vec2 uv = texel_uv(column, row, x.fraction, y.fraction, s.map_width, s.map_height);
     p.direction = equirect_direction(uv);
-    p.radiance = sample_texture(world, environment_tex, uv, true).color;
+    p.radiance = sample_texture(world.textures, environment_tex, uv, true).color;
     p.pdf = map_pdf(columns[column].density, p.direction);
     return p;
 }
@@ -244,7 +222,7 @@ static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3
             const u32 texel = texel_at(uv, sky.lights.map_width, sky.lights.map_height);
             weight = mis_power(pdf, sky.lights.map_share * map_pdf(sky.table[sky.lights.map_height + texel].density, d));
         }
-        sum = sum + sample_texture(world, frame.environment_tex, uv, true).color * weight;
+        sum = sum + sample_texture(world.textures, frame.environment_tex, uv, true).color * weight;
     }
     if (kSun) {
         const SkyLights s = sky.lights;
@@ -262,6 +240,7 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
                    device u32* medium [[buffer(kBufMedium)]],
                    device float* straight [[buffer(kBufStraight)]],
+                   device RayCone* cones [[buffer(kBufCones)]],
                    device RayItem* rays [[buffer(kBufRaysOut)]],
                    device QueueState& queues [[buffer(kBufQueues)]],
                    u32 path [[thread_position_in_grid]]) {
@@ -285,6 +264,12 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     ray.origin = camera.position;
     ray.t_max = 1e30f;
     ray.direction = distorted_direction(camera, frame.optics, x, y, float(frame.width), float(frame.height));
+    if (kTextures) {
+        RayCone cone;
+        cone.width = 0.0f;
+        cone.spread = frame.cone_scale * pixel_spread(camera, ray.direction, frame.height);
+        cones[path] = cone;
+    }
     if (lens.radius > 0.0f) {
         const LensRay through =
             thin_lens_ray(camera, lens, frame.optics, ray.direction, path_random(frame, wave, path, kDimLens));
@@ -420,7 +405,7 @@ struct Scattering {
 static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
                           device Vec3* radiance, device float* bsdf_pdf, device u32* media, device float* straight,
-                          constant Fog& fog, World world, Sky sky) {
+                          device RayCone* cones, constant Fog& fog, World world, Sky sky) {
     Scattering out;
     out.continues = out.lit = false;
     const u32 path = ray.path_id;
@@ -435,9 +420,18 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     const float t = time[path];
     device const GpuInstance& in = world.instances[hit.instance];
     Material material = world.materials[in.material];
-    if (kTextures) material = textured(world, material, surface_uv(in, hit.primitive, hit.b1, hit.b2));
     const Affine m = lerp(Affine(in.open), Affine(in.close), t);
     const Triangle tri = world_triangle(in, hit.primitive, m);
+    const Vec2 uv = kTextures ? surface_uv(in, hit.primitive, hit.b1, hit.b2) : vec2(0.0f, 0.0f);
+    TextureFootprint footprint;
+    RayCone cone;
+    if (kTextures) {
+        cone = cones[path];
+        cone.width += cone.spread * hit.distance;
+        footprint = cone_footprint(triangle_map(in, hit.primitive, tri.v1 - tri.v0, tri.v2 - tri.v0), ray.direction, cone.width,
+                                   stage.depth == 0u);
+        material = textured(GpuImages{world.textures}, material, uv, footprint, false);
+    }
     const float b0 = 1.0f - hit.b1 - hit.b2;
     const Vec3 position = tri.v0 * b0 + tri.v1 * hit.b1 + tri.v2 * hit.b2;
     const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
@@ -454,11 +448,12 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     SurfaceNormals normals = orient_normals(ng, ns, wo);
     Tangents tangents;
     if (kNormalMaps || kLayers) tangents = triangle_tangents(in, hit.primitive, tri);
-    if (kNormalMaps && material.normal_tex != kNoTexture)
-        normals.shading = mapped_normal(
-            normals.geometric, normals.shading, wo, tangents,
-            sample_texture(world, material.normal_tex, surface_uv(in, hit.primitive, hit.b1, hit.b2), false).color,
-            material.normal_strength);
+    if (kNormalMaps && material.normal_tex != kNoTexture) {
+        const NormalSample n = sample_normals(GpuImages{world.textures}.image(material.normal_tex), uv, footprint);
+        normals.shading =
+            mapped_normal(normals.geometric, normals.shading, wo, tangents, n.value, material.normal_strength);
+        material = with_spread(material, n.spread);
+    }
 
     if (normals.front && in.first_light != kNoLight) {
         float weight = 1.0f;
@@ -594,6 +589,10 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     if (is_black(throughput) || lobe.y >= survival) return out;
     throughputs[path] = throughput / survival;
     bsdf_pdf[path] = pdf;
+    if (kTextures) {
+        if (!(way > 0.0f)) cone.spread += frame.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
+        cones[path] = cone;
+    }
     if (kPanes) straight[path] = way;
     out.continues = true;
     out.ray.origin = next_origin;
@@ -613,6 +612,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device float* bsdf_pdf [[buffer(kBufBsdfPdf)]],
                   device u32* media [[buffer(kBufMedium)]],
                   device float* straight [[buffer(kBufStraight)]],
+                  device RayCone* cones [[buffer(kBufCones)]],
                   device const RayItem* rays [[buffer(kBufRaysIn)]],
                   device RayItem* next_rays [[buffer(kBufRaysOut)]],
                   device const HitItem* hits [[buffer(kBufHits)]],
@@ -633,7 +633,8 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     s.continues = s.lit = false;
     // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
-        s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, fog,
+        s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, cones,
+                    fog,
                     {instances, materials, lights, textures, profiles}, {sky, sky_table});
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
