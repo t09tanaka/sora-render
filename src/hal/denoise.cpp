@@ -26,7 +26,7 @@ bool oidn_available() { return true; }
 void denoise_oidn(RenderOutput& out) {
     check_images(out);
     // The CPU device takes none of the GPU memory that the renderer is allowed.
-    static const oidn::DeviceRef device = [] {
+    static oidn::DeviceRef device = [] {
         oidn::DeviceRef d = oidn::newDevice(oidn::DeviceType::CPU);
         d.commit();
         return d;
