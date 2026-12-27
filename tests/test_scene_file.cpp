@@ -1,4 +1,6 @@
 // OBJ and MTL files, images as textures, and scene files.
+#include "png_file.hpp"
+#include "sora/shared/texture.h"
 #include "test_util.hpp"
 
 #include <cstring>
@@ -106,7 +108,7 @@ void test_images() {
     const auto colors = io::load_image(png, true);
     CHECK(colors.width == 2 && colors.height == 2 && colors.srgb8 == opaque && colors.linear.empty());
     const auto numbers = io::load_image(png, false);
-    CHECK(numbers.srgb8.empty() && numbers.linear.size() == 16 && numbers.linear[5] == 128.0f / 255.0f);
+    CHECK(numbers.srgb8.empty() && numbers.linear.empty() && numbers.unorm8 == opaque);  // never in floats on the way
 
     const std::vector<std::uint8_t> clear = {255, 0, 0, 0, 0, 128, 0, 7};
     const std::string qoi = (directory / "clear.qoi").string();
@@ -147,6 +149,47 @@ void test_images() {
     CHECK(contains(complaint([&] { io::load_image(row, true); }), "16384"));
     const std::string wide = "qoif" + std::string("\0\0\x40\x01\0\0\x40\0\4\0\0\0\0\0\0\0\0\1", 18);
     CHECK(contains(complaint([&] { io::load_image(write("wide.qoi", wide), true); }), "16384"));
+}
+
+// Numbers are read as they are in the file, whatever gamma it claims, and colours of transparent pixels survive.
+void test_deep_images() {
+    const auto read = [](int color_type, double gamma, const std::vector<std::uint16_t>& samples, bool srgb) {
+        const int channels = color_type == 0 ? 1 : color_type == 2 ? 3 : color_type == 4 ? 2 : 4;
+        const auto width = static_cast<std::uint32_t>(samples.size()) / static_cast<std::uint32_t>(channels);
+        const std::vector<std::uint8_t> bytes = test::png_file(width, 1, 16, color_type, gamma, test::big_endian(samples));
+        const auto image = io::load_image(write("deep.png", std::string(bytes.begin(), bytes.end())), srgb);
+        CHECK(image.width == width && image.linear.size() == std::size_t{width} * 4);
+        return image.linear;
+    };
+    const auto same = [](const std::vector<float>& a, const std::vector<float>& b, float tolerance) {
+        bool all = a.size() == b.size();
+        for (std::size_t i = 0; all && i < a.size(); ++i) all = std::abs(a[i] - b[i]) <= tolerance;
+        if (!all) for (float v : a) std::printf("  %.6f", static_cast<double>(v));
+        if (!all) std::printf("\n");
+        return all;
+    };
+    const auto unit = [](int v) { return static_cast<float>(v) / 65535.0f; };
+    const float half = unit(32768), little = unit(1000);
+    for (double gamma : {1.0, 0.45455, 0.0}) {
+        CHECK(same(read(0, gamma, {32768, 1000, 65535}, false),
+                   {half, half, half, 1, little, little, little, 1, 1, 1, 1, 1}, 2e-6f));
+        CHECK(same(read(2, gamma, {32768, 1000, 65535}, false), {half, little, 1, 1}, 2e-6f));
+        CHECK(same(read(4, gamma, {32768, 0, 1000, 32768}, false), {half, half, half, 0, little, little, little, half}, 2e-6f));
+        CHECK(same(read(6, gamma, {32768, 1000, 65535, 0, 1000, 32768, 0, 1000}, false),
+                   {half, little, 1, 0, little, half, 0, little}, 2e-6f));
+    }
+    const float decoded = srgb_to_linear(half);
+    CHECK(same(read(6, 0.0, {32768, 32768, 65535, 0}, true), {decoded, decoded, 1, 0}, 1e-3f));
+}
+
+// C strings end at a NUL, so names with one could be neither looked up nor told apart.
+void test_nul_characters() {
+    for (const char* text : {R"({"meshes": {"a\u0000b": {"primitive": "box"}}})", R"({"textures": {"\u0000": {"image": "a.png"}}})",
+                             R"({"materials": {"a": {}, "a\u0000": {}}})", R"({"camera\u0000": {}})",
+                             R"({"materials": {"a": {"rough\u0000ness": 1}}})", R"({"meshes": {"a": {"primitive": "box\u0000"}}})"})
+        CHECK(contains(complaint([&] { io::load_scene(write("nul.json", text)); }), "NUL"));
+    CHECK(contains(complaint([] { io::load_shot(write("nul.json", R"({"seed\u0000x": 5})")); }), "NUL"));
+    CHECK(contains(complaint([] { io::load_lens_profile(write("nul.json", R"({"name": "a\u0000"})")); }), "NUL"));
 }
 
 hal::RenderOutput render(hal::RenderBackend& backend, const Snapshot& snapshot) {
@@ -387,6 +430,8 @@ int main() {
     directory = pattern;
     test_obj();
     test_images();
+    test_deep_images();
+    test_nul_characters();
     test_sun_and_spots();
     test_scene();
     test_layered_materials();

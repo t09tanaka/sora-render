@@ -54,9 +54,10 @@ private:
         auto group = root.object(key);
         if (!group) return;
         for (const std::string& name : group->keys()) {
-            JsonObject item = *group->object(name);
-            read(name, item);
-            item.finish();
+            std::optional<JsonObject> item = group->object(name);
+            if (!item) group->fail(name, "cannot be read");
+            read(name, *item);
+            item->finish();
         }
     }
 
@@ -254,7 +255,7 @@ private:
         // Holes in an image of their own become the alpha of the colours.
         const TextureDesc mask = load_image(source.opacity_map, false);
         TextureDesc colors{mask.width, mask.height, {}, {}};
-        if (source.base_color_map.empty()) colors.linear.assign(mask.linear.size(), 1.0f);
+        if (source.base_color_map.empty()) colors.unorm8.assign(std::size_t{mask.width} * mask.height * 4, 255);
         else colors = load_image(source.base_color_map, true);
         if (colors.width != mask.width || colors.height != mask.height)
             throw std::runtime_error(source.opacity_map + ": must have the size of " + source.base_color_map);

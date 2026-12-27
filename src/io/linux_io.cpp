@@ -46,6 +46,14 @@ std::uint32_t integer(const std::string& key, json_object* obj) {
     return static_cast<std::uint32_t>(v);
 }
 
+// Does the text contain a NUL, as such or spelled \u0000? json-c ends keys there without a word.
+bool has_nul(const std::string& json) {
+    if (json.find('\0') != std::string::npos) return true;
+    for (std::size_t i = json.find('\\'); i != std::string::npos; i = json.find('\\', i + 2))
+        if (json.compare(i + 1, 5, "u0000") == 0) return true;
+    return false;
+}
+
 Vec3 triple(const std::string& key, json_object* obj) {
     if (!json_object_is_type(obj, json_type_array) || json_object_array_length(obj) != 3)
         bad(key, "must be an array of three numbers");
@@ -78,7 +86,7 @@ Shot load_shot(const std::string& path) {
     std::unique_ptr<json_object, decltype(&json_object_put)> root(
         json_tokener_parse_ex(parser.get(), text.c_str(), -1), json_object_put);
     if (json_tokener_get_error(parser.get()) != json_tokener_success ||
-        !json_object_is_type(root.get(), json_type_object) || text.find('\0') != std::string::npos)
+        !json_object_is_type(root.get(), json_type_object) || has_nul(text))
         throw std::runtime_error("shot JSON: expected a valid JSON object");
 
     Shot shot;
@@ -140,7 +148,7 @@ LensProfile load_lens_profile(const std::string& path) {
     std::unique_ptr<json_object, decltype(&json_object_put)> root(
         json_tokener_parse_ex(parser.get(), text.c_str(), -1), json_object_put);
     if (json_tokener_get_error(parser.get()) != json_tokener_success ||
-        !json_object_is_type(root.get(), json_type_object) || text.find('\0') != std::string::npos)
+        !json_object_is_type(root.get(), json_type_object) || has_nul(text))
         throw std::runtime_error("lens profile JSON: expected a valid JSON object");
 
     LensProfile p;

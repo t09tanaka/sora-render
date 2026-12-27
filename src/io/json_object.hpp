@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -59,6 +60,7 @@ public:
         id value = take(key);
         if (!value) return {};
         if (![value isKindOfClass:[NSString class]]) fail(key, "must be a string");
+        if (has_nul(value)) fail(key, "must not contain a NUL character");
         return std::string([value UTF8String]);
     }
     std::optional<JsonObject> object(const std::string& key) {
@@ -117,7 +119,15 @@ public:
 
 private:
     JsonObject(std::string title, std::string prefix, NSDictionary* values)
-        : title_(std::move(title)), prefix_(std::move(prefix)), values_(values), taken_([NSMutableSet set]) {}
+        : title_(std::move(title)), prefix_(std::move(prefix)), values_(values), taken_([NSMutableSet set]) {
+        for (NSString* key in values_)
+            if (has_nul(key)) fail(key.UTF8String, "is not a known key: it contains a NUL character");
+    }
+
+    // JSON may spell one as \u0000. What follows it would be lost in a C string, and with it the way back to the value.
+    static bool has_nul(NSString* s) {
+        return std::strlen(s.UTF8String) != [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    }
 
     id take(const std::string& key) {
         NSString* name = @(key.c_str());

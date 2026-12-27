@@ -525,6 +525,10 @@ void load_animation(Document& doc, anim::Skeleton& skeleton, std::vector<std::st
     if (morph) warnings.push_back("morph target animation is not supported");
 }
 
+void warn_once(std::vector<std::string>& warnings, const std::string& what) {
+    if (std::find(warnings.begin(), warnings.end(), what) == warnings.end()) warnings.push_back(what);
+}
+
 // The textures of a file as the scene gets them: one for each image and way to read it.
 class Textures {
 public:
@@ -570,9 +574,7 @@ public:
     }
 
 private:
-    void warn(const std::string& what) {
-        if (std::find(warnings_->begin(), warnings_->end(), what) == warnings_->end()) warnings_->push_back(what);
-    }
+    void warn(const std::string& what) { warn_once(*warnings_, what); }
     scene::TextureDesc load(std::size_t index, Read read) const {
         const Json& image = doc_->root.list("images")[index];
         const Json* uri = image.find("uri");
@@ -582,7 +584,8 @@ private:
         else bytes = doc_->view(image);
         scene::TextureDesc t = decode_image(bytes, read != Read::Data, "glTF image " + std::to_string(index));
         if (read == Read::OpaqueColor) {
-            for (std::size_t i = 3; i < t.srgb8.size(); i += 4) t.srgb8[i] = 255;
+            for (auto* bytes : {&t.srgb8, &t.unorm8})
+                for (std::size_t i = 3; i < bytes->size(); i += 4) (*bytes)[i] = 255;
             for (std::size_t i = 3; i < t.linear.size(); i += 4) t.linear[i] = 1.0f;
         }
         return t;
@@ -600,7 +603,7 @@ struct GltfMaterial {
     std::size_t uv_set = 0;
 };
 
-GltfMaterial load_material(const Json& m, Textures& textures) {
+GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::string>& warnings) {
     static const Json empty;
     const Json* found = m.find("pbrMetallicRoughness");
     const Json& pbr = found ? *found : empty;
@@ -611,6 +614,11 @@ GltfMaterial load_material(const Json& m, Textures& textures) {
         if (const Json* e = extensions->find("KHR_materials_emissive_strength"))
             strength = number_or(*e, "emissiveStrength", 1.0);
         if (const Json* e = extensions->find("KHR_materials_ior")) ior = number_or(*e, "ior", 1.5);
+    }
+    // Zero is no index: it asks for a reflectance of one, which other extensions are to replace.
+    if (ior == 0.0) {
+        warn_once(warnings, "KHR_materials_ior: an ior of 0 is not supported, 1.5 is used");
+        ior = 1.5;
     }
     const auto unit = [](double v) { return static_cast<float>(std::clamp(v, 0.0, 1.0)); };
     scene::MaterialDesc out =
@@ -1002,7 +1010,7 @@ GltfScene load_gltf(const std::string& path) {
     const auto& material_list = root.list("materials");
     Textures textures(doc, session, initial, data->warnings);
     std::vector<GltfMaterial> material_values;
-    for (const Json& m : material_list) material_values.push_back(load_material(m, textures));
+    for (const Json& m : material_list) material_values.push_back(load_material(m, textures, data->warnings));
     std::map<std::size_t, scene::Handle<scene::MaterialDesc>> material_handles;
     bool lit = false;
     // `index` material_list.size() stands for the default material of glTF.
@@ -1058,6 +1066,9 @@ GltfScene load_gltf(const std::string& path) {
             Primitive primitive =
                 load_primitive(doc, primitives[p], used ? material_values[*used].uv_set : 0, data->warnings);
             if (primitive.mesh.indices.empty()) continue;
+            if (used && material_values[*used].values.normal_tex != kNoTexture &&
+                primitives[p].find("attributes")->find("TANGENT"))
+                warn_once(data->warnings, "TANGENT is not read, normal maps follow the texture coordinates");
             if (meshes[*m].find("weights") || primitives[p].find("targets"))
                 data->warnings.push_back("morph targets are not supported, their base shape is drawn");
             const scene::Handle<scene::MaterialDesc> material_handle = material(used);

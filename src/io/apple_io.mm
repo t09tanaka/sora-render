@@ -47,29 +47,63 @@ void write_png(const std::string& path, std::uint32_t width, std::uint32_t heigh
 
 namespace {
 
-// Draws the image into RGBA floats. Colours are converted to linear sRGB unless `raw`.
-std::vector<float> draw_floats(CGImageRef image, bool raw) {
+// The same pixels with other notes on what they mean, or null. The caller releases it.
+CGImageRef relabelled(CGImageRef image, CGColorSpaceRef space, CGImageAlphaInfo alpha) {
+    const CGBitmapInfo info = (CGImageGetBitmapInfo(image) & ~kCGBitmapAlphaInfoMask) | static_cast<CGBitmapInfo>(alpha);
+    return CGImageCreate(CGImageGetWidth(image), CGImageGetHeight(image), CGImageGetBitsPerComponent(image),
+                         CGImageGetBitsPerPixel(image), CGImageGetBytesPerRow(image), space, info,
+                         CGImageGetDataProvider(image), CGImageGetDecode(image), false, kCGRenderingIntentDefault);
+}
+
+// Draws the image into `values`, premultiplied RGBA floats in the colours of `space`.
+bool draw(CGImageRef image, CGColorSpaceRef space, std::vector<float>& values) {
     const std::size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
-    std::vector<float> values(width * height * 4);
-    CGColorSpaceRef own = CGImageGetColorSpace(image);
-    const bool keep = raw && own && CGColorSpaceGetModel(own) == kCGColorSpaceModelRGB;
-    CGColorSpaceRef space = keep  ? CGColorSpaceRetain(own)
-                            : raw ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)  // about that of gray images
-                                  : CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    values.assign(width * height * 4, 0.0f);
     const auto layout = static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapFloatComponents |
                         kCGBitmapByteOrder32Host;
     CGContextRef context = CGBitmapContextCreate(values.data(), width, height, 32, width * 16, space, layout);
-    CGColorSpaceRelease(space);
-    if (!context) return {};
+    if (!context) return false;
     CGContextSetBlendMode(context, kCGBlendModeCopy);
     CGContextDrawImage(context, CGRectMake(0, 0, static_cast<double>(width), static_cast<double>(height)), image);
     CGContextRelease(context);
+    return true;
+}
+
+// The image as RGBA floats, not premultiplied. Colours are converted to linear sRGB unless `raw`, which keeps the
+// numbers of the file whatever colour space it claims to have.
+std::vector<float> draw_floats(CGImageRef image, bool raw) {
+    CGColorSpaceRef own = CGImageGetColorSpace(image);
+    const CGColorSpaceModel model = own ? CGColorSpaceGetModel(own) : kCGColorSpaceModelUnknown;
+    const bool gray = raw && model == kCGColorSpaceModelMonochrome;
+    CGColorSpaceRef space = raw && model == kCGColorSpaceModelRGB ? CGColorSpaceRetain(own)
+                            : raw && !gray ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)
+                                           : CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    // Gray that calls itself linear stays as it is on its way into a linear space.
+    CGColorSpaceRef label = gray ? CGColorSpaceCreateWithName(kCGColorSpaceLinearGray) : CGColorSpaceRetain(own);
+    CGImageRef source = gray ? relabelled(image, label, CGImageGetAlphaInfo(image)) : CGImageRetain(image);
+    std::vector<float> values, alpha;
+    bool ok = source && draw(source, space, values);
+    // Drawing multiplies colours by alpha, which loses those of transparent pixels. So they are drawn again without it.
+    CGImageRef opaque = ok && CGImageGetAlphaInfo(image) == kCGImageAlphaLast
+                            ? relabelled(image, label, kCGImageAlphaNoneSkipLast)
+                            : nullptr;
+    if (opaque) {
+        alpha.resize(values.size() / 4);
+        for (std::size_t i = 0; i < alpha.size(); ++i) alpha[i] = values[i * 4 + 3];
+        ok = draw(opaque, space, values);
+    }
+    CGImageRelease(opaque);
+    CGImageRelease(source);
+    CGColorSpaceRelease(label);
+    CGColorSpaceRelease(space);
+    if (!ok) return {};
     for (std::size_t i = 0; i < values.size(); i += 4) {
-        const float alpha = values[i + 3];
+        const float multiplied_by = values[i + 3];  // one if drawn without alpha
         for (std::size_t k = 0; k < 3; ++k) {
-            const float v = alpha > 0.0f ? values[i + k] / alpha : 0.0f;
+            const float v = multiplied_by > 0.0f ? values[i + k] / multiplied_by : 0.0f;
             values[i + k] = std::isfinite(v) ? std::max(v, 0.0f) : 0.0f;
         }
+        if (opaque) values[i + 3] = alpha[i / 4];
     }
     return values;
 }
@@ -106,11 +140,9 @@ std::vector<std::uint8_t> plain_bytes(CGImageRef image) {
     return out;
 }
 
-// Eight bits are as good as sRGB; other data becomes linear floats.
 scene::TextureDesc from_bytes(std::uint32_t width, std::uint32_t height, std::vector<std::uint8_t> rgba8, bool srgb) {
     scene::TextureDesc t{width, height, {}, {}};
-    if (srgb) t.srgb8 = std::move(rgba8);
-    else for (std::uint8_t v : rgba8) t.linear.push_back(static_cast<float>(v) / 255.0f);
+    (srgb ? t.srgb8 : t.unorm8) = std::move(rgba8);
     return t;
 }
 
