@@ -98,9 +98,19 @@ Shot load_shot(const std::string& path) {
                     if (!(*shot.f_stop > 0)) bad(k, "must be positive");
                 } else if (k == "camera.focus_distance") shot.focus_distance = static_cast<float>(number(k, field));
                 else if (k == "camera.aperture_blades") shot.aperture_blades = integer(k, field);
+                else if (k == "camera.sensor_height_mm") shot.lens.sensor_height_mm = static_cast<float>(number(k, field));
+                else if (k == "camera.focal_length_mm") shot.lens.focal_length_mm = static_cast<float>(number(k, field));
+                else if (k == "camera.anamorphic_squeeze") shot.lens.anamorphic_squeeze = static_cast<float>(number(k, field));
+                else if (k == "camera.catseye") shot.lens.catseye = static_cast<float>(number(k, field));
+                else if (k == "camera.distortion_k1") shot.lens.distortion_k1 = static_cast<float>(number(k, field));
+                else if (k == "camera.distortion_k2") shot.lens.distortion_k2 = static_cast<float>(number(k, field));
+                else if (k == "camera.breathing") shot.lens.breathing = static_cast<float>(number(k, field));
+                else if (k == "camera.handheld") shot.lens.handheld = static_cast<float>(number(k, field));
                 else bad(k, "is not a known key");
             }
             if (shot.aperture && shot.f_stop) bad("camera.f_stop", "and aperture exclude each other");
+            if (shot.camera_vfov_deg && shot.lens.focal_length_mm)
+                bad("camera.focal_length_mm", "and vfov_deg exclude each other");
         } else if (key == "exposure_ev") shot.exposure_ev = static_cast<float>(number(key, value));
         else if (key == "time") shot.time = static_cast<float>(number(key, value));
         else if (key == "spp") shot.spp = integer(key, value);

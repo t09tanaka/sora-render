@@ -188,11 +188,18 @@ void validate(const Camera& c) {
     if (!within(c.anamorphic_squeeze, 1.0f, 4.0f))
         throw std::invalid_argument("the camera's anamorphic squeeze must be from 1 to 4");
     if (!within(c.catseye, 0.0f, 1.0f)) throw std::invalid_argument("the camera's catseye must be from 0 to 1");
-    // Within these the distorted radius grows with the true one up to the corners of the picture and beyond.
     if (!within(c.distortion_k1, -0.3f, 0.3f) || !within(c.distortion_k2, -0.1f, 0.1f) ||
         !within(c.distortion_k1 + c.distortion_k2, -0.2f, 0.4f))
         throw std::invalid_argument(
             "the camera's distortion needs k1 from -0.3 to 0.3, k2 from -0.1 to 0.1 and k1 + k2 from -0.2 to 0.4");
+    // Every point of the picture, out to radius 1, needs a ray: the distorted radius has to reach 1 while it still
+    // grows fast enough for Newton's method.
+    for (float r = 0.0f;; r += 1.0f / 256.0f) {
+        const float r2 = r * r;
+        if (r * (1.0f + c.distortion_k1 * r2 + c.distortion_k2 * r2 * r2) >= 1.0f) break;
+        if (!(1.0f + 3.0f * c.distortion_k1 * r2 + 5.0f * c.distortion_k2 * r2 * r2 >= 0.2f))
+            throw std::invalid_argument("the camera's barrel distortion folds over before the corners of the picture");
+    }
     if (!within(c.breathing, 0.0f, 1.0f)) throw std::invalid_argument("the camera's breathing must be from 0 to 1");
 }
 

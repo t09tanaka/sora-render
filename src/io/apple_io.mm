@@ -169,6 +169,16 @@ Shot load_shot(const std::string& path) {
             if (shot.aperture && shot.f_stop) camera->fail("f_stop", "and aperture exclude each other");
             if (shot.aperture && !(*shot.aperture >= 0.0f)) camera->fail("aperture", "must not be negative");
             if (shot.f_stop && !(*shot.f_stop > 0.0f)) camera->fail("f_stop", "must be positive");
+            shot.lens.sensor_height_mm = camera->number("sensor_height_mm");
+            shot.lens.focal_length_mm = camera->number("focal_length_mm");
+            shot.lens.anamorphic_squeeze = camera->number("anamorphic_squeeze");
+            shot.lens.catseye = camera->number("catseye");
+            shot.lens.distortion_k1 = camera->number("distortion_k1");
+            shot.lens.distortion_k2 = camera->number("distortion_k2");
+            shot.lens.breathing = camera->number("breathing");
+            shot.lens.handheld = camera->number("handheld");
+            if (shot.camera_vfov_deg && shot.lens.focal_length_mm)
+                camera->fail("focal_length_mm", "and vfov_deg exclude each other");
             camera->finish();
         }
         shot.exposure_ev = root.number("exposure_ev");

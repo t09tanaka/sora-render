@@ -32,18 +32,6 @@ void write_hdr(const std::string& path, std::span<const Vec3> linear);
 std::string scene_json(const std::string& scene, const scene::SceneState& state, const hal::RenderConfig& config,
                        const std::vector<scene::Camera>& cameras);
 
-// Overrides read from a shot file; absent keys leave the defaults alone.
-struct Shot {
-    std::optional<Vec3> camera_position, camera_target, camera_up;
-    std::optional<float> camera_vfov_deg;
-    std::optional<float> aperture, f_stop, focus_distance;  // keys of "camera", as the next one
-    std::optional<std::uint32_t> aperture_blades;
-    std::optional<float> exposure_ev, time;
-    std::optional<std::uint32_t> spp, max_bounces, seed;
-};
-// Throws std::runtime_error naming the offending key on unknown keys or wrong types.
-Shot load_shot(const std::string& path);
-
 // A lens profile: the camera's sensor and lens, any of which may be left out. See examples/lenses.
 struct LensProfile {
     std::optional<float> sensor_height_mm, focal_length_mm, f_stop, focus_distance;
@@ -52,6 +40,21 @@ struct LensProfile {
 };
 // Like load_shot(). "name" and "comment" are free text.
 LensProfile load_lens_profile(const std::string& path);
+
+// Overrides read from a shot file; absent keys leave the defaults alone.
+struct Shot {
+    std::optional<Vec3> camera_position, camera_target, camera_up;
+    std::optional<float> camera_vfov_deg;
+    std::optional<float> aperture, f_stop, focus_distance;  // keys of "camera", as the next one
+    std::optional<std::uint32_t> aperture_blades;
+    std::optional<float> exposure_ev, time;
+    std::optional<std::uint32_t> spp, max_bounces, seed;
+    // The further keys of "camera" that a lens profile has, too; its f_stop, focus_distance and aperture_blades are
+    // the ones above.
+    LensProfile lens;
+};
+// Throws std::runtime_error naming the offending key on unknown keys or wrong types.
+Shot load_shot(const std::string& path);
 
 struct RunInfo {
     std::string backend, scene;

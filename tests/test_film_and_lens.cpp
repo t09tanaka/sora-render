@@ -237,6 +237,33 @@ void test_distortion() {
     CHECK(distorted_direction(basis, barrel, 80.0f, 45.0f, 160, 90) == basis.forward);
 }
 
+// Whatever validate() lets through has a ray for every pixel, out to the corners.
+void test_accepted_distortion_has_a_solution() {
+    int accepted = 0;
+    float worst = 0;
+    for (int i = -30; i <= 30; ++i)
+        for (int j = -10; j <= 10; ++j) {
+            scene::Camera camera;
+            camera.distortion_k1 = 0.01f * static_cast<float>(i);
+            camera.distortion_k2 = 0.01f * static_cast<float>(j);
+            if (test::throws([&] { scene::validate(camera); })) continue;
+            ++accepted;
+            const CameraBasis basis = scene::camera_basis(camera, 160, 90);
+            const LensOptics optics = scene::camera_optics(camera);
+            for (float t : {0.0f, 0.02f, 0.25f, 0.5f, 0.75f}) {
+                const Vec3 d = distorted_direction(basis, optics, 160 * t, 90 * t, 160, 90);
+                const float u = 2 * t - 1, depth = dot(d, basis.forward);
+                const float tx = length(basis.right), ty = length(basis.up);
+                const float r = std::hypot(dot(d, basis.right) / tx, dot(d, basis.up) / ty) / depth /
+                                std::hypot(tx, ty);
+                const float r2 = r * r;
+                worst = std::max(worst, std::abs(r * (1 + optics.k1 * r2 + optics.k2 * r2 * r2) - std::abs(u)));
+            }
+        }
+    CHECK(accepted > 500);
+    CHECK(worst < 1e-4f);
+}
+
 void test_breathing_and_handheld() {
     scene::Camera camera;
     camera.focal_length_mm = 50.0f;
@@ -317,6 +344,17 @@ void test_lens_on_gpu(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
     CHECK(render(metal, bent, hal::RenderMode::kFast).linear == straight.linear);
 }
 
+void test_shot_lens() {
+    const std::string path = (std::filesystem::temp_directory_path() / "sora_lens_shot.json").string();
+    std::ofstream(path) << R"({"camera": {"sensor_height_mm": 14, "focal_length_mm": 50, "anamorphic_squeeze": 2,
+        "catseye": 0.4, "distortion_k1": -0.02, "distortion_k2": 0.005, "breathing": 0.5}})";
+    const io::LensProfile p = io::load_shot(path).lens;
+    CHECK(p.sensor_height_mm == 14.0f && p.focal_length_mm == 50.0f && p.anamorphic_squeeze == 2.0f);
+    CHECK(p.catseye == 0.4f && p.distortion_k1 == -0.02f && p.distortion_k2 == 0.005f && p.breathing == 0.5f);
+    std::ofstream(path) << R"({"camera": {"vfov_deg": 30, "focal_length_mm": 50}})";
+    CHECK(test::throws([&] { io::load_shot(path); }));
+}
+
 void test_lens_profile() {
     const std::string path = (std::filesystem::temp_directory_path() / "sora_lens_profile.json").string();
     std::ofstream(path) << R"({"name": "test", "comment": "uncalibrated", "sensor_height_mm": 14, "focal_length_mm": 50,
@@ -342,8 +380,10 @@ int main() {
     test_neutral_lens();
     test_aperture_shape();
     test_distortion();
+    test_accepted_distortion_has_a_solution();
     test_breathing_and_handheld();
     test_lens_profile();
+    test_shot_lens();
     auto metal = hal::make_metal_backend();
     auto cpu = hal::make_cpu_backend();
     test_film_on_gpu(*metal, *cpu);

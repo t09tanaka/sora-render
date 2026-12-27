@@ -49,7 +49,8 @@ CHUNK_SIZES = 64, 256  # the least and the most that chunk_size() returns
 WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--diagnostics-json", "--export-scene-json", "--shot-json", "--lut"}
+                    "--diagnostics-json", "--export-scene-json", "--shot-json", "--lut",
+                    "--lens-profile"}
 SCENE_OPTIONS = "--gltf", "--scene-file"  # these name a file, too
 # Where the time of a node goes. other_ms: launching sora-cli, its last files, and the way back.
 PARTS = ("render_ms", "warmup_ms", "startup_ms", "other_ms")
@@ -164,7 +165,8 @@ def render_chunk(args, node, chunk):
     outputs = {option: (f"{name}{path.suffix}", path)
                for option, name, path in (("--out", "image", args.out), ("--out-hdr", "linear", args.out_hdr)) if path}
     inputs = {option: (f"{name}{path.suffix}", path)
-              for option, name, path in (("--shot-json", "shot", args.shot_json), ("--lut", "look", args.lut)) if path}
+              for option, name, path in (("--shot-json", "shot", args.shot_json), ("--lut", "look", args.lut),
+                                         ("--lens-profile", "lens", args.lens_profile)) if path}
     # sora-cli runs in a directory of its own. Here it can still read the scene where it is, next to what belongs to it.
     scene = args.scene_args
     if scene and node.remote:
@@ -429,6 +431,7 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=positive, metavar="SECONDS", help="for one chunk; default: none")
     parser.add_argument("--shot-json", type=Path)
     parser.add_argument("--lut", type=Path)
+    parser.add_argument("--lens-profile", type=Path)
     parser.add_argument("--cli", type=Path, default=ROOT / "build" / "sora-cli", help="sora-cli on this machine")
     parser.add_argument("--baseline", type=Path, help="bench/blender_baseline.json, to get S_c")
     parser.add_argument("--report", type=Path, help="JSON file with the times of every chunk")
@@ -444,7 +447,7 @@ def parse_args(argv=None):
         parser.error(f"not allowed behind the --: {', '.join(sorted(reserved))}")
     if not args.out and not args.out_hdr:
         parser.error("pass --out and / or --out-hdr")
-    for path in filter(None, (args.shot_json, args.lut, args.baseline)):
+    for path in filter(None, (args.shot_json, args.lut, args.lens_profile, args.baseline)):
         if not path.is_file():
             parser.error(f"{path} does not exist")
     take_scene(parser, args)

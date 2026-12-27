@@ -69,7 +69,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --distortion <k1>            radial distortion, radius 1 in the corners; negative is barrel.
                                --distortion-k2 <k2> is the next term. pt mode only
   --breathing <strength>       0 to 1: the view narrows as the focus comes closer
-  --handheld <strength>        0 to 4: seeded hand-held pan, tilt and roll, per frame
+  --handheld <strength>        0 to 4: hand-held pan, tilt and roll, set by the frame number
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
   --f-stop <n>                 the same as an f-number, scene units in metres
@@ -342,7 +342,7 @@ int run(Options o) {
     if (!gltf) delta = program.evaluate(shot.time.value_or(0.0f));
     const sora::io::LensProfile profile =
         o.lens_profile.empty() ? sora::io::LensProfile{} : sora::io::load_lens_profile(o.lens_profile);
-    const float handheld = o.handheld.value_or(profile.handheld.value_or(0.0f));
+    const float handheld = shot.lens.handheld.value_or(o.handheld.value_or(profile.handheld.value_or(0.0f)));
     if (!(handheld >= 0.0f && handheld <= 4.0f)) throw std::invalid_argument("handheld must be from 0 to 4");
     // Lens and camera of the scene, then the lens profile, the flags and the shot file.
     const auto with_shot = [&shot, &o, &profile](sora::scene::Camera camera) {
@@ -356,13 +356,16 @@ int run(Options o) {
         const auto set = [](float& field, std::optional<float> value) {
             if (value) field = *value;
         };
-        set(camera.sensor_height_mm, profile.sensor_height_mm);
-        set(camera.focal_length_mm, profile.focal_length_mm);
-        set(camera.anamorphic_squeeze, profile.anamorphic_squeeze);
-        set(camera.catseye, profile.catseye);
-        set(camera.distortion_k1, profile.distortion_k1);
-        set(camera.distortion_k2, profile.distortion_k2);
-        set(camera.breathing, profile.breathing);
+        const auto apply = [&camera, &set](const sora::io::LensProfile& p) {
+            set(camera.sensor_height_mm, p.sensor_height_mm);
+            set(camera.focal_length_mm, p.focal_length_mm);
+            set(camera.anamorphic_squeeze, p.anamorphic_squeeze);
+            set(camera.catseye, p.catseye);
+            set(camera.distortion_k1, p.distortion_k1);
+            set(camera.distortion_k2, p.distortion_k2);
+            set(camera.breathing, p.breathing);
+        };
+        apply(profile);
         lens({}, profile.f_stop, profile.focus_distance, profile.aperture_blades);
         set(camera.sensor_height_mm, o.sensor_height);
         set(camera.focal_length_mm, o.focal_length);
@@ -377,6 +380,7 @@ int run(Options o) {
         if (shot.camera_target) camera.target = *shot.camera_target;
         if (shot.camera_up) camera.up = *shot.camera_up;
         if (shot.camera_vfov_deg) camera.vfov_deg = *shot.camera_vfov_deg, camera.focal_length_mm = 0.0f;
+        apply(shot.lens);
         return camera;
     };
     const sora::scene::Camera base = with_shot(program.session.current().state->camera);

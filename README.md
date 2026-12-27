@@ -111,14 +111,14 @@ it, without the wide gamut that such LUTs usually expect.
 The camera has a sensor gate, so an f-number gives the depth of field of that format, and a lens profile
 ([examples/lenses](examples/lenses), also uncalibrated) may set, any key left out: `sensor_height_mm`,
 `focal_length_mm`, `f_stop`, `focus_distance`, `aperture_blades`, `anamorphic_squeeze`, `catseye`,
-`distortion_k1`, `distortion_k2`, `breathing`, `handheld`. Flags win over the profile, a shot file over both.
+`distortion_k1`, `distortion_k2`, `breathing`, `handheld`. Flags win over the profile, a shot file, whose `camera` takes the same keys, over both.
 
 - `--anamorphic 2` makes out-of-focus points twice as tall as wide. The picture is the desqueezed one: its width
   of view follows from its aspect ratio, so ask for a wide `--width` to get a scope frame.
 - `--catseye` turns bokeh towards the edges into lemons. It only shapes it; `--vignette` darkens the corners.
 - `--distortion` is Brown-Conrady with radius 1 in the corners, so -0.06 bends the corners by 6%.
 - `--breathing 1` narrows the view by `f / (d - f)` when the lens focuses at `d`, as a simple lens does.
-- `--handheld 1` adds up to half a degree of slow, seeded shake; the same frame always shakes the same way.
+- `--handheld 1` adds up to half a degree of slow shake; it depends on the frame number only, not on `--seed`.
 
 Anamorphic bokeh and cat's eye need an aperture, so `pt`. The `fast` mode also leaves distortion out. CUDA builds
 have the film transform and the lens, but have not run them on an NVIDIA GPU.

@@ -50,7 +50,7 @@ if os.path.isdir(marks) and os.listdir(marks):
 if fault and fault != "short":
     print("sora-cli: it broke\\nusage: a lot of text", file=sys.stderr)
     sys.exit(int(fault))
-seen = "".join(open(options[o]).read() for o in ("--shot-json", "--lut") if o in options)
+seen = "".join(open(options[o]).read() for o in ("--shot-json", "--lut", "--lens-profile") if o in options)
 for option in ("--out", "--out-hdr"):
     if option in options:
         stem, suffix = os.path.splitext(options[option])
@@ -256,17 +256,19 @@ class Runs(unittest.TestCase):
         shot, look = self.home / "a shot.json", self.home / "$look.cube"
         shot.write_text("shot ")
         look.write_text("look")
+        lens = self.home / "a lens.json"
+        lens.write_text(" lens")
         code, output = self.run_script(*nodes, "--frame-range", "9995:10", "--chunk", 3, "--out", self.out / "f.qoi",
                                        "--out-hdr", self.out / "h.bin", "--shot-json", shot, "--lut", look,
-                                       "--report", self.out / "report.json")
+                                       "--lens-profile", lens, "--report", self.out / "report.json")
         self.assertEqual(code, 0, output)
         for k in range(9995, 10005):
             for name, option in ((f"f_{k:04d}.qoi", "--out"), (f"h_{k:04d}.bin", "--out-hdr")):
-                self.assertEqual((self.out / name).read_text(), f"{option} {k} shot look")
+                self.assertEqual((self.out / name).read_text(), f"{option} {k} shot look lens")
         self.assertEqual(len(self.frames()), 21)  # and nothing else but the report
         self.assertEqual(list(self.scratch.iterdir()), [])
         for files, arguments in self.calls():
-            self.assertEqual(files, ["look.cube", "shot.json"])
+            self.assertEqual(files, ["lens.json", "look.cube", "shot.json"])
             self.assertEqual(arguments[:2], ["--mode", "fast"])
             self.assertEqual(arguments[arguments.index("--warmup") + 1], "8")
         summary = json.loads((self.out / "report.json").read_text())
