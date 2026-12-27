@@ -3,7 +3,7 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.5.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
+**Status: v0.6.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
 normal maps, bevelled edges, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
 lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
@@ -17,7 +17,7 @@ two integrators:
   the sun and the shape of spots, and refuses an aperture.
 
 A CUDA backend for Linux has both integrators for opaque, untextured scenes in clear air. It is experimental:
-see [Known limits](#known-limits-in-v05).
+see [Known limits](#known-limits-in-v06).
 
 ## Build and test
 
@@ -144,7 +144,8 @@ have the film transform and the lens, but have not run them on an NVIDIA GPU.
 - the camera, on its way to its pose in the next frame: the camera track, `--handheld`, the camera of a glTF file, or
   `position_end`, `target_end` and `up_end` of a [scene file](docs/SCENE_FILE.md). Every path sees it at its own time, so
   lamps draw unbroken lines at no extra cost;
-- the animation of a glTF file. Turning parts are rendered over a few degrees at a time and stay round. Skinned meshes
+- the animation of a glTF file. Turning parts are rendered over a few degrees at a time and stay round. Keys that jump
+  (`STEP`), such as cuts between shots, do not blur: each side counts by the time it is seen. Skinned meshes
   blur as `--shutter-steps` poses, each with its share of `--spp`, so give them enough samples.
 
 `transform_close` in a scene file is a move while the shutter is open and works without a shutter angle.
@@ -326,7 +327,7 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.5
+### Known limits in v0.6
 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
@@ -337,7 +338,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
   spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
 - `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets, occlusion maps and
-  `KHR_texture_transform`, and textures always repeat; it says so where it matters.
+  `KHR_texture_transform`, reads no `TANGENT` and no `ior` of 0, and textures always repeat; it says so where it matters.
 - Bumps that are smaller than what a sample stands for turn into roughness, which is only about as wide as what they really
   do. With many samples the difference goes away; `--texture-filter off` shows the plain image.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).

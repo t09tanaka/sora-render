@@ -1,4 +1,4 @@
-# Rendering contract (v0.5)
+# Rendering contract (v0.6)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
@@ -18,10 +18,15 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
   distance of the target, linearly, where it decides the focus. Every path has its own `t`, so a light draws an unbroken
   line. The matrices of instances are those at `t = 0` and `t = 1` whatever the shutter is. What breathing (section 9)
   makes of a changing focus within the interval is left out.
-- A frame may be rendered in parts, whose intervals lie side by side and are as long as their shares of the samples; the
-  image is the mean of all samples. Within a part the rules above hold. This is how animated files turn things: the
-  matrices of a part are at most 5 degrees apart (as long as there are samples and parts for that), which keeps lengths to 0.1%. Points
-  of skinned meshes stand still within a part, at its middle.
+- A frame may be rendered in parts, whose intervals lie side by side; the image is the mean of the parts, each weighted by
+  its length. Within a part the rules above hold. This is how animated files turn things: the matrices of a part are at
+  most 5 degrees apart, however unevenly things turn, which keeps lengths to 0.1%. Points of skinned meshes stand still
+  within a part, at its middle. That takes a sample per part, and there are at most 64 parts. With fewer, the shortest are
+  joined, and what turns by more than 100 degrees within one stands still in it.
+- Keys of animated files without interpolation (`STEP`) are jumps, for the camera as well as for things. A part begins at
+  each of them, so nothing is ever between two places. A joined part shows what holds at its middle.
+- The camera of an animated file goes from its pose at the beginning of a part to that at its end, both read from the file
+  at those very times. What it does while the shutter is closed does not show.
 - Geometric normal: `ng = normalize(cross(v1 - v0, v2 - v0))` from world-space vertices at
   time `t`. The *front* side is the side `ng` points to (counter-clockwise winding).
 - Barycentrics `(b1, b2)` weight `v1` and `v2`; `b0 = 1 - b1 - b2`.
@@ -44,7 +49,8 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 - Emitters also scatter light according to their BRDF.
 - A ray that leaves the scene receives the constant `environment` radiance plus, if there is one, that of the
   environment map in its direction `d`. The map is equirectangular, with its upper edge at `+y`:
-  `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - acos(d.y) / pi`.
+  `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - atan2(sqrt(d.x^2 + d.z^2), d.y) / pi`. The angle comes from both
+  components, because `d.y` alone rounds to one near the poles.
 - The sun, if there is one, adds its constant `radiance` to every direction within `angular_diameter_deg / 2` of its
   `direction`: a disc with a hard rim, on top of the environment. It is as large as the real one by default, 0.53
   degrees. Fog dims it on its infinite way (section 9): without `height_falloff`, nothing of it is left.
@@ -76,6 +82,8 @@ dark.
 ## 3. BRDF
 
 Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`. All are finite, and `ior > 0`.
+The `ior` of 0 that `KHR_materials_ior` allows in glTF files, a reflectance of one for other extensions to replace, is not
+supported: the loader warns and takes 1.5. Values between 0 and 1 count as 1 there.
 `a = max(roughness^2, 0.002)`; cosines are measured against `ns`; `h = normalize(wo + wi)`.
 
 - `r0 = ((ior - 1) / (ior + 1))^2`
@@ -112,6 +120,7 @@ image textures at the points that rays hit, which is what `--texture-filter off`
   which the variances of slopes add up. Normals are added up; the length `L` of the mean, before it is normalised, says
   how far they spread, `s = 2 (1 - L) / L` (Toksvig), and the widths of the specular lobe and the coat become
   `sqrt(alpha^2 + normal_strength^2 s)`, one at most.
+- Levels store `(1 - L)^(1/4)` in 8 bits, which is never cut off, however far normals spread.
 - Holes, emission and the environment map are always read from the image itself. The first are decisions of single rays,
   and light samples have to see the same light as the rays that find it.
 
@@ -147,6 +156,8 @@ Sections 3.4 to 3.8 add to this. With the default of every parameter in them the
 section 1; `x` and `y` are multiplied by `normal_strength`. `u` and `v` are made orthonormal around the normal, `u` first.
 
 - Triangles whose texture coordinates span no area keep the normal they have.
+- `u` and `v` always follow from the texture coordinates of the triangle. The `TANGENT` attribute of glTF files is not
+  read; the loader warns if a normal map comes with one. Files with MikkTSpace tangents may differ slightly at seams.
 - If the mirror direction of `wo` would point below `ng`, the normal is bent towards `ng` just as far as it takes for that
   direction to be above it. Otherwise bumps turn black at grazing angles.
 - Light that reaches the surface only according to the mapped normal, or only according to `ng`, counts for nothing.
@@ -214,7 +225,8 @@ the Fresnel reflectance, and by the absorption along the refracted path inside. 
   `right` and `true_up` through `position`, towards `F`. `focus_distance` is that of the target unless given.
   An f-number `N` stands for `r = f / (2 N)`, scene units in metres, with `f` the focal length, or
   `h / (2000 tan(vfov / 2))` on a sensor `h` mm high; the default `h = 24` is full frame. A focal length `F` mm
-  replaces the field of view by `tan(vfov / 2) = h / (2 F)`. The fast mode refuses an aperture.
+  replaces the field of view by `tan(vfov / 2) = h / (2 F)`. `h` and `F` are at least 0.001 mm, and `tan(vfov / 2)` is at
+  least `1e-9`; smaller ones are refused. The fast mode refuses an aperture.
 - Breathing `b` divides `tan(vfov / 2)` by `1 + b f / max(focus_distance - f, f)`; `r` stays as above.
 - Distortion `(k1, k2)`, `pt` only: with `t_u = tan(vfov / 2) * width / height`, `t_v = tan(vfov / 2)` and
   `s = sqrt((u^2 + v^2) / (t_u^2 + t_v^2))` of the pixel, `d` uses `(u, v) * r_u / s`, where `r_u` solves
