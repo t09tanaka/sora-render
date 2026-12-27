@@ -16,6 +16,9 @@ constant bool kNormalMaps = (kFeatures & kFeatureNormalMaps) != 0;
 constant bool kLayers = (kFeatures & kFeatureLayers) != 0;
 constant bool kRoughGlass = (kFeatures & kFeatureRoughGlass) != 0;
 constant bool kPanes = (kFeatures & kFeaturePanes) != 0;
+constant bool kSun = (kFeatures & kFeatureSun) != 0;
+constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
+constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 
 // What kernels know about the scene.
@@ -24,6 +27,7 @@ struct World {
     device const Material* materials;
     device const LightItem* lights;
     device const GpuTexture* textures;
+    device const EmissionProfile* profiles;  // by material, only for shade() and medium()
 };
 
 static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
@@ -142,6 +146,7 @@ static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, floa
 struct LightPoint {
     LightItem item;
     Vec3 position, normal;
+    Vec3 axis;  // of its instance, only with spots
     float double_area;
     Sample2 barycentrics;
 };
@@ -167,11 +172,17 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
     p.normal = area_normal / p.double_area;
     p.position = offset_origin(point, p.normal);
     p.barycentrics = b;
+    if (kSpots) p.axis = lerp(Affine(in.open), Affine(in.close), t).c0;
     return p;
 }
 
-// Light from a point of an emitter, on average over the rays that find a hole there.
-static Vec3 light_emission(World world, LightPoint p) {
+// Factor on the emission of a lamp with the normal n in direction d, away from it.
+static float shape_of(World world, u32 material, Vec3 n, Vec3 axis, Vec3 d) {
+    return emission_shape(world.profiles[material], n, axis, d);
+}
+
+// Light that a point of an emitter sends towards d, on average over the rays that find a hole there.
+static Vec3 light_emission(World world, LightPoint p, Vec3 d) {
     device const GpuInstance& in = world.instances[p.item.instance];
     Vec3 emission = world.materials[in.material].emission;
     if (kTextures) {
@@ -181,7 +192,62 @@ static Vec3 light_emission(World world, LightPoint p) {
     }
     if (kCutouts)
         emission = emission * surface_coverage(world, in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
+    if (kSpots) emission = emission * shape_of(world, in.material, p.normal, p.axis, d);
     return emission;
+}
+
+// The environment map and the sun, as light samples see them.
+struct Sky {
+    constant SkyLights& lights;
+    device const SkyTexel* table;
+};
+
+// A direction towards the environment map or the sun, whichever `source` says. No density means no sample.
+struct SkyPoint {
+    Vec3 direction, radiance;
+    float pdf;
+};
+static SkyPoint sample_sky(World world, Sky sky, u32 environment_tex, u32 source, Sample2 u, Sample2 v) {
+    SkyPoint p;
+    const SkyLights s = sky.lights;
+    if (kSun && source == kFromSun) {
+        p.direction = sample_sun(s, u);
+        p.radiance = s.sun_radiance;
+        p.pdf = sun_pdf(s);
+        return p;
+    }
+    p.pdf = 0.0f;
+    if (!kEnvironmentMap) return p;
+    const TableSlot y = table_slot(u.y, s.map_height), x = table_slot(u.x, s.map_width);
+    const SkyTexel in_rows = sky.table[y.index];
+    const u32 row = v.x < in_rows.threshold ? y.index : in_rows.alias;
+    device const SkyTexel* columns = sky.table + s.map_height + row * s.map_width;
+    const SkyTexel in_columns = columns[x.index];
+    const u32 column = v.y < in_columns.threshold ? x.index : in_columns.alias;
+    const Vec2 uv = texel_uv(column, row, x.fraction, y.fraction, s.map_width, s.map_height);
+    p.direction = equirect_direction(uv);
+    p.radiance = sample_texture(world, environment_tex, uv, true).color;
+    p.pdf = map_pdf(columns[column].density, p.direction);
+    return p;
+}
+
+// What a ray sees that leaves the scene. Scattered ones share the map and the sun with the light samples.
+static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3 d, bool scattered, float pdf) {
+    Vec3 sum = frame.environment;
+    if (kEnvironmentMap) {
+        const Vec2 uv = equirect_uv(d);
+        float weight = 1.0f;
+        if (scattered) {
+            const u32 texel = texel_at(uv, sky.lights.map_width, sky.lights.map_height);
+            weight = mis_power(pdf, sky.lights.map_share * map_pdf(sky.table[sky.lights.map_height + texel].density, d));
+        }
+        sum = sum + sample_texture(world, frame.environment_tex, uv, true).color * weight;
+    }
+    if (kSun) {
+        const SkyLights s = sky.lights;
+        if (in_sun(s, d)) sum = sum + s.sun_radiance * (scattered ? mis_power(pdf, s.sun_share * sun_pdf(s)) : 1.0f);
+    }
+    return sum;
 }
 
 kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
@@ -253,7 +319,7 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
                       u32 i [[thread_position_in_grid]]) {
     if (i >= queues.ray_count[stage.in_queue]) return;
     const RayItem ray = rays[i];
-    hits[i] = trace(tlas, {instances, materials, lights, textures}, ray.origin, ray.direction, ray.t_max,
+    hits[i] = trace(tlas, {instances, materials, lights, textures, nullptr}, ray.origin, ray.direction, ray.t_max,
                     time[ray.path_id], false, frame.seed, wave_pixel(wave, ray.path_id),
                     wave_sample(wave, ray.path_id), path_segment(stage.depth));
 }
@@ -280,7 +346,7 @@ static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveP
     const float weight = fog_density(fog, point.y) * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
                          fog_transmittance(fog, ray.origin, ray.direction, s.distance) *
                          fog_transmittance(fog, point, wi, distance) / (light_pdf * s.pdf * float(count));
-    const Vec3 light_in = light_emission(world, light) * weight;
+    const Vec3 light_in = light_emission(world, light, -wi) * weight;
     if (is_black(light_in)) return vec3(0.0f);
     ++shadow_rays;
     return light_in *
@@ -306,6 +372,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device const Material* materials [[buffer(kBufMaterials)]],
                    device const LightItem* lights [[buffer(kBufLights)]],
                    device const GpuTexture* textures [[buffer(kBufTextures)]],
+                   device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
                    Tlas tlas [[buffer(kBufTlas)]],
                    u32 i [[thread_position_in_grid]]) {
     if (i >= queues.ray_count[stage.in_queue]) return;
@@ -323,7 +390,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - transmittance));
     if (frame.light_count == 0) return;
 
-    const World world = {instances, materials, lights, textures};
+    const World world = {instances, materials, lights, textures, profiles};
     const u32 count = fog_samples(stage.depth);
     Vec3 sum = vec3(0.0f);
     u32 shadow_rays = 0;
@@ -343,17 +410,14 @@ struct Scattering {
 static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
                           device Vec3* radiance, device float* bsdf_pdf, device u32* media, device float* straight,
-                          constant Fog& fog, World world) {
+                          constant Fog& fog, World world, Sky sky) {
     Scattering out;
     out.continues = out.lit = false;
     const u32 path = ray.path_id;
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
-        Vec3 environment = frame.environment;
-        if (kEnvironmentMap)
-            environment =
-                environment + sample_texture(world, frame.environment_tex, equirect_uv(ray.direction), true).color;
-        add_radiance(radiance, path, throughput * environment);
+        add_radiance(radiance, path,
+                     throughput * sky_radiance(world, sky, frame, ray.direction, stage.depth > 0, bsdf_pdf[path]));
         return out;
     }
     const u32 medium = kGlass ? media[path] : kNoMedium;
@@ -391,9 +455,11 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         if (stage.depth > 0) {
             const float pick = world.lights[in.first_light + hit.primitive].pick_pdf;
             const float distance = kPanes ? hit.distance + f_max(straight[path], 0.0f) : hit.distance;
-            const float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
+            float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
+            if (kSkyLit) light_pdf *= sky.lights.lamp_share;
             weight = mis_power(bsdf_pdf[path], light_pdf);
         }
+        if (kSpots) weight *= shape_of(world, in.material, ng, m.c0, wo);
         add_radiance(radiance, path, throughput * material.emission * weight);
     }
     if (stage.depth >= frame.max_bounces) return out;
@@ -409,26 +475,47 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     const u32 medium_behind = material.transmission > 0.0f ? (normals.front ? in.material : kNoMedium) : medium;
 
     // Next event estimation: the light, like everything else, is evaluated at this path's time.
-    if (frame.light_count > 0) {
-        const Sample2 u = path_random(frame, wave, path, dim + kDimLight);
-        const LightPoint light = sample_light(world, frame.light_count, u, t);
-        const bool behind =
-            kWholeSurface && crosses(material) && dot(normals.geometric, light.position - position) < 0.0f;
-        const Vec3 start = behind ? origin_behind : origin;
-        const Vec3 to_light = light.position - start;
-        const float distance = length(to_light);
-        const Vec3 wi = to_light / distance;
+    if (kSkyLit || frame.light_count > 0) {
+        LightChoice choice;
+        choice.source = kFromLamps;
+        choice.share = 1.0f;
+        choice.u = path_random(frame, wave, path, dim + kDimLight);
+        if (kSkyLit) choice = choose_light(sky.lights, choice.u);
+        const bool two_sided = kWholeSurface && crosses(material);
+        LightPoint light;
+        SkyPoint beyond;
+        bool behind = false;
+        Vec3 start = origin, wi = vec3(0.0f);
+        float distance = 1e30f, light_pdf = 0.0f;
+        if (kSkyLit && choice.source != kFromLamps) {
+            if (choice.share > 0.0f) {
+                beyond = sample_sky(world, sky, frame.environment_tex, choice.source, choice.u,
+                                    path_random(frame, wave, path, kDimSkyTable + stage.depth));
+                wi = beyond.direction;
+                light_pdf = beyond.pdf * choice.share;
+                behind = two_sided && dot(normals.geometric, wi) < 0.0f;
+                start = behind ? origin_behind : origin;
+            }
+        } else if (!kSkyLit || choice.share > 0.0f) {
+            light = sample_light(world, frame.light_count, choice.u, t);
+            behind = two_sided && dot(normals.geometric, light.position - position) < 0.0f;
+            start = behind ? origin_behind : origin;
+            const Vec3 to_light = light.position - start;
+            distance = length(to_light);
+            wi = to_light / distance;
+            light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
+                                            -dot(light.normal, wi));
+            if (kSkyLit) light_pdf *= choice.share;
+        }
         const Vec3 wi_local = to_local(basis, wi);
-        const float light_pdf =
-            area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
-                                -dot(light.normal, wi));
         const float side = behind ? -1.0f : 1.0f;
         if (light_pdf > 0.0f && side * wi_local.z > 0.0f && side * dot(normals.geometric, wi) > 0.0f) {
+            const Vec3 emission =
+                kSkyLit && choice.source != kFromLamps ? beyond.radiance : light_emission(world, light, -wi);
             Vec3 contribution;
             if (kWholeSurface) {
                 const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
-                contribution =
-                    throughput * e.value * light_emission(world, light) * (mis_power(light_pdf, e.pdf) / light_pdf);
+                contribution = throughput * e.value * emission * (mis_power(light_pdf, e.pdf) / light_pdf);
             } else {
                 BrdfEval e = eval_brdf(material, wo_local, wi_local);
                 if (kGlass) {
@@ -436,7 +523,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
                     e.pdf *= 1.0f - material.transmission;
                 }
                 const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
-                contribution = throughput * e.f * light_emission(world, light) * weight;
+                contribution = throughput * e.f * emission * weight;
             }
             const u32 through = behind ? medium_behind : medium;
             if (through != kNoMedium) contribution = contribution * absorb(world.materials[through].absorption, distance);
@@ -525,6 +612,9 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device const Material* materials [[buffer(kBufMaterials)]],
                   device const LightItem* lights [[buffer(kBufLights)]],
                   device const GpuTexture* textures [[buffer(kBufTextures)]],
+                  device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
+                  constant SkyLights& sky [[buffer(kBufSky)]],
+                  device const SkyTexel* sky_table [[buffer(kBufSkyTable)]],
                   threadgroup atomic_uint* group_totals [[threadgroup(0)]],
                   threadgroup u32* group_bases [[threadgroup(1)]],
                   u32 lane [[thread_index_in_threadgroup]],
@@ -534,7 +624,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
         s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, fog,
-                    {instances, materials, lights, textures});
+                    {instances, materials, lights, textures, profiles}, {sky, sky_table});
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
     if (s.continues) next_rays[ray] = s.ray;
@@ -560,7 +650,7 @@ kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (i >= queues.shadow_pending) return;
     const ShadowRayItem s = shadows[i];
     if (s.shutter_t != time[s.path_id]) atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed);
-    const Vec3 visible = visibility(tlas, {instances, materials, lights, textures}, s.origin, s.direction, s.t_max,
+    const Vec3 visible = visibility(tlas, {instances, materials, lights, textures, nullptr}, s.origin, s.direction, s.t_max,
                                     s.shutter_t, frame.seed, wave_pixel(wave, s.path_id),
                                     wave_sample(wave, s.path_id), light_segment(stage.depth - 1));
     if (!is_black(visible)) add_radiance(radiance, s.path_id, s.radiance * visible);

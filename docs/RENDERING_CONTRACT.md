@@ -3,7 +3,7 @@
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
 text, never against each other. The oracle covers opaque, untextured scenes in clear air; everything
-else (sections 3.1 to 3.8, 9 and environment maps) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
+else (sections 2.1, 3.1 to 3.8, 9, environment maps and the sun) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
 and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
 
 ## 1. Geometry
@@ -34,8 +34,34 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 - Emitters also scatter light according to their BRDF.
 - A ray that leaves the scene receives the constant `environment` radiance plus, if there is one, that of the
   environment map in its direction `d`. The map is equirectangular, with its upper edge at `+y`:
-  `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - acos(d.y) / pi`. It is found by scattered rays only, so small bright
-  spots in it are noisy; use an emitter for the sun.
+  `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - acos(d.y) / pi`.
+- The sun, if there is one, adds its constant `radiance` to every direction within `angular_diameter_deg / 2` of its
+  `direction`: a disc with a hard rim, on top of the environment. It is as large as the real one by default, 0.53
+  degrees. Fog dims it on its infinite way (section 9): without `height_falloff`, nothing of it is left.
+
+### 2.1 Spots
+
+The emission of a material with a spot is multiplied by a factor for the angle `a` between the normal `ng` of the lamp
+and the direction in which the light leaves. The lamp stays a surface with an area, which blurs all of this nearby. A
+curved lamp shines along the normals of its triangles. The factor is the product of
+
+- the cone: 1 for `a <= beam_angle_deg / 2`, 0 for `a >= falloff_angle_deg / 2`, and in between `s^2 (3 - 2 s)`, where `s`
+  goes linearly in `cos a` from 0 at the outer to 1 at the inner cone;
+- the curve, if there is one: values from 0 to 1 at evenly spaced angles from 0 to 90 degrees, linearly interpolated.
+  It scales radiance. Photometric files, such as IES, list intensities, which already contain the smaller area that a
+  flat lamp shows from the side: divide those by `cos a` and then by the largest result;
+- the bars, if `gobo_period > 0`: `x` is the position, on a wall at distance one in front of the lamp, along the x axis of
+  its instance, turned around `ng` by `gobo_angle_deg`. The share `gobo_open` of every period is a slit, one of which is
+  centred at `x = 0`. `gobo_softness` spreads the edges, at 1 until slits or bars have no even part left.
+
+### 2.2 Light samples
+
+At every scattering event, one light sample goes to a point on an emitter, to the environment map or to the sun, each
+with a fixed chance above zero if it has any light. Each kind is combined with scattered rays by the power heuristic on
+its own, with a density that includes that chance. The uniform `environment` is found by scattered rays only. None of this
+changes the mean of an image. A texel of the map is chosen by `sin(theta)` times the largest luminance among the 3 x 3
+texels around it. Bilinear interpolation reaches no farther, so the rim of a bright spot is never sampled as if it were
+dark.
 
 ## 3. BRDF
 
@@ -193,8 +219,9 @@ image only; `include/sora/shared/optics.h` defines them. All are off at strength
 
 ## 8. Fast mode
 
-`--mode fast` leaves out sections 3.4 to 3.8. Scenes that use them are drawn as if they did not: without normal maps and
-layers, with rough glass as smooth glass and with panes that block shadow rays. `sora-cli` says so on stderr.
+`--mode fast` leaves out the sun and sections 2.1, 2.2 and 3.4 to 3.8. Scenes that use them are drawn as if they did not:
+without a sun, normal maps and layers, with spots that shine everywhere, with rough glass as smooth glass and with panes
+that block shadow rays. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
 Everything else, textures, holes, glass, environment maps and fog included, is supported on Metal. The CUDA backend
 refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
@@ -250,7 +277,7 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   means no fog, down to the last bit of the image. Fog fills everything but the inside of glass.
 - Any segment of a path, shadow rays included, is dimmed by `T = exp(-integral of the extinction)`, in closed form.
 - The part `scatter_albedo` of what is lost is scattered, once. It comes
-  - from emitters, by the Henyey-Greenstein phase function with the mean cosine `anisotropy_g` (positive: forward), and
+  - from emitters, spots included but not the sun, by the Henyey-Greenstein phase function with the mean cosine `anisotropy_g` (positive: forward), and
   - from `inscatter_radiance`, the same from all directions, which stands for all other light, such as the sky and light
     scattered more than once.
 - Scattering in the fog counts as an event of section 6, after which the path ends. Light that reaches the fog through

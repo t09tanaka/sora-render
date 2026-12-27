@@ -35,6 +35,7 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
         return !(in.transform.open == in.transform.close);
     });
     build_lights(state, list);
+    sync_sky(state, list);
     build_instances(list);
     build_tlas(list);
     stats.tlas_builds = 1;
@@ -112,6 +113,19 @@ void MetalScene::sync_textures(const scene::SceneState& state) {
         if (images[i]) data[i] = {textures_[i].texels.gpuAddress, images[i]->width, images[i]->height};
     }
     textures = context_->shared_buffer(data);
+}
+
+void MetalScene::sync_sky(const scene::SceneState& state, const scene::DrawList& list) {
+    scene::SkyTable table;
+    if (!sky_table || state.environment_map != sky_source_) {
+        if (state.environment_map) table = scene::build_sky_table(*state.environment_map);
+        sky_table = context_->shared_buffer(table.entries);
+        sky_integral_ = table.integral;
+        sky_source_ = state.environment_map;
+    }
+    table.integral = sky_integral_;
+    sky = scene::build_sky_lights(state, list, table);
+    profiles = context_->shared_buffer(scene::build_emission_profiles(state));
 }
 
 void MetalScene::build_instances(const scene::DrawList& list) {

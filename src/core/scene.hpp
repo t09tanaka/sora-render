@@ -8,13 +8,14 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <variant>
 #include <vector>
 
-#include "sora/shared/wave_types.h"
+#include "sora/shared/lights.h"
 
 namespace sora::scene {
 
@@ -32,7 +33,7 @@ enum class DirtyBits : std::uint32_t {
     Transform = 1u << 2,
     Material = 1u << 3,
     Visibility = 1u << 4,
-    Texture = 1u << 5,  // or the environment map
+    Texture = 1u << 5,  // or the environment map or the sun
 };
 constexpr DirtyBits operator|(DirtyBits a, DirtyBits b) {
     return static_cast<DirtyBits>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
@@ -82,6 +83,33 @@ MaterialDesc make_emitter(Vec3 radiance);
 MaterialDesc make_glass(float ior = 1.5f, Vec3 absorption = {0, 0, 0});
 
 using FogDesc = sora::Fog;
+
+// The sun as a disc of uniform radiance, infinitely far away. A white surface that faces it reflects its radiance times
+// (angular_diameter_deg / 114.6)^2, about 4 for the default.
+struct SunDesc {
+    Vec3 direction{0.4f, 0.5f, -0.6f};  // towards the sun, of any length
+    float angular_diameter_deg = 0.53f;
+    Vec3 radiance{2e5f, 1.9e5f, 1.7e5f};
+    bool enabled = true;
+    friend bool operator==(const SunDesc&, const SunDesc&) = default;
+};
+
+// Makes a lamp of an emissive material shine unevenly: its radiance is multiplied by all of these, which depend on the
+// angle to the normal. The defaults change nothing.
+struct SpotDesc {
+    // Full angles of two cones: full brightness inside the first, darkness outside the second.
+    float beam_angle_deg = 180.0f;
+    float falloff_angle_deg = 180.0f;
+    // Values from 0 to 1 at evenly spaced angles from 0 to 90 degrees: none, or 2 to kMaxSpotCurve.
+    std::vector<float> curve = {};
+    // Parallel bars in front of the lamp, like a blind. On a wall at distance one, a slit and a bar together are
+    // `gobo_period` wide, zero for no bars, and the middle of a slit is straight ahead.
+    float gobo_period = 0.0f;
+    float gobo_open = 0.5f;       // share of the slits, between 0 and 1
+    float gobo_softness = 0.0f;   // of the edges, 0 to 1
+    float gobo_angle_deg = 0.0f;  // the bars follow each other along the x axis of the instance, turned by this
+    friend bool operator==(const SpotDesc&, const SpotDesc&) = default;
+};
 
 // Object-to-world transform at shutter open and close, interpolated linearly in between.
 struct MotionTransform {
@@ -163,6 +191,10 @@ public:
     SceneDelta& set_environment_map(TextureDesc map);
     SceneDelta& remove_environment_map();
     SceneDelta& set_fog(FogDesc fog);
+    // Shines on top of the environment. A scene has no sun until it gets one.
+    SceneDelta& set_sun(SunDesc sun);
+    // Belongs to the material from now on, whatever else is changed about it. A default SpotDesc takes it away.
+    SceneDelta& set_spot(Handle<MaterialDesc> h, SpotDesc spot);
 
 private:
     friend class SceneSession;
@@ -179,9 +211,11 @@ private:
     struct SetTexture { Handle<TextureDesc> h; std::shared_ptr<const TextureDesc> value; };
     struct SetEnvironmentMap { std::shared_ptr<const TextureDesc> value; };
     struct SetFog { FogDesc value; };
+    struct SetSun { SunDesc value; };
+    struct SetSpot { Handle<MaterialDesc> h; SpotDesc value; };
     using Op = std::variant<SetMesh, SetMaterial, SetInstance, SetPoints, SetTransform, SetVisible,
                             RemoveInstance, RemoveMesh, SetCamera, SetEnvironment, SetTexture, SetEnvironmentMap,
-                            SetFog>;
+                            SetFog, SetSun, SetSpot>;
     std::vector<Op> ops_;
 };
 
@@ -218,6 +252,8 @@ struct SceneState {
     std::vector<Slot<TextureState>> textures;
     std::shared_ptr<const TextureDesc> environment_map;  // or null
     FogDesc fog{};
+    SunDesc sun{.enabled = false};
+    std::map<std::uint32_t, SpotDesc> spots;  // by the index of the material
 };
 
 // kFeature* bits of everything that is drawn.
@@ -287,9 +323,22 @@ struct DrawInstance {
 struct DrawList {
     std::vector<DrawInstance> instances;
     std::vector<LightItem> lights;  // `instance` indexes `instances`
+    double light_power = 0.0;       // sum of area times luminance
 };
 DrawList build_draw_list(const SceneState& state);
 
 std::vector<AliasEntry> build_alias_table(const std::vector<LightItem>& lights);
+std::vector<AliasEntry> build_alias_table(const std::vector<double>& weights);
+
+// Tables that choose a direction by the brightness of an environment map.
+struct SkyTable {
+    std::vector<SkyTexel> entries;  // see SkyTexel
+    double integral = 0.0;          // luminance over the whole sphere
+};
+SkyTable build_sky_table(const TextureDesc& map);
+// `table` is that of the state's environment map; without one it is not used.
+SkyLights build_sky_lights(const SceneState& state, const DrawList& list, const SkyTable& table);
+// One per material slot.
+std::vector<EmissionProfile> build_emission_profiles(const SceneState& state);
 
 }  // namespace sora::scene

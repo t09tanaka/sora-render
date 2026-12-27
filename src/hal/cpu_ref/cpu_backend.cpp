@@ -87,6 +87,12 @@ public:
             if (textures_[i].source != images[i])
                 textures_[i] = {images[i], images[i] ? scene::texels(*images[i]) : std::vector<Texel>{}};
         scene::DrawList list = scene::build_draw_list(state);
+        if (state.environment_map != sky_source_) {
+            sky_table_ = state.environment_map ? scene::build_sky_table(*state.environment_map) : scene::SkyTable{};
+            sky_source_ = state.environment_map;
+        }
+        sky_ = scene::build_sky_lights(state, list, sky_table_);
+        profiles_ = scene::build_emission_profiles(state);
         instances_ = std::move(list.instances);
         lights_ = std::move(list.lights);
 
@@ -293,8 +299,11 @@ private:
         return m;
     }
 
-    // Light from a point of an emitter, on average over the rays that find a hole there.
-    Vec3 light_emission(const LightItem& item, Sample2 b) const {
+    struct LightPoint;
+    // Light that a point of an emitter sends towards d, on average over the rays that find a hole there.
+    Vec3 light_emission(const LightPoint& light, Vec3 d) const {
+        const LightItem& item = light.item;
+        const Sample2 b = light.barycentrics;
         const scene::DrawInstance& in = instances_[item.instance];
         const Material& m = materials_[in.material];
         Vec3 emission = m.emission;
@@ -303,6 +312,7 @@ private:
                        sample_texture(m.emission_tex, surface_uv(meshes_[in.mesh], item.primitive, b.x, b.y), false).color;
         if (has(kFeatureCutouts))
             emission = emission * surface_coverage(m, meshes_[in.mesh], item.primitive, b.x, b.y);
+        if (has(kFeatureSpots)) emission = emission * emission_shape(profiles_[in.material], light.normal, light.axis, d);
         return emission;
     }
 
@@ -380,7 +390,7 @@ private:
     // A point chosen on one of the lights, at shutter time t.
     struct LightPoint {
         LightItem item;
-        Vec3 position, normal;
+        Vec3 position, normal, axis;
         float double_area;
         Sample2 barycentrics;
     };
@@ -391,13 +401,48 @@ private:
             lights_.begin());
         const LightItem& item = lights_[light];
         const scene::DrawInstance& in = instances_[item.instance];
-        const Triangle tri = world_triangle(in, item.primitive, lerp(in.transform.open, in.transform.close, t));
+        const Affine m = lerp(in.transform.open, in.transform.close, t);
+        const Triangle tri = world_triangle(in, item.primitive, m);
         const Sample2 b = sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf));
         const Vec3 point = tri.v0 * (1.0f - b.x - b.y) + tri.v1 * b.x + tri.v2 * b.y;
         const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
         const float double_area = length(area_normal);
         const Vec3 normal = area_normal / double_area;
-        return {item, offset_origin(point, normal), normal, double_area, b};
+        return {item, offset_origin(point, normal), normal, m.c0, double_area, b};
+    }
+
+    // A direction towards the environment map or the sun, whichever `source` says. No density means no sample.
+    struct SkyPoint {
+        Vec3 direction, radiance;
+        float pdf;
+    };
+    SkyPoint sample_sky(std::uint32_t source, Sample2 u, Sample2 v) const {
+        if (source == kFromSun) return {sample_sun(sky_, u), sky_.sun_radiance, sun_pdf(sky_)};
+        const TableSlot y = table_slot(u.y, sky_.map_height), x = table_slot(u.x, sky_.map_width);
+        const SkyTexel& in_rows = sky_table_.entries[y.index];
+        const std::uint32_t row = v.x < in_rows.threshold ? y.index : in_rows.alias;
+        const SkyTexel* columns = &sky_table_.entries[sky_.map_height + std::size_t{row} * sky_.map_width];
+        const std::uint32_t column = v.y < columns[x.index].threshold ? x.index : columns[x.index].alias;
+        const Vec2 uv = texel_uv(column, row, x.fraction, y.fraction, sky_.map_width, sky_.map_height);
+        const Vec3 d = equirect_direction(uv);
+        return {d, sample_texture(frame_.environment_tex, uv, true).color, map_pdf(columns[column].density, d)};
+    }
+
+    // What a ray sees that leaves the scene. Scattered ones share the map and the sun with the light samples.
+    Vec3 sky_radiance(Vec3 d, bool scattered, float pdf) const {
+        Vec3 sum = frame_.environment;
+        if (has(kFeatureEnvironmentMap)) {
+            const Vec2 uv = equirect_uv(d);
+            float weight = 1.0f;
+            if (scattered) {
+                const std::size_t texel = texel_at(uv, sky_.map_width, sky_.map_height);
+                weight = mis_power(pdf, sky_.map_share * map_pdf(sky_table_.entries[sky_.map_height + texel].density, d));
+            }
+            sum = sum + sample_texture(frame_.environment_tex, uv, true).color * weight;
+        }
+        if (has(kFeatureSun) && in_sun(sky_, d))
+            sum = sum + sky_.sun_radiance * (scattered ? mis_power(pdf, sky_.sun_share * sun_pdf(sky_)) : 1.0f);
+        return sum;
     }
 
     // What the fog does to a segment of a path: it dims whatever lies at the end of it and adds the light that it
@@ -443,7 +488,7 @@ private:
                              fog_transmittance(fog_, ray.origin, ray.direction, s.distance) *
                              fog_transmittance(fog_, point, wi, distance) /
                              (light_pdf * s.pdf * static_cast<float>(count));
-        const Vec3 light_in = light_emission(light.item, light.barycentrics) * weight;
+        const Vec3 light_in = light_emission(light, -wi) * weight;
         if (is_black(light_in)) return vec3(0.0f);
         medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
         const RayName name = ray_name(w, path, fog_segment(depth, k));
@@ -461,10 +506,7 @@ private:
         const std::uint32_t path = ray.path_id;
         Vec3 throughput = throughput_[path];
         if (hit.instance == kNoHit) {
-            Vec3 environment = frame_.environment;
-            if (has(kFeatureEnvironmentMap))
-                environment = environment + sample_texture(frame_.environment_tex, equirect_uv(ray.direction), true).color;
-            radiance_[path] = radiance_[path] + throughput * environment;
+            radiance_[path] = radiance_[path] + throughput * sky_radiance(ray.direction, depth > 0, bsdf_pdf_[path]);
             return;
         }
         if (has(kFeatureGlass) && medium_[path] != kNoMedium)
@@ -497,14 +539,17 @@ private:
                 sample_texture(material.normal_tex, surface_uv(mesh, hit.primitive, hit.b1, hit.b2), false).color,
                 material.normal_strength);
 
+        const bool sky_lit = has(kFeatureEnvironmentMap | kFeatureSun);
         if (normals.front && in.first_light != kNoLight) {
             float weight = 1.0f;
             if (depth > 0) {
                 const float pick = lights_[in.first_light + hit.primitive].pick_pdf;
                 const float distance = hit.distance + f_max(straight_[path], 0.0f);
-                const float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
+                float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
+                if (sky_lit) light_pdf *= sky_.lamp_share;
                 weight = mis_power(bsdf_pdf_[path], light_pdf);
             }
+            if (has(kFeatureSpots)) weight *= emission_shape(profiles_[in.material], ng, m.c0, wo);
             radiance_[path] = radiance_[path] + throughput * material.emission * weight;
         }
         if (depth >= frame_.max_bounces) return;
@@ -522,26 +567,41 @@ private:
         const std::uint32_t medium_behind =
             material.transmission > 0.0f ? (normals.front ? in.material : kNoMedium) : medium;
 
-        if (frame_.light_count > 0) {
+        if (frame_.light_count > 0 || sky_lit) {
             const Sample2 u = random(w, path, dim + kDimLight);
-            const LightPoint light = sample_light(u, t);
-            const bool behind =
-                whole_surface && crosses(material) && dot(normals.geometric, light.position - position) < 0.0f;
-            const Vec3 start = behind ? origin_behind : origin;
-            const Vec3 to_light = light.position - start;
-            const float distance = length(to_light);
-            const Vec3 wi = to_light / distance;
+            LightChoice choice{kFromLamps, 1.0f, u};
+            if (sky_lit) choice = choose_light(sky_, u);
+            const bool two_sided = whole_surface && crosses(material);
+            LightPoint light{};
+            SkyPoint sky{};
+            bool behind = false;
+            Vec3 start = origin, wi{};
+            float distance = 1e30f, light_pdf = 0.0f;
+            if (choice.source != kFromLamps) {
+                if (choice.share > 0.0f) sky = sample_sky(choice.source, choice.u, random(w, path, kDimSkyTable + depth));
+                wi = sky.direction;
+                light_pdf = sky.pdf * choice.share;
+                behind = two_sided && dot(normals.geometric, wi) < 0.0f;
+                start = behind ? origin_behind : origin;
+            } else if (choice.share > 0.0f) {
+                light = sample_light(choice.u, t);
+                behind = two_sided && dot(normals.geometric, light.position - position) < 0.0f;
+                start = behind ? origin_behind : origin;
+                const Vec3 to_light = light.position - start;
+                distance = length(to_light);
+                wi = to_light / distance;
+                light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
+                                                -dot(light.normal, wi));
+                if (sky_lit) light_pdf *= choice.share;
+            }
             const Vec3 wi_local = to_local(frame, wi);
-            const float light_pdf =
-                area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
-                                    -dot(light.normal, wi));
             const float side = behind ? -1.0f : 1.0f;
             if (light_pdf > 0.0f && side * wi_local.z > 0.0f && side * dot(normals.geometric, wi) > 0.0f) {
+                const Vec3 emission = choice.source == kFromLamps ? light_emission(light, -wi) : sky.radiance;
                 Vec3 contribution;
                 if (whole_surface) {
                     const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
-                    contribution = throughput * e.value * light_emission(light.item, light.barycentrics) *
-                                   (mis_power(light_pdf, e.pdf) / light_pdf);
+                    contribution = throughput * e.value * emission * (mis_power(light_pdf, e.pdf) / light_pdf);
                 } else {
                     BrdfEval e = eval_brdf(material, wo_local, wi_local);
                     if (has(kFeatureGlass)) {
@@ -549,7 +609,7 @@ private:
                         e.pdf *= 1.0f - material.transmission;
                     }
                     const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
-                    contribution = throughput * e.f * light_emission(light.item, light.barycentrics) * weight;
+                    contribution = throughput * e.f * emission * weight;
                 }
                 const std::uint32_t through = behind ? medium_behind : medium;
                 if (has(kFeatureGlass) && through != kNoMedium)
@@ -646,6 +706,10 @@ private:
     std::vector<CpuTexture> textures_;  // the last one is the environment map, if there is one
     std::vector<scene::DrawInstance> instances_;
     std::vector<LightItem> lights_;
+    SkyLights sky_{};
+    std::shared_ptr<const scene::TextureDesc> sky_source_;  // of the table
+    scene::SkyTable sky_table_;
+    std::vector<EmissionProfile> profiles_;  // by material
     Bvh tlas_;
 
     FrameParams frame_{};

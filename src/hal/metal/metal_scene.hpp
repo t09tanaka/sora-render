@@ -34,6 +34,10 @@ public:
     id<MTLBuffer> light_motion;                  // LightMotion
     id<MTLBuffer> textures;                      // GpuTexture; the last one is the environment map, if there is one
 
+    // Only the path tracing mode uses these.
+    SkyLights sky{};
+    id<MTLBuffer> sky_table, profiles;  // SkyTexel, EmissionProfile
+
 private:
     struct Mesh {
         std::uint64_t topology_version = 0, points_version = 0;
@@ -57,6 +61,7 @@ private:
     void replace(const scene::Snapshot& snapshot, UploadStats& stats);
     void sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& mesh, UploadStats& stats);
     void sync_textures(const scene::SceneState& state);
+    void sync_sky(const scene::SceneState& state, const scene::DrawList& list);
     void build_instances(const scene::DrawList& list);
     void build_tlas(const scene::DrawList& list);
     void build_lights(const scene::SceneState& state, const scene::DrawList& list);
@@ -66,6 +71,8 @@ private:
     std::shared_ptr<const scene::SceneState> state_;
     std::vector<Mesh> meshes_;
     std::vector<Texture> textures_;
+    std::shared_ptr<const scene::TextureDesc> sky_source_;  // of the table
+    double sky_integral_ = 0.0;
     std::vector<id<MTLResource>> resident_;
     id<MTLAccelerationStructure> tlas_;
     std::uint32_t light_count_ = 0;

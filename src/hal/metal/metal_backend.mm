@@ -200,6 +200,9 @@ private:
         [e setBytes:&scene_.state()->fog length:sizeof(Fog) atIndex:kBufFog];
         [e setBuffer:medium_ offset:0 atIndex:kBufMedium];
         [e setBuffer:straight_ offset:0 atIndex:kBufStraight];
+        [e setBuffer:scene_.profiles offset:0 atIndex:kBufProfiles];
+        [e setBytes:&scene_.sky length:sizeof(SkyLights) atIndex:kBufSky];
+        [e setBuffer:scene_.sky_table offset:0 atIndex:kBufSkyTable];
         [e setThreadgroupMemoryLength:16 atIndex:0];  // two counters each, for the two queues shade() fills
         [e setThreadgroupMemoryLength:16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);

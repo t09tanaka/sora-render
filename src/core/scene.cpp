@@ -112,6 +112,28 @@ void validate(const FogDesc& f) {
         throw std::invalid_argument("fog anisotropy must be between -1 and 1");
 }
 
+void validate(const SunDesc& s) {
+    const float size = length(s.direction);
+    if (!(size > 0.0f && std::isfinite(size))) throw std::invalid_argument("the sun needs a direction");
+    if (!(s.angular_diameter_deg >= 0.01f && s.angular_diameter_deg <= 180.0f))
+        throw std::invalid_argument("the angular diameter of the sun must be from 0.01 to 180 degrees");
+    if (!not_negative(s.radiance)) throw std::invalid_argument("the radiance of the sun must be finite and not negative");
+}
+
+void validate(const SpotDesc& s) {
+    if (!(s.beam_angle_deg >= 0.0f && s.beam_angle_deg <= s.falloff_angle_deg && s.falloff_angle_deg >= 0.1f &&
+          s.falloff_angle_deg <= 180.0f))
+        throw std::invalid_argument("a spot needs 0 <= beam angle <= falloff angle and a falloff angle from 0.1 to 180");
+    if (s.curve.size() == 1 || s.curve.size() > kMaxSpotCurve)
+        throw std::invalid_argument("the curve of a spot must have 2 to " + std::to_string(kMaxSpotCurve) + " values");
+    if (!std::all_of(s.curve.begin(), s.curve.end(), in_unit_range))
+        throw std::invalid_argument("the curve of a spot must stay in [0, 1]");
+    if (!(s.gobo_period == 0.0f || (s.gobo_period >= 1e-3f && s.gobo_period <= 1e3f)))
+        throw std::invalid_argument("the period of a spot's bars must be 0 or from 0.001 to 1000");
+    if (!(s.gobo_open > 0.0f && s.gobo_open < 1.0f) || !in_unit_range(s.gobo_softness) || !std::isfinite(s.gobo_angle_deg))
+        throw std::invalid_argument("a spot's bars need an open share between 0 and 1, a softness in [0, 1] and an angle");
+}
+
 template <class... F>
 struct Overloaded : F... {
     using F::operator()...;
@@ -331,6 +353,14 @@ SceneDelta& SceneDelta::set_fog(FogDesc fog) {
     ops_.push_back(SetFog{fog});
     return *this;
 }
+SceneDelta& SceneDelta::set_sun(SunDesc sun) {
+    ops_.push_back(SetSun{sun});
+    return *this;
+}
+SceneDelta& SceneDelta::set_spot(Handle<MaterialDesc> h, SpotDesc spot) {
+    ops_.push_back(SetSpot{h, std::move(spot)});
+    return *this;
+}
 
 std::atomic<std::uint64_t> SceneSession::next_version_{1};
 
@@ -421,6 +451,18 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     validate(e.value);
                     next->fog = e.value;
                 },
+                [&](const SceneDelta::SetSun& e) {
+                    validate(e.value);
+                    next->sun = e.value;
+                    dirty |= DirtyBits::Texture;
+                },
+                [&](const SceneDelta::SetSpot& e) {
+                    validate(e.value);
+                    require(next->materials, e.h.index, e.h.generation, "material");
+                    if (e.value == SpotDesc{}) next->spots.erase(e.h.index);
+                    else next->spots[e.h.index] = e.value;
+                    dirty |= DirtyBits::Material;
+                },
             },
             op);
     }
@@ -446,17 +488,20 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
 bool same_world(const SceneState& a, const SceneState& b) {
     return &a == &b || (a.environment == b.environment && a.meshes == b.meshes && a.materials == b.materials &&
                         a.instances == b.instances && a.textures == b.textures &&
-                        a.environment_map == b.environment_map && a.fog == b.fog);
+                        a.environment_map == b.environment_map && a.fog == b.fog && a.sun == b.sun &&
+                        a.spots == b.spots);
 }
 
 std::uint32_t features(const SceneState& state) {
     std::uint32_t bits = 0;
     if (state.fog.density > 0.0f) bits |= kFeatureFog;
     if (state.environment_map) bits |= kFeatureEnvironmentMap;
+    if (state.sun.enabled && !is_black(state.sun.radiance)) bits |= kFeatureSun;
     for (const auto& slot : state.instances) {
         if (!slot.value || !slot.value->visible) continue;
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
+        if (!is_black(m.emission) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
         if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
         if (m.clearcoat > 0.0f || m.subsurface > 0.0f || m.sheen > 0.0f || m.anisotropy > 0.0f || m.multiscatter > 0.0f)
@@ -545,6 +590,7 @@ DrawList build_draw_list(const SceneState& state) {
     }
     double total = 0.0, running = 0.0;
     for (double w : weights) total += w;
+    list.light_power = total;
     for (std::size_t i = 0; i < weights.size(); ++i) {
         running += weights[i];
         list.lights[i].pick_pdf = static_cast<float>(weights[i] / total);
@@ -555,14 +601,20 @@ DrawList build_draw_list(const SceneState& state) {
 }
 
 std::vector<AliasEntry> build_alias_table(const std::vector<LightItem>& lights) {
-    const auto count = static_cast<std::uint32_t>(lights.size());
+    std::vector<double> weights;
+    for (const LightItem& l : lights) weights.push_back(static_cast<double>(l.pick_pdf));
+    return build_alias_table(weights);
+}
+
+std::vector<AliasEntry> build_alias_table(const std::vector<double>& weights) {
+    const auto count = static_cast<std::uint32_t>(weights.size());
     std::vector<AliasEntry> table(count);
     std::vector<double> scaled(count);
     std::vector<std::uint32_t> small, large;
     double total = 0.0;
-    for (const LightItem& l : lights) total += static_cast<double>(l.pick_pdf);
+    for (double w : weights) total += w;
     for (std::uint32_t i = 0; i < count; ++i) {
-        scaled[i] = static_cast<double>(lights[i].pick_pdf) / total * count;
+        scaled[i] = total > 0.0 ? weights[i] / total * count : 1.0;
         (scaled[i] < 1.0 ? small : large).push_back(i);
     }
     while (!small.empty() && !large.empty()) {

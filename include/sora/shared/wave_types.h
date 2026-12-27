@@ -45,6 +45,8 @@ SORA_CONSTANT u32 kFeatureNormalMaps = 32u;
 SORA_CONSTANT u32 kFeatureLayers = 64u;  // coat, sheen, anisotropy, multiple scattering or light below the surface
 SORA_CONSTANT u32 kFeatureRoughGlass = 128u;
 SORA_CONSTANT u32 kFeaturePanes = 256u;
+SORA_CONSTANT u32 kFeatureSun = 512u;
+SORA_CONSTANT u32 kFeatureSpots = 1024u;  // lamps that do not shine the same in all directions
 
 SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass
 

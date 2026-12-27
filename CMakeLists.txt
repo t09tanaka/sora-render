@@ -69,6 +69,7 @@ function(embed_shader name variable math)
 endfunction()
 embed_shader(present kPresentShader strict ${shared_headers} include/sora/shared/optics.h src/hal/metal/present.metal)
 embed_shader(wavefront kWavefrontShader strict ${shared_headers}
+  include/sora/shared/lights.h
   src/hal/metal/gpu_common.metal
   src/hal/metal/wavefront.metal)
 embed_shader(fast kFastShader relaxed ${shared_headers}
@@ -86,6 +87,7 @@ endif()
 # --- Engine ----------------------------------------------------------------------------------
 add_library(sora STATIC
   src/core/scene.cpp
+  src/core/lighting.cpp
   src/core/texture.cpp
   src/core/builtin_scenes.cpp
   src/core/cinema_rain.cpp

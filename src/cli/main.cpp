@@ -422,7 +422,8 @@ int run(Options o) {
 
     if (o.config.mode == sora::hal::RenderMode::kFast &&
         (sora::scene::features(*program.session.current().state) & ~sora::hal::kFastFeatures) != 0)
-        std::fprintf(stderr, "sora-cli: the fast mode leaves out normal maps, coats and the like; --mode pt shows them\n");
+        std::fprintf(stderr, "sora-cli: the fast mode leaves out normal maps, coats, the sun, the shape of spots and the like; "
+                             "--mode pt shows them\n");
     if (o.config.mode == sora::hal::RenderMode::kFast && (base.distortion_k1 != 0.0f || base.distortion_k2 != 0.0f))
         std::fprintf(stderr, "sora-cli: the fast mode leaves out lens distortion; --mode pt shows it\n");
 

@@ -77,6 +77,9 @@ SORA_CONSTANT u32 kBufTextures = 18u;
 SORA_CONSTANT u32 kBufFog = 19u;
 SORA_CONSTANT u32 kBufMedium = 20u;  // of every path: the glass it is in, by its material, or kNoMedium
 SORA_CONSTANT u32 kBufStraight = 21u;  // of every path: how far it has gone straight on through panes, see layers.h
+SORA_CONSTANT u32 kBufProfiles = 22u;  // EmissionProfile, by material
+SORA_CONSTANT u32 kBufSky = 23u;       // SkyLights
+SORA_CONSTANT u32 kBufSkyTable = 24u;  // SkyTexel
 
 // Function constant of wavefront.metal: the kFeature* bits of the scene.
 SORA_CONSTANT u32 kConstantFeatures = 0u;

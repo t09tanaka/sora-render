@@ -5,6 +5,7 @@
 #include "sora/shared/coverage.h"
 #include "sora/shared/film.h"
 #include "sora/shared/filter.h"
+#include "sora/shared/lights.h"
 #include "sora/shared/restir.h"
 #include "sora/shared/tonemap.h"
 
@@ -44,4 +45,12 @@ __attribute__((device)) float use_fast_headers(sora::ShadingPoint x, sora::Light
     const sora::Vec3 d = sora::film_grain(c.specular + n, 0.1f, 1u, i, i, 1080u);
     const float area = sora::crossing_area(sora::cross_row(u.x, 0.0f, u.y, 1.0f));
     return sora::contribution_weight(s.sum, target) * sora::chain_distance2(d, area);
+}
+
+__attribute__((device)) float use_lights(sora::SkyLights sky, sora::EmissionProfile p, sora::Vec3 n, sora::u32 i) {
+    const sora::LightChoice c = sora::choose_light(sky, sora::sample_2d(sora::kSamplerSobol, 1u, i, i, 0u));
+    const sora::Vec3 d = sora::sample_sun(sky, c.u);
+    const sora::u32 texel = sora::texel_at(sora::texel_uv(i, i, c.u.x, c.u.y, 4u, 2u), 4u, 2u);
+    const float pdf = sora::in_sun(sky, d) ? sora::sun_pdf(sky) : sora::map_pdf((float)texel, d);
+    return pdf * sora::emission_shape(p, n, d, d) * sora::table_slot(c.share, 4u).fraction;
 }
