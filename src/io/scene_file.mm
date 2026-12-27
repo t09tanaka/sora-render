@@ -49,7 +49,11 @@ public:
         if (camera) read_camera(*camera);
         bool lit = assign_environment(root);
         if (auto fog = root.object("fog")) read_fog(*fog);
-        if (auto sun = root.object("sun")) read_sun(*sun), lit = true;
+        if (auto sun = root.object("sun")) {
+            read_sun(*sun);
+            lit = true;
+            if (gltf_.data) gltf_.data->sun_node.reset();  // whose animation would bring that of the glTF file back
+        }
         if (auto look = root.object("look")) file.look = read_look(*look);
         each(root, "textures", [&](const std::string& name, JsonObject& o) { read_texture(name, o); });
         each(root, "materials", [&](const std::string& name, JsonObject& o) { read_material(name, o); });
@@ -189,6 +193,10 @@ private:
         l.film_stock = o.string("film_stock");
         if (l.film_stock && l.tone_map != "film") o.fail("film_stock", "needs \"tone_map\": \"film\"");
         if (l.film_stock && !film_stock(*l.film_stock)) o.fail("film_stock", "is unknown: " + *l.film_stock);
+        l.film_gamut = o.string("film_gamut");
+        if (l.film_gamut && *l.film_gamut != "rec709" && *l.film_gamut != "awg3")
+            o.fail("film_gamut", "must be \"rec709\" or \"awg3\"");
+        if (l.film_gamut && l.film_stock != "log") o.fail("film_gamut", "needs \"film_stock\": \"log\"");
         if (const auto lut = o.string("lut")) l.lut = resolve(*lut);
         l.exposure_ev = o.number("exposure_ev");
         l.bloom_threshold = o.number("bloom_threshold");

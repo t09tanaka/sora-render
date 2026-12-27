@@ -1,6 +1,6 @@
 // glTF 2.0 (.glb and .gltf) input without third-party code: triangle meshes, PBR materials with their textures (on
-// macOS), the node hierarchy, skins, one animation and one perspective camera. Occlusion maps, morph targets and
-// punctual lights are not read; the only lights are emissive surfaces.
+// macOS), the node hierarchy, skins, one animation, one perspective camera and punctual lights, of which one directional
+// light becomes the sun and the others small lamps. Occlusion maps and morph targets are not read.
 #pragma once
 
 #include <array>
@@ -33,6 +33,7 @@ struct GltfNodeInstance {
     scene::Handle<scene::MaterialDesc> material;
     // The mesh and its mirror image, with the winding turned, if the animation may mirror the node.
     std::optional<std::array<scene::Handle<scene::Mesh>, 2>> sides;
+    bool light = false;  // of KHR_lights_punctual, which the scale of the node does not concern
 };
 
 // What the animation needs from the file. Skeleton::joints has one entry for every node, in file order.
@@ -43,6 +44,8 @@ struct GltfData {
     std::optional<std::uint32_t> camera_node;
     bool camera_animated = false;
     scene::Camera camera;  // at t = 0; framed around the geometry if the file has none
+    scene::SunDesc sun;                     // the directional light, if there is one
+    std::optional<std::uint32_t> sun_node;  // that turns it; empty if nothing does
     std::vector<std::string> warnings;  // what was left out or filled in
 };
 
@@ -91,7 +94,7 @@ struct GltfPart {
 GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_camera);
 // Program::evaluate() for such a scene.
 std::function<scene::SceneDelta(float)> gltf_animation(std::shared_ptr<const GltfData> data);
-// Lights a scene without an emissive surface by a uniform environment, and says so.
+// Lights a scene without an emissive surface or a sun by a uniform environment, and says so.
 void light_if_dark(scene::SceneSession& session, std::vector<std::string>& warnings);
 
 }  // namespace sora::io

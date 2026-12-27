@@ -206,8 +206,7 @@ void unsupported_parts(const std::filesystem::path& directory) {
         return std::any_of(gltf.data->warnings.begin(), gltf.data->warnings.end(),
                            [&](const std::string& w) { return w.find(about) != std::string::npos; });
     };
-    for (const char* name : {"KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_specular", "KHR_texture_transform",
-                             "KHR_draco_mesh_compression"}) {
+    for (const char* name : {"KHR_materials_volume", "KHR_materials_unlit", "KHR_materials_specular", "KHR_draco_mesh_compression"}) {
         CHECK(test::throws([&] { load("\"extensionsRequired\":[\"" + std::string(name) + "\"],"); }));
         CHECK(warns(load("\"extensionsUsed\":[\"" + std::string(name) + "\"],"), name));
     }

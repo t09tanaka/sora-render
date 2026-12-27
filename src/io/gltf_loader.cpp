@@ -1,4 +1,5 @@
 #include "io/gltf_loader.hpp"
+#include "core/builtin_scenes.hpp"
 #include "io/io.hpp"
 
 #include <algorithm>
@@ -409,10 +410,20 @@ private:
     std::uint64_t zeros_left_ = 64u << 20;  // bytes, for all accessors without bufferView together
 };
 
-// The extensions that load_material() reads.
-constexpr std::string_view kExtensions[] = {"KHR_materials_emissive_strength", "KHR_materials_ior"};
+// The extensions that the loader reads.
+constexpr std::string_view kExtensions[] = {
+    "KHR_lights_punctual",    "KHR_materials_clearcoat",    "KHR_materials_emissive_strength", "KHR_materials_ior",
+    "KHR_materials_sheen",    "KHR_materials_transmission", "KHR_texture_transform"};
 bool supported(const Json& extension) {
     return std::find(std::begin(kExtensions), std::end(kExtensions), extension.string) != std::end(kExtensions);
+}
+
+// What an extension says about `object`; empty if there is nothing.
+const Json& extension(const Json& object, std::string_view name) {
+    static const Json none;
+    const Json* all = object.find("extensions");
+    const Json* found = all ? all->find(name) : nullptr;
+    return found ? *found : none;
 }
 
 Document open_document(const std::string& path) {
@@ -529,6 +540,39 @@ void warn_once(std::vector<std::string>& warnings, const std::string& what) {
     if (std::find(warnings.begin(), warnings.end(), what) == warnings.end()) warnings.push_back(what);
 }
 
+// The texture coordinates that a material uses: a set of the mesh, and what KHR_texture_transform makes of it.
+struct Coordinates {
+    std::size_t set = 0;
+    Vec2 offset{0, 0}, scale{1, 1};
+    float rotation = 0;
+    friend bool operator==(const Coordinates& a, const Coordinates& b) {
+        return a.set == b.set && a.offset.x == b.offset.x && a.offset.y == b.offset.y && a.scale.x == b.scale.x &&
+               a.scale.y == b.scale.y && a.rotation == b.rotation;
+    }
+
+    // From the coordinates of the file, in which v goes down, to those of the scene, in which it goes up.
+    Vec2 apply(float u, float v) const {
+        // The text of the extension and all programs that read it turn counter-clockwise as seen on the image. The matrix
+        // in its sample code turns the other way.
+        if (rotation != 0.0f) {
+            const float c = std::cos(rotation), s = std::sin(rotation), x = u * scale.x, y = v * scale.y;
+            return vec2(c * x + s * y + offset.x, 1.0f - (c * y - s * x + offset.y));
+        }
+        return vec2(u * scale.x + offset.x, 1.0f - (v * scale.y + offset.y));
+    }
+};
+
+Coordinates load_coordinates(const Json& texture_info) {
+    const Json& t = extension(texture_info, "KHR_texture_transform");
+    const auto offset = floats(t, "offset", 2, {0, 0}), scale = floats(t, "scale", 2, {1, 1});
+    Coordinates c;
+    c.set = static_cast<std::size_t>(integer_or(t, "texCoord", integer_or(texture_info, "texCoord", 0)));
+    c.offset = vec2(offset[0], offset[1]);
+    c.scale = vec2(scale[0], scale[1]);
+    c.rotation = static_cast<float>(number_or(t, "rotation", 0.0));
+    return c;
+}
+
 // The textures of a file as the scene gets them: one for each image and way to read it.
 class Textures {
 public:
@@ -537,9 +581,8 @@ public:
 
     enum class Read { Color, OpaqueColor, Data };  // sRGB, the same without its alpha, plain numbers
 
-    // The texture that object[key] refers to, or kNoTexture. All textures of a material share `uv_set`, the number of
-    // their texture coordinates; the first one decides.
-    std::uint32_t texture(const Json& object, std::string_view key, Read read, std::optional<std::size_t>& uv_set) {
+    // The texture that object[key] refers to, or kNoTexture. All textures of a material share `uv`; the first one decides.
+    std::uint32_t texture(const Json& object, std::string_view key, Read read, std::optional<Coordinates>& uv) {
         const Json* info = object.find(key);
         if (!info) return kNoTexture;
         const auto& textures = doc_->root.list("textures");
@@ -555,10 +598,10 @@ public:
             warn("images are only supported on macOS, textures are left out");
             return kNoTexture;
         }
-        const auto coordinates = static_cast<std::size_t>(integer_or(*info, "texCoord", 0));
-        if (uv_set.value_or(coordinates) != coordinates)
+        const Coordinates coordinates = load_coordinates(*info);
+        if (!(uv.value_or(coordinates) == coordinates))
             warn("the textures of a material must share their texture coordinates, only one set is used");
-        if (!uv_set) uv_set = coordinates;
+        if (!uv) uv = coordinates;
         const auto& samplers = doc_->root.list("samplers");
         if (const auto s = reference(t, "sampler", samplers.size()))
             for (const char* wrap : {"wrapS", "wrapT"})
@@ -600,8 +643,50 @@ private:
 
 struct GltfMaterial {
     scene::MaterialDesc values;
-    std::size_t uv_set = 0;
+    Coordinates uv;
 };
+
+// Clear coats, glass and cloth, in terms of a material that has most of it already.
+void load_layers(const Json& m, scene::MaterialDesc& out, std::vector<std::string>& warnings) {
+    const auto unit = [](double v) { return static_cast<float>(std::clamp(v, 0.0, 1.0)); };
+    const auto without = [&](const Json& e, std::initializer_list<const char*> keys) {
+        for (const char* key : keys)
+            if (e.find(key)) warn_once(warnings, std::string(key) + " is not supported, only its factor is used");
+    };
+    const Json& coat = extension(m, "KHR_materials_clearcoat");
+    if (const float share = unit(number_or(coat, "clearcoatFactor", 0.0)); share > 0.0f) {
+        out.clearcoat = share;
+        out.clearcoat_roughness = unit(number_or(coat, "clearcoatRoughnessFactor", 0.0));
+        without(coat, {"clearcoatTexture", "clearcoatRoughnessTexture"});
+        if (coat.find("clearcoatNormalTexture")) warn_once(warnings, "clearcoatNormalTexture is not supported, the coat follows the surface");
+    }
+
+    const Json& glass = extension(m, "KHR_materials_transmission");
+    // Metals let nothing through.
+    if (const float share = unit(number_or(glass, "transmissionFactor", 0.0)) * (1.0f - out.metallic); share > 0.0f) {
+        out.transmission = share;
+        out.transmission_roughness = out.roughness;
+        // The surface of a thin sheet, unless another extension gives it an inside.
+        out.thin = number_or(extension(m, "KHR_materials_volume"), "thicknessFactor", 0.0) > 0.0 ? 0u : 1u;
+        without(glass, {"transmissionTexture"});
+        const Json* pbr = m.find("pbrMetallicRoughness");
+        if (pbr && pbr->find("metallicRoughnessTexture"))
+            warn_once(warnings, "metallicRoughnessTexture does not reach glass, which has the roughness of the factor");
+    }
+
+    const Json& cloth = extension(m, "KHR_materials_sheen");
+    const auto color = floats(cloth, "sheenColorFactor", 3, {0, 0, 0});
+    const Vec3 tint = vec3(unit(static_cast<double>(color[0])), unit(static_cast<double>(color[1])), unit(static_cast<double>(color[2])));
+    if (!is_black(tint)) {
+        // There is one lobe here, white and with the shape of a rim. It gets as much light in all as the one of the
+        // extension reflects with this roughness: 2 r + 1.5 r^2 is that ratio, to 0.03 for r up to 0.4, where it reaches the most
+        // that the lobe can do.
+        const double r = std::clamp(number_or(cloth, "sheenRoughnessFactor", 0.0), 0.0, 1.0);
+        out.sheen = unit(static_cast<double>(luminance(tint)) * std::min(2.0 * r + 1.5 * r * r, 1.0));
+        if (tint.x != tint.y || tint.y != tint.z) warn_once(warnings, "sheenColorFactor: sheen is white, only its brightness is used");
+        without(cloth, {"sheenColorTexture", "sheenRoughnessTexture"});
+    }
+}
 
 GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::string>& warnings) {
     static const Json empty;
@@ -609,12 +694,8 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
     const Json& pbr = found ? *found : empty;
     const auto base = floats(pbr, "baseColorFactor", 4, {1, 1, 1, 1});
     const auto emissive = floats(m, "emissiveFactor", 3, {0, 0, 0});
-    double strength = 1.0, ior = 1.5;
-    if (const Json* extensions = m.find("extensions")) {
-        if (const Json* e = extensions->find("KHR_materials_emissive_strength"))
-            strength = number_or(*e, "emissiveStrength", 1.0);
-        if (const Json* e = extensions->find("KHR_materials_ior")) ior = number_or(*e, "ior", 1.5);
-    }
+    const double strength = number_or(extension(m, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0);
+    double ior = number_or(extension(m, "KHR_materials_ior"), "ior", 1.5);
     // Zero is no index: it asks for a reflectance of one, which other extensions are to replace.
     if (ior == 0.0) {
         warn_once(warnings, "KHR_materials_ior: an ior of 0 is not supported, 1.5 is used");
@@ -627,6 +708,7 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
                              1.0f, static_cast<float>(std::max(ior, 1.0)));
     out.emission = vec3(std::max(emissive[0], 0.0f), std::max(emissive[1], 0.0f), std::max(emissive[2], 0.0f)) *
                    static_cast<float>(std::max(strength, 0.0));
+    load_layers(m, out, warnings);
 
     const Json* mode = m.find("alphaMode");
     const std::string alpha = mode ? mode->string : "OPAQUE";
@@ -638,16 +720,16 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
         if (out.alpha_cutoff == 0.0f) out.opacity = 1.0f;
     }
     const bool holes = alpha == "BLEND" || out.alpha_cutoff > 0.0f;
-    std::optional<std::size_t> uv_set;
+    std::optional<Coordinates> uv;
     out.base_color_tex =
-        textures.texture(pbr, "baseColorTexture", holes ? Textures::Read::Color : Textures::Read::OpaqueColor, uv_set);
+        textures.texture(pbr, "baseColorTexture", holes ? Textures::Read::Color : Textures::Read::OpaqueColor, uv);
     // One image for both: roughness is its green channel and metallic the blue one.
-    out.roughness_tex = out.metallic_tex = textures.texture(pbr, "metallicRoughnessTexture", Textures::Read::Data, uv_set);
-    out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv_set);
+    out.roughness_tex = out.metallic_tex = textures.texture(pbr, "metallicRoughnessTexture", Textures::Read::Data, uv);
+    out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv);
     if (out.normal_tex != kNoTexture)
         out.normal_strength = static_cast<float>(std::max(number_or(*m.find("normalTexture"), "scale", 1.0), 0.0));
-    if (!is_black(out.emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv_set);
-    return {out, uv_set.value_or(0)};
+    if (!is_black(out.emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv);
+    return {out, uv.value_or(Coordinates{})};
 }
 
 // One primitive of a glTF mesh as it is in the file.
@@ -658,7 +740,7 @@ struct Primitive {
     std::optional<std::size_t> material;
 };
 
-Primitive load_primitive(Document& doc, const Json& p, std::size_t uv_set, std::vector<std::string>& warnings) {
+Primitive load_primitive(Document& doc, const Json& p, const Coordinates& coordinates, std::vector<std::string>& warnings) {
     if (integer_or(p, "mode", 4) != 4) fail("only triangle primitives (mode 4) are supported");
     const Json* attributes = p.find("attributes");
     if (!attributes) fail("primitive without attributes");
@@ -672,10 +754,10 @@ Primitive load_primitive(Document& doc, const Json& p, std::size_t uv_set, std::
             n = length2 > 0 && std::isfinite(length2) ? n / std::sqrt(length2) : vec3(0, 1, 0);
         }
     }
-    if (const std::string name = "TEXCOORD_" + std::to_string(uv_set); attributes->find(name)) {
+    if (const std::string name = "TEXCOORD_" + std::to_string(coordinates.set); attributes->find(name)) {
         const std::vector<float> uv = doc.accessor(*attributes, name, 2, count).to_floats();
         out.mesh.uvs.resize(count);
-        for (std::size_t i = 0; i < count; ++i) out.mesh.uvs[i] = vec2(uv[i * 2], 1.0f - uv[i * 2 + 1]);  // v goes down there
+        for (std::size_t i = 0; i < count; ++i) out.mesh.uvs[i] = coordinates.apply(uv[i * 2], uv[i * 2 + 1]);
     }
     if (p.find("indices")) {
         const Accessor indices = doc.accessor(p, "indices", 1);
@@ -732,6 +814,83 @@ scene::Camera node_camera(const Affine& world, float vfov_deg) {
     camera.up = normalize(world.c1);
     camera.vfov_deg = vfov_deg;
     return camera;
+}
+
+// The same place and direction without scale or shear, which mean nothing to a light.
+Affine unscaled(const Affine& m) {
+    const auto unit = [](Vec3 v, Vec3 otherwise) {
+        const float size = length(v);
+        return size > 0.0f && std::isfinite(size) ? v / size : otherwise;
+    };
+    const Vec3 z = unit(m.c2, vec3(0, 0, 1));
+    const Vec3 x = unit(m.c0 - z * dot(m.c0, z), std::abs(z.x) < 0.9f ? normalize(cross(vec3(1, 0, 0), z)) : normalize(cross(vec3(0, 1, 0), z)));
+    return {x, cross(z, x), z, m.t};
+}
+
+// Lights of KHR_lights_punctual have no size, but light needs a surface to come from. Lux and candela are taken like the
+// nits of an emissive surface: as they are.
+constexpr float kLightRadius = 0.02f;  // whatever the scale of the node
+constexpr float kSunAngleDeg = scene::SunDesc{}.angular_diameter_deg;
+
+scene::SunDesc sun_light(Vec3 lux, const Affine& world) {
+    const float sine = std::sin(kSunAngleDeg * kPi / 360.0f);
+    return {unscaled(world).c2, kSunAngleDeg, lux / (kPi * sine * sine), true};  // it shines along -z
+}
+
+struct Lamp {
+    scene::Mesh mesh;
+    Vec3 radiance;
+    std::optional<scene::SpotDesc> spot;
+};
+
+Lamp point_light(Vec3 candela) {
+    Lamp lamp{scene::make_sphere(1), {}, {}};
+    double surface = 0.0;
+    for (Vec3& p : lamp.mesh.positions) p = p * kLightRadius;
+    const auto& points = lamp.mesh.positions;
+    const auto& indices = lamp.mesh.indices;
+    for (std::size_t i = 0; i < indices.size(); i += 3) {
+        const Vec3 a = points[indices[i]];
+        surface += 0.5 * static_cast<double>(length(cross(points[indices[i + 1]] - a, points[indices[i + 2]] - a)));
+    }
+    lamp.radiance = candela / static_cast<float>(0.25 * surface);  // what a convex body shows on average
+    return lamp;
+}
+
+Lamp spot_light(const Json& light, Vec3 candela) {
+    static const Json none;
+    const Json* found = light.find("spot");
+    const Json& spot = found ? *found : none;
+    const double outer = std::clamp(number_or(spot, "outerConeAngle", 0.25 * static_cast<double>(kPi)), 1e-3, 0.5 * static_cast<double>(kPi));
+    const double inner = std::clamp(number_or(spot, "innerConeAngle", 0.0), 0.0, outer);
+    // A square that faces -z.
+    const float h = 0.5f * std::sqrt(kPi) * kLightRadius;
+    Lamp lamp{{{{-h, -h, 0}, {-h, h, 0}, {h, h, 0}, {h, -h, 0}}, {}, {0, 1, 2, 0, 2, 3}}, {}, scene::SpotDesc{}};
+    // Seen from the side a flat lamp is smaller, by the cosine, while the light of the file is as bright all over its inner
+    // cone. The curve makes up for that, down to a tenth, and turns the falloff s^2 (3 - 2 s) of a spot into s^2.
+    const double least = std::max(std::cos(outer), 0.1);
+    lamp.spot->beam_angle_deg = static_cast<float>(inner * 360.0) / kPi;
+    lamp.spot->falloff_angle_deg = std::min(static_cast<float>(outer * 360.0) / kPi, 180.0f);
+    for (u32 k = 0; k < kMaxSpotCurve; ++k) {
+        const double cosine = std::cos(0.5 * static_cast<double>(kPi) * k / (kMaxSpotCurve - 1u));
+        const double s = std::clamp((cosine - std::cos(outer)) / std::max(std::cos(inner) - std::cos(outer), 1e-6), 0.0, 1.0);
+        lamp.spot->curve.push_back(static_cast<float>(least / std::max(cosine, least) / (3.0 - 2.0 * s)));
+    }
+    lamp.radiance = candela / (4.0f * h * h * static_cast<float>(least));
+    return lamp;
+}
+
+// Whether it has an inside: the triangles of a closed surface face all directions alike.
+bool closed(const scene::Mesh& mesh) {
+    Vec3 sum = vec3(0.0f);
+    double surface = 0.0;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const Vec3 a = mesh.positions[mesh.indices[i]];
+        const Vec3 n = cross(mesh.positions[mesh.indices[i + 1]] - a, mesh.positions[mesh.indices[i + 2]] - a);
+        sum = sum + n;
+        surface += static_cast<double>(length(n));
+    }
+    return static_cast<double>(length(sum)) <= 0.01 * surface;
 }
 
 bool mirrors(const Affine& m) { return dot(m.c0, cross(m.c1, m.c2)) < 0; }
@@ -796,9 +955,15 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
                                       anim::front_faces(s.indices, points.mirrored), s.uvs});
     }
     for (const GltfNodeInstance& i : data.moving) {
-        const scene::MotionTransform m = motion(world_open[i.node], world_close[i.node]);
+        const scene::MotionTransform m = i.light ? motion(unscaled(world_open[i.node]), unscaled(world_close[i.node]))
+                                                 : motion(world_open[i.node], world_close[i.node]);
         if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m.open)], i.material, m, true});
         else delta.set_transform(i.handle, m);
+    }
+    if (data.sun_node) {
+        scene::SunDesc sun = data.sun;
+        sun.direction = unscaled(world[*data.sun_node]).c2;
+        delta.set_sun(sun);
     }
     if (data.camera_animated)
         delta.set_camera(moving_camera(data, world_open[*data.camera_node], world_close[*data.camera_node]));
@@ -1043,8 +1208,35 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
     std::map<std::tuple<std::size_t, std::size_t, bool>, scene::Handle<scene::Mesh>> shared;
     std::size_t instances = 0;
 
+    const auto& light_list = extension(root, "KHR_lights_punctual").list("lights");
+    bool sun = false;
+    const auto add_light = [&](const Json& light, std::size_t n) {
+        const Json* type = light.find("type");
+        const std::string kind = type ? type->string : "";
+        if (kind != "directional" && kind != "point" && kind != "spot") fail("unknown type of light " + kind);
+        const auto color = floats(light, "color", 3, {1, 1, 1});
+        const Vec3 strength = vec3(std::max(color[0], 0.0f), std::max(color[1], 0.0f), std::max(color[2], 0.0f)) *
+                              static_cast<float>(std::max(number_or(light, "intensity", 1.0), 0.0));
+        if (is_black(strength)) return;
+        if (kind == "directional") {
+            if (sun) return warn_once(data->warnings, "only the first directional light becomes the sun, the others are left out");
+            sun = true;
+            data->sun = sun_light(strength, world[n]);
+            if (animated[n]) data->sun_node = static_cast<std::uint32_t>(n);
+            initial.set_sun(data->sun);
+            return;
+        }
+        Lamp lamp = kind == "point" ? point_light(strength) : spot_light(light, strength);
+        const auto mesh = builder.mesh(std::move(lamp.mesh));
+        const auto emitter = builder.material(scene::make_emitter(lamp.radiance));
+        if (lamp.spot) initial.set_spot(emitter, *lamp.spot);
+        const auto instance = builder.instance(mesh, emitter, unscaled(world[n]));
+        if (animated[n]) data->moving.push_back({instance, static_cast<std::uint32_t>(n), emitter, {}, true});
+    };
+
     for (const std::size_t n : visible) {
         const Json& node = nodes[n];
+        if (const auto l = reference(extension(node, "KHR_lights_punctual"), "light", light_list.size())) add_light(light_list[*l], n);
         if (const auto c = reference(node, "camera", cameras.size()); c && !own_camera && !data->camera_node) {
             const Json* perspective = cameras[*c].find("perspective");
             if (!perspective) {
@@ -1064,11 +1256,13 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
         for (std::size_t p = 0; p < primitives.size(); ++p) {
             const auto used = reference(primitives[p], "material", material_list.size());
             Primitive primitive =
-                load_primitive(doc, primitives[p], used ? material_values[*used].uv_set : 0, data->warnings);
+                load_primitive(doc, primitives[p], used ? material_values[*used].uv : Coordinates{}, data->warnings);
             if (primitive.mesh.indices.empty()) continue;
             if (used && material_values[*used].values.normal_tex != kNoTexture &&
                 primitives[p].find("attributes")->find("TANGENT"))
                 warn_once(data->warnings, "TANGENT is not read, normal maps follow the texture coordinates");
+            if (used && material_values[*used].values.transmission > 0.0f && !closed(primitive.mesh))
+                warn_once(data->warnings, "a mesh of glass is open: light that enters it never leaves, give it a thickness");
             if (meshes[*m].find("weights") || primitives[p].find("targets"))
                 data->warnings.push_back("morph targets are not supported, their base shape is drawn");
             const scene::Handle<scene::MaterialDesc> material_handle = material(used);
@@ -1116,7 +1310,7 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 };
                 handle = side(mirrors(transform));
                 if (animated[n]) {
-                    GltfNodeInstance item{instance, static_cast<std::uint32_t>(n), material_handle, {}};
+                    GltfNodeInstance item{instance, static_cast<std::uint32_t>(n), material_handle, {}, false};
                     if (may_turn[n]) item.sides = {side(false), side(true)};
                     data->moving.push_back(item);
                 }
@@ -1145,6 +1339,7 @@ std::function<scene::SceneDelta(float)> gltf_animation(std::shared_ptr<const Glt
 
 void light_if_dark(scene::SceneSession& session, std::vector<std::string>& warnings) {
     const scene::SceneState& state = *session.current().state;
+    if (state.sun.enabled && !is_black(state.sun.radiance)) return;
     for (const auto& slot : state.instances)
         if (slot.value && !is_black(state.materials[slot.value->material.index].value->emission)) return;
     session.commit(scene::SceneDelta().set_environment(vec3(0.8f)));
