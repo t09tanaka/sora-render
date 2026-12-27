@@ -14,7 +14,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9); motion blur, see below |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
 | `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
-| `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0). `--mode pt` only |
+| `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0) |
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
 | `materials` | by name, see below |
@@ -41,7 +41,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
   - `multiscatter`: 1 gives back the light that rough metals lose.
   - `transmission_roughness`: frosted glass. `"thin": 1` on smooth glass is for window panes, which then let the light of
     lamps through without noise. Not for lenses or water.
-- **spot** in a material with `emission`, `--mode pt` only: makes its lamps shine unevenly. Its light leaves along the front
+- **spot** in a material with `emission`: makes its lamps shine unevenly. Its light leaves along the front
   normal of the mesh, which is +y for a `quad`.
   - `beam_angle_deg` and `falloff_angle_deg`: full angles of the cones of full brightness and of any light at all. One
     alone means a hard edge (`beam_angle_deg`) or a soft one from the middle on (`falloff_angle_deg`).

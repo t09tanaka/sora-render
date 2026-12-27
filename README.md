@@ -46,7 +46,7 @@ compiler, pkg-config, libpng and json-c.
 
 # a wet street at night: textures, glass, leaves that let light through, normal maps, wet coats and fog
 ./build/sora-cli --scene cinema_rain --mode pt --spp 64 --out out/cinema_rain.png
-# the same in the fast mode, without the normal maps and coats
+# the same in the fast mode, without the coats
 ./build/sora-cli --scene cinema_rain --mode fast --spp 1 --out out/cinema_rain_fast.png
 
 # a scene of your own
@@ -212,7 +212,7 @@ The JSON on stdout says what an image lacks and what it takes. `--dry-run` print
 ```
 
 - `dropped_features`: what the scene or the shot asks for and `--mode fast` leaves out, each with a `feature` and a `detail`:
-  `normal_maps`, `layers`, `rough_glass`, `panes`, `sun`, `spots`, `motion_blur`, `lens_distortion`, `depth_of_field`.
+  `layers`, `rough_glass`, `panes`, `motion_blur`, `lens_distortion`, `depth_of_field`.
 - `memory_estimate`: GPU memory by what it is for (`framebuffer_bytes`, `path_state_bytes`, `fast_state_bytes`,
   `texture_bytes`, `geometry_bytes`, `acceleration_structure_bytes`, `update_bytes`), `total_bytes`, the safety budget in
   `budget_bytes` (`SORA_MAX_GPU_MIB`) and `fits_budget`. It is made of the sizes that are asked for later on and comes within
@@ -388,8 +388,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
   have been checked for syntax and run on a CPU only, so their speed is not known. The backend
   refuses textures, cutouts, glass, environment maps, fog, layered materials, a sun and spots.
-- The fast mode draws scenes with normal maps, coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
-  thin panes without them, leaves out the sun and lets spots shine everywhere, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
+- The fast mode draws scenes with coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
+  thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
 - Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
   spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
 - `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets, occlusion maps and

@@ -260,10 +260,11 @@ image only; `include/sora/shared/optics.h` defines them. All are off at strength
 
 ## 8. Fast mode
 
-`--mode fast` leaves out the sun and sections 2.1, 2.2 and 3.4 to 3.8. Scenes that use them are drawn as if they did not:
-without a sun, normal maps and layers, with spots that shine everywhere, with rough glass as smooth glass and with panes
-that block shadow rays, and with the camera where it is at shutter open. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
-Everything else, textures, holes, glass, environment maps and fog included, is supported on Metal. The CUDA backend
+`--mode fast` leaves out sections 3.5 to 3.8 and the light samples towards the environment map of section 2.2. Scenes
+that use them are drawn as if they did not: without layers, with rough glass as smooth glass and with panes that block
+shadow rays, and with the camera where it is at shutter open. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
+Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun and spots included, is supported on
+Metal. The CUDA backend
 refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
 
@@ -277,10 +278,15 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   a pixel is lost.
 - **Textures and glass.** Colour, roughness, metallic and emission of a textured surface are averaged over the whole pixel as in
   3.1, whatever `spp` is, without random choices: over the ellipse, with up to 8 lookups along its longer axis, each of
-  them between two levels. Normal maps are left out but for their spread, which widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
+  them between two levels. A normal map bends the shading normal as in the path tracing mode, and its spread widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
   surface that is lit and filtered as if it were seen directly.
 - **Veil.** Light of lamps scattered in fog on the way to that surface, and whatever glass shows besides it, are
   estimated apart from it, with a history and a filter of their own.
+- **Sun.** Every first hit takes a light sample of the sun next to that of the lamps. Later hits take one of the two, by
+  chance. Both weigh it against scattered rays that find the sun by themselves. A pixel of the sky at the rim of the disc
+  gets the part of it that the disc covers.
+- **Spots.** Every evaluation of a lamp, of a light sample or a ray that finds it, has the factor of section 2.1. The
+  outlines of such lamps are not drawn exactly, as those of textured lamps are not.
 - **Reuse.** A light sample may come from the previous frame, where another pixel of the same surface has
   used it. Weights that sum to one (balance heuristic) keep the estimate unbiased, provided that whatever can
   be chosen now could have been chosen then. For that
