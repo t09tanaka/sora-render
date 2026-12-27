@@ -19,6 +19,7 @@ struct Lut3d {
 };
 
 struct Look {
+    std::uint32_t film = 0;  // kFilm* of sora/shared/tonemap.h: 0 for AgX
     std::shared_ptr<const Lut3d> lut;  // null for none; applied to display-encoded colours
     float grain = 0.0f;                // relative noise of the light in the midtones, 0 for none, at most 1
     // Optics, on scene-linear light before the display transform; all strengths from 0 (none) to 1.

@@ -54,6 +54,7 @@ struct Display {
     u32 size;
     Vec3 lo, hi;
     float grain;
+    u32 film;
 };
 
 __global__ void present(FrameData f, Display look, std::uint8_t* rgba) {
@@ -62,7 +63,7 @@ __global__ void present(FrameData f, Display look, std::uint8_t* rgba) {
     if (i >= p.width * p.height) return;
     if (!valid(f.film[i], f.counts)) f.film[i] = vec3(0);
     if (!rgba) return;
-    Vec3 color = tonemap_agx(f.film[i], p.exposure_scale);
+    Vec3 color = display_transform(look.film, f.film[i], p.exposure_scale);
     if (look.lut) {
         const u32 n = look.size;
         const auto x = lut_axis(color.x, look.lo.x, look.hi.x, n);
@@ -105,10 +106,11 @@ public:
         check(cudaMemset(f.counts, 0, sizeof(Counters)));
         Display display{};
         display.grain = c.look.grain;
+        display.film = c.look.film;
         if (c.look.lut && !c.hidden) {
             const auto& l = *c.look.lut;
             lut_.upload(l.table);
-            display = {lut_.get(), l.size, l.domain_min, l.domain_max, display.grain};
+            display = {lut_.get(), l.size, l.domain_min, l.domain_max, display.grain, display.film};
         }
         auto* pixels = c.hidden ? nullptr : rgba_.reserve(4 * n);
         Timer timer;

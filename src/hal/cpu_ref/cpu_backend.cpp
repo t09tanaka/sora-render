@@ -137,7 +137,7 @@ public:
             optics = apply_optics(config.look, out.linear, config.width, config.height, frame_.camera);
         const Vec3* seen = optics.empty() ? out.linear.data() : optics.data();
         parallel_for(pixels, [&](std::uint32_t i) {
-            const Vec3 c = apply_look(config.look, tonemap_agx(seen[i], frame_.exposure_scale), config.seed,
+            const Vec3 c = apply_look(config.look, display_transform(config.look.film, seen[i], frame_.exposure_scale), config.seed,
                                       i % config.width, i / config.width, config.height);
             out.rgba8[i * 4 + 0] = static_cast<std::uint8_t>(quantize_unorm8(c.x));
             out.rgba8[i * 4 + 1] = static_cast<std::uint8_t>(quantize_unorm8(c.y));

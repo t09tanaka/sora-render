@@ -34,7 +34,7 @@ kernel void present(constant PresentParams& p [[buffer(0)]],
                     u32 i [[thread_position_in_grid]]) {
     const Vec3 c = Vec3(film[i]) / p.samples;
     linear[i] = c;
-    Vec3 d = tonemap_agx(c, p.exposure_scale);
+    Vec3 d = display_transform(p.film, c, p.exposure_scale);
     if (p.lut_size > 0u) d = look_up(p, lut, d);
     if (p.grain > 0.0f) d = film_grain(d, p.grain, p.seed, i % p.width, i / p.width, p.height);
     rgba[i] = metal::uchar4(quantize_unorm8(d.x), quantize_unorm8(d.y), quantize_unorm8(d.z), 255);
@@ -107,7 +107,7 @@ kernel void develop(constant PresentParams& p [[buffer(0)]],
     const Level bloom = o.levels > 0u ? glow_level(o, glow, 0u) : picture;
     const Level halo = o.levels > 1u ? glow_level(o, glow, 1u) : bloom;
     const Vec3 c = optics_pixel(o, picture, bloom, halo, i % o.width, i / o.width);
-    Vec3 d = tonemap_agx(c, p.exposure_scale);
+    Vec3 d = display_transform(p.film, c, p.exposure_scale);
     if (p.lut_size > 0u) d = look_up(p, lut, d);
     if (p.grain > 0.0f) d = film_grain(d, p.grain, p.seed, i % p.width, i / p.width, p.height);
     rgba[i] = metal::uchar4(quantize_unorm8(d.x), quantize_unorm8(d.y), quantize_unorm8(d.z), 255);

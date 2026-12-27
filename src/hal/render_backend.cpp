@@ -1,5 +1,7 @@
 #include "hal/render_backend.hpp"
 
+#include "sora/shared/tonemap.h"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -41,6 +43,7 @@ void validate(const RenderConfig& c) {
     if (!(c.look.bloom_threshold >= 0.0f && std::isfinite(c.look.bloom_threshold)))
         throw std::invalid_argument("the bloom threshold must be finite and not negative");
     if (c.look.lut) validate(*c.look.lut);
+    if (c.look.film > kFilmLog) throw std::invalid_argument("unknown film stock");
 }
 
 FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& state, std::uint32_t light_count) {

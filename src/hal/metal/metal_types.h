@@ -91,7 +91,8 @@ struct PresentParams {
     float grain;    // strength, zero for none
     u32 seed;       // of the grain
     u32 width, height;
-    u32 pad0, pad1, pad2;
+    u32 film;  // kFilm* of tonemap.h, zero for AgX
+    u32 pad0, pad1;
 };
 static_assert(sizeof(PresentParams) == 64, "PresentParams layout");
 

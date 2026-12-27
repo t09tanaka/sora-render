@@ -47,6 +47,7 @@ void Presenter::encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig&
     p.samples = static_cast<float>(samples);
     p.grain = config.look.grain;
     p.seed = config.seed;
+    p.film = config.look.film;
     p.width = config.width;
     p.height = config.height;
     if (const auto& lut = config.look.lut) {

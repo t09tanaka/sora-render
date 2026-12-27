@@ -20,6 +20,7 @@
 #include "io/gltf_loader.hpp"
 #include "io/io.hpp"
 #include "io/lut.hpp"
+#include "sora/shared/tonemap.h"
 
 namespace {
 
@@ -48,9 +49,13 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --spp <n>                    samples per pixel, default: 16, or 1 with --mode fast, which takes
                                at most 1024
   --max-bounces <n>            scattering events per path, default: 8
-  --out <file.png|file.qoi>    AgX tone-mapped image; QOI is lossless too and much faster to write
+  --out <file.png|file.qoi>    tone-mapped image (AgX unless --tone-map film); QOI is lossless too and much faster to write
   --out-qoi <file>             the same image as QOI, whatever the file is called
   --out-hdr <file.bin>         linear float32 RGB, raw, row 0 at the top
+  --tone-map <agx|film>        display transform of --out and --out-qoi, default: agx
+  --film-stock <name>          with --tone-map film: neutral (default), vision_500t, vision_250d,
+                               bleach_bypass, or log (ARRI LogC for a print LUT). Uncalibrated
+                               presets, not measurements of real film
   --lut <file.cube>            look of --out and --out-qoi: 3D LUT for display-encoded colours
   --grain <strength>           look of --out and --out-qoi: film grain, 0 (default) to 1
   --bloom <strength>           look: glow around highlights, 0 (default) to 1
@@ -99,6 +104,7 @@ struct Options {
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
+    std::optional<std::string> tone_map, film_stock;
     sora::hal::RenderConfig config;
 };
 
@@ -147,6 +153,22 @@ bool parse_switch(std::string_view flag, std::string_view text) {
     throw UsageError{std::string(flag) + " expects on or off, got '" + std::string(text) + "'"};
 }
 
+std::uint32_t parse_film(const Options& o) {
+    const std::string tone_map = o.tone_map.value_or("agx");
+    if (tone_map != "agx" && tone_map != "film") throw UsageError{"--tone-map expects agx or film, got '" + tone_map + "'"};
+    if (tone_map == "agx") {
+        if (o.film_stock) throw UsageError{"--film-stock needs --tone-map film"};
+        return sora::kFilmOff;
+    }
+    const std::string stock = o.film_stock.value_or("neutral");
+    if (stock == "neutral") return sora::kFilmNeutral;
+    if (stock == "vision_500t") return sora::kFilmVision500T;
+    if (stock == "vision_250d") return sora::kFilmVision250D;
+    if (stock == "bleach_bypass") return sora::kFilmBleachBypass;
+    if (stock == "log") return sora::kFilmLog;
+    throw UsageError{"--film-stock expects neutral, vision_500t, vision_250d, bleach_bypass or log, got '" + stock + "'"};
+}
+
 sora::hal::RenderMode parse_mode(std::string_view text) {
     if (text == "pt") return sora::hal::RenderMode::kPathTrace;
     if (text == "fast") return sora::hal::RenderMode::kFast;
@@ -186,6 +208,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--aperture-blades") o.aperture_blades = parse_count(flag, value);
         else if (flag == "--sensor") o.sensor_height = parse_sensor(flag, value);
         else if (flag == "--focal-length") o.focal_length = parse_non_negative(flag, value);
+        else if (flag == "--tone-map") o.tone_map = value;
+        else if (flag == "--film-stock") o.film_stock = value;
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -210,6 +234,7 @@ Options parse(int argc, char** argv) {
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
+    o.config.look.film = parse_film(o);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)

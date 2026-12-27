@@ -35,6 +35,107 @@ SORA_HD Vec3 tonemap_agx(Vec3 c, float exposure_scale) {
     return vec3(f_clamp(o.x, 0.0f, 1.0f), f_clamp(o.y, 0.0f, 1.0f), f_clamp(o.z, 0.0f, 1.0f));
 }
 
+// --- Film development --------------------------------------------------------------------------------
+// The other display transform: scene-linear light to exposure in stops around 18% grey, then one S-shaped
+// characteristic curve per layer, as of a negative and its print. The stocks are presets by eye, not measurements
+// of any real film, and work on Rec. 709 primaries.
+
+SORA_CONSTANT u32 kFilmOff = 0u;  // AgX
+SORA_CONSTANT u32 kFilmNeutral = 1u;
+SORA_CONSTANT u32 kFilmVision500T = 2u;
+SORA_CONSTANT u32 kFilmVision250D = 3u;
+SORA_CONSTANT u32 kFilmBleachBypass = 4u;
+SORA_CONSTANT u32 kFilmLog = 5u;  // no curve: ARRI LogC, for a .cube print LUT that takes it
+
+// ARRI LogC3, exposure index 800.
+SORA_HD float logc3_encode(float x) {
+    return x > 0.010591f ? 0.247190f * f_log2(5.555556f * x + 0.052272f) * 0.30102999566398120f + 0.385537f
+                         : 5.367655f * x + 0.092809f;
+}
+
+SORA_HD float film_log_code(float x) { return f_clamp(logc3_encode(f_min(f_max(x, 0.0f), 1e6f)), 0.0f, 1.0f); }
+
+struct FilmStock {
+    float slope;          // of the print at middle grey, in display units per stop
+    Vec3 toe, shoulder;   // hardness of both ends of each layer: larger gives darker shadows, brighter highlights
+    float crosstalk;      // interimage effect: pushes the layers apart, greys stay grey
+    float saturation;     // of the print
+};
+
+SORA_HD FilmStock film_stock(u32 stock) {
+    FilmStock s;
+    s.slope = 0.135f;
+    s.toe = vec3(2.4f);
+    s.shoulder = vec3(1.5f);
+    s.crosstalk = 0.08f;
+    s.saturation = 1.0f;
+    if (stock == kFilmVision500T) {
+        s.slope = 0.128f;
+        s.toe = vec3(2.7f, 2.4f, 2.0f);
+        s.shoulder = vec3(1.7f, 1.5f, 1.3f);
+        s.crosstalk = 0.12f;
+    } else if (stock == kFilmVision250D) {
+        s.slope = 0.14f;
+        s.toe = vec3(2.5f, 2.5f, 2.4f);
+        s.shoulder = vec3(1.6f, 1.5f, 1.45f);
+        s.crosstalk = 0.14f;
+        s.saturation = 1.05f;
+    } else if (stock == kFilmBleachBypass) {
+        s.slope = 0.17f;
+        s.toe = vec3(2.8f);
+        s.shoulder = vec3(1.8f);
+        s.crosstalk = 0.04f;
+        s.saturation = 0.45f;
+    }
+    return s;
+}
+
+// Display value of middle grey, sRGB of 0.18.
+SORA_CONSTANT float kFilmPivot = 0.46135613f;
+
+// x / (1 + x^n)^(1/n): slope one at zero, levels off at one.
+SORA_HD float film_soft_clip(float x, float n) { return x * f_pow(1.0f + f_pow(x, n), -1.0f / n); }
+
+// One layer: stops around middle grey to display value. Through the pivot with a slope of about `slope`; kFilmRange
+// stops above it the print is white, as far below it black.
+SORA_CONSTANT float kFilmRange = 10.0f;
+SORA_HD float film_end(float stops, float steepness, float hardness) {
+    return f_min(film_soft_clip(stops * steepness, hardness) / film_soft_clip(kFilmRange * steepness, hardness), 1.0f);
+}
+SORA_HD float film_curve(float stops, float slope, float toe, float shoulder) {
+    if (stops >= 0.0f) return kFilmPivot + (1.0f - kFilmPivot) * film_end(stops, slope / (1.0f - kFilmPivot), shoulder);
+    return kFilmPivot - kFilmPivot * film_end(-stops, slope / kFilmPivot, toe);
+}
+
+// Exposure in stops around middle grey. NaN and negative light count as none.
+SORA_HD float film_stops(float x) { return f_clamp(f_log2(f_max(x, 1e-9f) / 0.18f), -24.0f, 16.0f); }
+
+SORA_HD Vec3 film_develop(u32 stock, Vec3 c, float exposure_scale) {
+    c = c * exposure_scale;
+    if (stock == kFilmLog) {
+        return vec3(film_log_code(c.x), film_log_code(c.y), film_log_code(c.z));
+    }
+    const FilmStock s = film_stock(stock);
+    const Vec3 ev = vec3(film_stops(c.x), film_stops(c.y), film_stops(c.z));
+    // The layers act on each other only where the negative holds detail.
+    const Vec3 near = vec3(f_clamp(ev.x, -6.0f, 6.0f), f_clamp(ev.y, -6.0f, 6.0f), f_clamp(ev.z, -6.0f, 6.0f));
+    const float mean = (near.x + near.y + near.z) / 3.0f;
+    const Vec3 layers = ev + (near - vec3(mean)) * s.crosstalk;
+    Vec3 d = vec3(film_curve(layers.x, s.slope, s.toe.x, s.shoulder.x),
+                  film_curve(layers.y, s.slope, s.toe.y, s.shoulder.y),
+                  film_curve(layers.z, s.slope, s.toe.z, s.shoulder.z));
+    if (s.saturation != 1.0f) {
+        const float y = luminance(d);
+        d = vec3(y) + (d - vec3(y)) * s.saturation;
+    }
+    return vec3(f_clamp(d.x, 0.0f, 1.0f), f_clamp(d.y, 0.0f, 1.0f), f_clamp(d.z, 0.0f, 1.0f));
+}
+
+// Scene-linear light to the display-encoded picture: AgX, or the film if one is asked for.
+SORA_HD Vec3 display_transform(u32 film, Vec3 c, float exposure_scale) {
+    return film == kFilmOff ? tonemap_agx(c, exposure_scale) : film_develop(film, c, exposure_scale);
+}
+
 SORA_HD u32 quantize_unorm8(float x) { return (u32)(f_clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); }
 
 }  // namespace sora
