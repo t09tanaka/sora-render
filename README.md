@@ -338,8 +338,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
 - `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets, occlusion maps and
   `KHR_texture_transform`, and textures always repeat; it says so where it matters.
-- Bumps that are smaller than a pixel turn into roughness. With few samples that is wider than what some regular patterns
-  really do; `--texture-filter off` shows the plain image.
+- Bumps that are smaller than what a sample stands for turn into roughness, which is only about as wide as what they really
+  do. With many samples the difference goes away; `--texture-filter off` shows the plain image.
 - GGX is single-scattering by default, so rough metals lose some energy; `multiscatter` gives it back (`pt` only).
 - Editing points rebuilds the mesh's acceleration structure; refitting is planned.
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly. Animated files are rendered in

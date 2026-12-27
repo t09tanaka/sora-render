@@ -555,7 +555,8 @@ private:
         RayCone cone = cones_[path];
         cone.width += cone.spread * hit.distance;
         if (has(kFeatureTextures)) {
-            footprint = cone_footprint(triangle_map(mesh, hit.primitive, tri), ray.direction, cone.width, depth == 0);
+            footprint = cone_footprint(triangle_map(mesh, hit.primitive, tri), ray.direction, cone.width, false,
+                                       random(w, path, kDimTextures + depth).x);
             material = textured(Images{*this}, material, uv, footprint, false);
         }
         const float b0 = 1.0f - hit.b1 - hit.b2;

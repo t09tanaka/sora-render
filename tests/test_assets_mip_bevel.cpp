@@ -85,7 +85,7 @@ void test_formats() {
     });
     const auto roughness = baked(packed, TextureUse::Roughness), metallic = baked(packed, TextureUse::Metallic);
     const auto normal = baked(bytes_image(side, false, bumps), TextureUse::Normal);
-    CHECK(color.format == TexelFormat::RGBA8 && color.srgb && color.opaque);
+    CHECK(color.format == TexelFormat::RGBA8 && color.srgb);
     CHECK(roughness.format == TexelFormat::R8 && metallic.format == TexelFormat::R8 && normal.format == TexelFormat::RG8);
     std::uint64_t count = 0;
     for (std::uint32_t k = 0; k < 10; ++k) count += std::uint64_t{level_side(side, k)} * level_side(side, k);
@@ -145,7 +145,7 @@ void test_means() {
 
     // What is not there has no colour: the red of transparent texels does not show.
     const auto leaf = baked({2, 1, {0, 0.5f, 0, 1, 1, 0, 0, 0}, {}}, TextureUse::Color);
-    CHECK(!leaf.opaque && value(leaf, 1, 0, 0) < 2e-3f && std::abs(value(leaf, 1, 0, 1) - 0.5f) < 1e-3f);
+    CHECK(value(leaf, 1, 0, 0) < 2e-3f && std::abs(value(leaf, 1, 0, 1) - 0.5f) < 1e-3f);
     CHECK(value(leaf, 1, 0, 3) == 0.5f);
 
     // Colours are averaged as light, not as bytes.
@@ -212,23 +212,23 @@ void test_footprints() {
     std::printf("footprints\n");
     // One texel per unit of length. Seen from above a cone covers a circle, from the side a long ellipse.
     const TriangleMap plane{{1, 0, 0}, {0, 0, -1}, {0.01f, 0}, {0, 0.01f}};
-    const TextureFootprint above = cone_footprint(plane, {0, -1, 0}, 4.0f, true);
+    const TextureFootprint above = cone_footprint(plane, {0, -1, 0}, 4.0f, true, -1.0f);
     const Extent circle = footprint_extent(above, 100, 100);
     CHECK(std::abs(circle.major - 4) < 1e-3f && std::abs(circle.minor - 4) < 1e-3f);
     CHECK(footprint_taps(above, 100, 100).count == 1 && std::abs(footprint_level(above, 100, 100, 7, 1) - 2) < 1e-3f);
     const Vec3 slanted = normalize(vec3(std::sqrt(15.0f), -1, 0));  // a cosine of 1/4
-    const TextureFootprint side = cone_footprint(plane, slanted, 4.0f, true);
+    const TextureFootprint side = cone_footprint(plane, slanted, 4.0f, true, -1.0f);
     const Extent ellipse = footprint_extent(side, 100, 100);
     CHECK(std::abs(ellipse.major - 16) < 1e-2f && std::abs(ellipse.minor - 4) < 1e-3f);
     const Taps taps = footprint_taps(side, 100, 100);
     CHECK(taps.count == 4 && std::abs(std::abs(taps.step.x) - 0.16f) < 1e-3f && std::abs(taps.step.y) < 1e-4f);
     CHECK(std::abs(footprint_level(side, 100, 100, 7, 4) - 2) < 1e-3f);
-    CHECK(footprint_extent(cone_footprint(plane, slanted, 4.0f, false), 100, 100).major < 4.01f);
+    CHECK(footprint_extent(cone_footprint(plane, slanted, 4.0f, false, -1.0f), 100, 100).major < 4.01f);
     // Nothing smaller than a texel is filtered, and nothing leaves the image, whatever comes in.
-    CHECK(footprint_level(cone_footprint(plane, slanted, 0.2f, true), 100, 100, 7, 1) == 0.0f);
+    CHECK(footprint_level(cone_footprint(plane, slanted, 0.2f, true, -1.0f), 100, 100, 7, 1) == 0.0f);
     for (float width : {0.0f, 1e30f, INFINITY, NAN})
         for (Vec3 d : {Vec3{0, -1, 0}, Vec3{1, 0, 0}}) {
-            const TextureFootprint f = cone_footprint(plane, d, width, true);
+            const TextureFootprint f = cone_footprint(plane, d, width, true, -1.0f);
             const Taps t = footprint_taps(f, 100, 100);
             const float level = footprint_level(f, 100, 100, 7, t.count);
             CHECK(t.count >= 1 && t.count <= 8 && level >= 0.0f && level <= 6.0f);
@@ -240,6 +240,26 @@ void test_footprints() {
     CHECK(std::abs(fourth_power(with_spread(m, 0.04f).roughness) - (0.0081f + 0.04f)) < 1e-5f);
     m.normal_strength = 2;
     CHECK(std::abs(fourth_power(with_spread(m, 0.04f).roughness) - (0.0081f + 0.16f)) < 1e-5f);
+}
+
+// A frame that is rendered in parts has as many samples as one that is not, so its textures are no blurrier.
+void test_parts() {
+    struct Recorder final : hal::RenderBackend {
+        std::vector<float> scales;
+        std::shared_ptr<const SceneState> state;
+        const char* name() const override { return "recorder"; }
+        hal::UploadStats upload_snapshot(const Snapshot& s) override { return state = s.state, hal::UploadStats{}; }
+        void render(const hal::RenderConfig& c, hal::RenderOutput& out) override {
+            scales.push_back(hal::make_frame_params(c, *state, 0).cone_scale);
+            out.linear.assign(std::size_t{c.width} * c.height, vec3(0.0f));
+        }
+    } recorder;
+    Builder b;
+    b.instance(b.mesh(make_quad()), b.material(make_material(vec3(0.5f))), identity());
+    Program p = b.finish();
+    hal::RenderOutput out;
+    hal::render_in_steps(recorder, p.session, settings(4, 64, 1), 8, [](float, float) { return SceneDelta{}; }, out);
+    CHECK(recorder.scales == std::vector<float>(8, 0.125f));
 }
 
 Program floor_scene(bool pattern, bool bumpy) {
@@ -631,6 +651,7 @@ int main() {
     test_means();
     test_views_and_budget();
     test_footprints();
+    test_parts();
     test_distance();
     test_fast_mode();
     test_gltf(directory);

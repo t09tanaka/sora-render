@@ -6,10 +6,10 @@ struct GpuImage {
 
     Texel texel(u32 level, u32 x, u32 y) const {
         const metal::float4 v = map.read(metal::uint2(x, y), level);
-        if ((kind & kTexelDirection) != 0u) return direction_texel(v.x, v.y);
+        if (kind == kTexelDirection) return direction_texel(v.x, v.y);
         Texel t;
         t.color = vec3(v.x, v.y, v.z);
-        if ((kind & kTexelSrgb) != 0u) t.color = vec3(srgb_to_linear(v.x), srgb_to_linear(v.y), srgb_to_linear(v.z));
+        if (kind == kTexelSrgb) t.color = vec3(srgb_to_linear(v.x), srgb_to_linear(v.y), srgb_to_linear(v.z));
         t.alpha = v.w;
         return t;
     }
@@ -38,7 +38,6 @@ static Vec2 surface_uv(device const GpuInstance& in, u32 primitive, float b1, fl
 // them, so that there is no doubt about which they are.
 static float surface_alpha(device const GpuTexture* textures, u32 index, device const GpuInstance& in, u32 primitive, float b1,
                            float b2) {
-    if ((textures[index].kind & kTexelOpaque) != 0u) return 1.0f;
     constexpr metal::sampler corners(metal::coord::normalized, metal::address::repeat, metal::filter::nearest);
     const GpuTexture texture = textures[index];
     const BilinearTap t = bilinear_tap(surface_uv(in, primitive, b1, b2), texture.width, texture.height, false);

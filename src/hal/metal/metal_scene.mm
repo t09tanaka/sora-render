@@ -143,8 +143,7 @@ void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, Upl
             const scene::BakedTexture baked = scene::bake(view);
             t.image = make_texture(*context_, baked.format, baked.width, baked.height, baked.levels);
             t.gpu = {t.image.gpuResourceID._impl, 0, baked.width, baked.height, static_cast<u32>(baked.levels.size()),
-                     (baked.srgb ? kTexelSrgb : 0u) | (baked.use == scene::TextureUse::Normal ? kTexelDirection : 0u) |
-                         (baked.opaque ? kTexelOpaque : 0u)};
+                     baked.srgb ? kTexelSrgb : baked.use == scene::TextureUse::Normal ? kTexelDirection : 0u};
             if (!baked.spread.empty()) {
                 t.spread = make_texture(*context_, scene::TexelFormat::R8, level_side(baked.width, 1),
                                         level_side(baked.height, 1), baked.spread);
@@ -153,16 +152,6 @@ void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, Upl
             stats.texture_bytes += baked.bytes();
         }
         data.push_back(t.gpu);
-    }
-    if (stats.texture_bytes > 0) {  // what the CPU has written is not laid out the way the GPU reads best
-        id<MTLCommandBuffer> commands = [context_->queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-        for (const Texture& t : next)
-            for (id<MTLTexture> image : {t.image, t.spread})
-                if (image) [blit optimizeContentsForGPUAccess:image];
-        [blit endEncoding];
-        [commands commit];
-        wait_for(commands);
     }
     textures_ = std::move(next);
     textures = context_->shared_buffer(data);

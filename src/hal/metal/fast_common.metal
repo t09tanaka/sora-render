@@ -100,7 +100,7 @@ static Material material_at(constant FastBindings& r, RayHit hit, Vec3 direction
         const Vec3 p0 = in.positions[in.indices[hit.primitive * 3]];
         const Vec3 e1 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 1]]) - p0),
                    e2 = transform_vector(at, Vec3(in.positions[in.indices[hit.primitive * 3 + 2]]) - p0);
-        footprint = cone_footprint(triangle_map(in, hit.primitive, e1, e2), direction, width, first);
+        footprint = cone_footprint(triangle_map(in, hit.primitive, e1, e2), direction, width, first, -1.0f);
     }
     const GpuImages images = {r.textures};
     const Material seen = textured(images, m, uv, footprint, first);

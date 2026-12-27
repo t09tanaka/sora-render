@@ -37,10 +37,12 @@ SORA_HD float bounce_spread(float pdf) { return pdf > 0.0f ? kBounceCone / f_sqr
 // Two sides of a parallelogram around the point that is looked up.
 struct TextureFootprint {
     Vec2 a, b;
+    float pick;  // from 0 to 1: a random number that takes one of two levels instead of both; negative for both
 };
 SORA_HD TextureFootprint no_footprint() {
     TextureFootprint f;
     f.a = f.b = vec2(0.0f, 0.0f);
+    f.pick = -1.0f;
     return f;
 }
 
@@ -56,8 +58,9 @@ SORA_HD Vec2 uv_along(TriangleMap t, Vec3 n, Vec3 v) {
 }
 // Where a cone of the given width around the direction d meets a triangle: an ellipse with the axes `width` and
 // `width` / cosine (Akenine-Moeller et al. 2021, "Improved Shader and Texture Level of Detail Using Ray Cones"). Without
-// `stretched` a circle is taken instead, which needs one lookup and is never too large.
-SORA_HD TextureFootprint cone_footprint(TriangleMap t, Vec3 d, float width, bool stretched) {
+// `stretched` a circle is taken instead, which needs one lookup and is never too large: enough where many rays share a
+// pixel, because they hit points all along the longer axis.
+SORA_HD TextureFootprint cone_footprint(TriangleMap t, Vec3 d, float width, bool stretched, float pick) {
     if (!(width > 0.0f)) return no_footprint();
     Vec3 n = cross(t.edge1, t.edge2), across = cross(n, d);
     float n_length = length(n), across_length = length(across);
@@ -68,6 +71,7 @@ SORA_HD TextureFootprint cone_footprint(TriangleMap t, Vec3 d, float width, bool
     }
     across = across / across_length;
     TextureFootprint f;
+    f.pick = pick;
     f.a = uv_along(t, n, across * width);
     f.b = uv_along(t, n, cross(n, across) * (width / (n_length * cosine)));
     return f;
@@ -113,7 +117,9 @@ SORA_HD Vec2 tap_uv(Vec2 uv, Taps t, u32 k) {
 SORA_HD float footprint_level(TextureFootprint f, u32 width, u32 height, u32 levels, u32 count) {
     Extent e = footprint_extent(f, width, height);
     float size = f_max(e.minor, e.major / (float)count);
-    return size > 1.0f ? f_min(f_log2(size), (float)(levels - 1u)) : 0.0f;
+    if (!(size > 1.0f)) return 0.0f;
+    float level = f_min(f_log2(size), (float)(levels - 1u));
+    return f.pick < 0.0f ? level : f_floor(level) + (f.pick < level - f_floor(level) ? 1.0f : 0.0f);
 }
 
 template <class Image>

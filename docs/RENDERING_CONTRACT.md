@@ -103,9 +103,10 @@ image textures at the points that rays hit, which is what `--texture-filter off`
 
 - A scattering event with the density `p` widens the cone by `1 / (4 sqrt(n p))` per unit of length. A perfect mirror does
   not widen it, nor does its curvature.
-- At the first hit the cone covers an ellipse, with the axes `w` and `w / cosine`; later the circle `w`. Up to 8 lookups lie
-  along the longer axis. Each takes the level at which a texel is as large as what is left of the ellipse, or two levels
-  and what lies between them. Where the ellipse is not larger than a texel, that is the image itself, unfiltered.
+- A cone of width `w` covers an ellipse with the axes `w` and `w / cosine`. Only `w` is filtered: the samples of a pixel hit
+  points all along the longer axis anyway. One lookup takes the level at which a texel is as large as `w`; between two
+  levels, it takes one of them at random, by how near they are. Where `w` is not larger than a texel, that is the image
+  itself, unfiltered.
 - Each level has half the width and height of the one before, rounded down, and the mean of the area that a texel covers.
   Colours are averaged linearly, weighted by alpha. Roughness is averaged as `alpha^2 = roughness^4`, the measure in
   which the variances of slopes add up. Normals are added up; the length `L` of the mean, before it is normalised, says
@@ -263,7 +264,8 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   scatters light, so that both have to be seen together. Detail of the light on a surface below the size of
   a pixel is lost.
 - **Textures and glass.** Colour, roughness, metallic and emission of a textured surface are averaged over the whole pixel as in
-  3.1, whatever `spp` is. Normal maps are left out but for their spread, which widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
+  3.1, whatever `spp` is, without random choices: over the ellipse, with up to 8 lookups along its longer axis, each of
+  them between two levels. Normal maps are left out but for their spread, which widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
   surface that is lit and filtered as if it were seen directly.
 - **Veil.** Light of lamps scattered in fog on the way to that surface, and whatever glass shows besides it, are
   estimated apart from it, with a history and a filter of their own.

@@ -41,8 +41,7 @@ struct BakedTexture {
     std::uint32_t width = 0, height = 0;
     TexelFormat format = TexelFormat::RGBA8;
     TextureUse use = TextureUse::Color;
-    bool srgb = false;   // RGB is encoded
-    bool opaque = true;  // alpha is one all over
+    bool srgb = false;  // RGB is encoded
     std::vector<std::vector<std::uint8_t>> levels;  // level k has the size level_side() of the image
     // Of normal maps: the fourth root of spread_of_length() for each texel of level k + 1, as R8.
     std::vector<std::vector<std::uint8_t>> spread;

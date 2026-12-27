@@ -429,7 +429,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         cone = cones[path];
         cone.width += cone.spread * hit.distance;
         footprint = cone_footprint(triangle_map(in, hit.primitive, tri.v1 - tri.v0, tri.v2 - tri.v0), ray.direction, cone.width,
-                                   stage.depth == 0u);
+                                   false, path_random(frame, wave, path, kDimTextures + stage.depth).x);
         material = textured(GpuImages{world.textures}, material, uv, footprint, false);
     }
     const float b0 = 1.0f - hit.b1 - hit.b2;

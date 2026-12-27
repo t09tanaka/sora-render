@@ -26,6 +26,8 @@ SORA_CONSTANT u32 kDimLight = 2u;
 SORA_CONSTANT u32 kDimMedium = 256u;
 // Point of the aperture; far above the dimensions of the longest path.
 SORA_CONSTANT u32 kDimLens = 512u;
+// Level of the textures at the end of segment k: kDimTextures + k.
+SORA_CONSTANT u32 kDimTextures = 640u;
 SORA_CONSTANT u32 kDimsPerSegment = 2u;
 SORA_CONSTANT u32 kDimMediumLight = 0u;
 SORA_CONSTANT u32 kDimMediumDistance = 1u;

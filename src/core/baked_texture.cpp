@@ -106,11 +106,8 @@ public:
     BakedTexture run() {
         const std::size_t texels = std::size_t{out_.width} * out_.height;
         std::vector<std::uint8_t>& image = out_.levels.emplace_back(texels * bytes_per_texel(out_.format));
-        for (std::size_t i = 0; i < texels; ++i) {
-            const auto v = use_ == TextureUse::Normal ? stored_direction(i) : source_.stored(i);
-            if (use_ == TextureUse::Color && v[3] < 1.0f) out_.opaque = false;
-            write(image, i, v);
-        }
+        for (std::size_t i = 0; i < texels; ++i)
+            write(image, i, use_ == TextureUse::Normal ? stored_direction(i) : source_.stored(i));
         if (use_ == TextureUse::Environment) return std::move(out_);
 
         std::vector<Mean> finer, coarse;

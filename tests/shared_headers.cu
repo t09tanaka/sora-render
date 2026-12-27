@@ -70,7 +70,7 @@ struct OneImage {
     __attribute__((device)) OneTexel image(sora::u32) const { return {1u, 1u, 1u}; }
 };
 __attribute__((device)) sora::Material use_textures(sora::Material m, sora::TriangleMap t, sora::Vec3 d, float width) {
-    const sora::TextureFootprint f = sora::cone_footprint(t, d, width, true);
+    const sora::TextureFootprint f = sora::cone_footprint(t, d, width, true, -1.0f);
     m = sora::textured(OneImage{}, m, t.uv1, f, true);
     return sora::with_spread(m, sora::sample_normals(OneTexel{1u, 1u, 1u}, t.uv1, f).spread);
 }

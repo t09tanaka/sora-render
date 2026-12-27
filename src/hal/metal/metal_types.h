@@ -26,10 +26,9 @@ struct GpuInstance {
 };
 static_assert(sizeof(GpuInstance) == 136, "GpuInstance layout");
 
-// What is special about the texels of an image: bits of GpuTexture::kind.
+// What the texels of an image are, zero for plain numbers.
 SORA_CONSTANT u32 kTexelSrgb = 1u;
 SORA_CONSTANT u32 kTexelDirection = 2u;  // see direction_texel()
-SORA_CONSTANT u32 kTexelOpaque = 4u;     // every alpha is one
 struct GpuTexture {
     SORA_GPU_TEXTURE image;
     SORA_GPU_TEXTURE spread;  // of normal maps with more than one level, starting with that of level 1
