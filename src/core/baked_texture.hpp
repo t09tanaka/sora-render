@@ -43,7 +43,7 @@ struct BakedTexture {
     TextureUse use = TextureUse::Color;
     bool srgb = false;  // RGB is encoded
     std::vector<std::vector<std::uint8_t>> levels;  // level k has the size level_side() of the image
-    // Of normal maps: the fourth root of spread_of_length() for each texel of level k + 1, as R8.
+    // Of normal maps: stored_spread() for each texel of level k + 1, as R8.
     std::vector<std::vector<std::uint8_t>> spread;
 
     std::uint64_t bytes() const;

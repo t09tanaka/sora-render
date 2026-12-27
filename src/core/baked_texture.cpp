@@ -179,7 +179,7 @@ private:
                 const float size = std::min(length(vec3(v[0], v[1], v[2])), 1.0f);
                 const float scale = size > 1e-6f ? 0.5f / size : 0.0f;
                 write(level, i, {0.5f + scale * v[0], 0.5f + scale * v[1], 0, 0});
-                out_.spread.back()[i] = static_cast<std::uint8_t>(quantized(fourth_root(spread_of_length(size)), 255.0f));
+                out_.spread.back()[i] = static_cast<std::uint8_t>(quantized(stored_spread(size), 255.0f));
             } else if (use_ == TextureUse::Color) {
                 const auto value = [&](float c) { return out_.srgb ? linear_to_srgb(c / v[3]) : c / v[3]; };
                 write(level, i, {value(v[0]), value(v[1]), value(v[2]), v[4]});

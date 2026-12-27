@@ -14,6 +14,7 @@
 #include "core/scene_builder.hpp"
 #include "glb_arm.hpp"
 #include "io/gltf_loader.hpp"
+#include "png_file.hpp"
 #include "test_util.hpp"
 
 namespace {
@@ -161,9 +162,23 @@ void test_means() {
         const auto c = bumps(i % 4, i / 4);
         slopes += (std::pow((c[0] - 127.5) / (c[2] - 127.5), 2) + std::pow((c[1] - 127.5) / (c[2] - 127.5), 2)) / 16.0;
     }
-    const double spread = std::pow(static_cast<double>(waves.spread.back()[0]) / 255.0, 4);
+    const auto kept = [](std::uint8_t s) { return static_cast<double>(spread_of_stored(static_cast<float>(s) / 255.0f)); };
+    const double spread = kept(waves.spread.back()[0]);
     std::printf("  spread %.4f, variance of the slopes %.4f\n", spread, slopes);  // both axes together, which is alpha^2
     CHECK(std::abs(spread / slopes - 1) < 0.25);
+
+    // Steep ones as well, where the spread is above one: a gentle normal_strength makes it a visible roughness again.
+    const auto steep = [](std::uint32_t x, std::uint32_t) {
+        return std::array<int, 4>{x % 2 ? 248 : 8, 128, 170, 255};  // 70 degrees to either side
+    };
+    const auto ridges = baked(bytes_image(8, false, steep), TextureUse::Normal);
+    const double z = (170 - 127.5) / std::hypot(120.0, 0.5, 170 - 127.5), exact = 2 * (1 - z) / z;
+    std::printf("  spread of steep ridges %.3f, exactly %.3f\n", kept(ridges.spread[0][0]), exact);
+    CHECK(exact > 3 && std::abs(kept(ridges.spread[0][0]) / exact - 1) < 0.03);
+    MaterialDesc m = make_material(vec3(0.5f), 0.1f);
+    m.normal_strength = 0.3f;
+    const double rough = std::pow(static_cast<double>(with_spread(m, static_cast<float>(kept(ridges.spread[0][0]))).roughness), 4);
+    CHECK(std::abs(rough / (1e-4 + 0.09 * exact) - 1) < 0.03);
 }
 
 // Every use of the same image has its own version, and none is made twice.
@@ -397,7 +412,8 @@ void test_gltf(const std::filesystem::path& directory) {
     const TextureDesc normal = bytes_image(4, false, [](std::uint32_t x, std::uint32_t) {
         return x % 2 ? std::array<int, 4>{166, 128, 249, 255} : std::array<int, 4>{128, 90, 249, 255};
     });
-    const auto file = [&](const std::string& material, const std::string& images, const std::string& extra = "") {
+    const auto file = [&](const std::string& material, const std::string& images, const std::string& extra = "",
+                          const std::string& attributes = "") {
         arm::Glb g;
         g.add(std::vector<float>{-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0}, 5126, "VEC3", 3);
         g.add(std::vector<float>{0, 1, 1, 1, 1, 0, 0, 0}, 5126, "VEC2", 2);  // v = 0 is the upper edge
@@ -410,7 +426,7 @@ void test_gltf(const std::filesystem::path& directory) {
         arm::write(path, g.finish(extra + "\"images\":[" + (images.empty() ? "{\"bufferView\":3,\"mimeType\":\"image/png\"},"
                                   "{\"bufferView\":4,\"mimeType\":\"image/png\"},{\"bufferView\":5,\"mimeType\":\"image/png\"}" : images) +
                                   "],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2}],\"materials\":[{" + material + "}],"
-                                  "\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},"
+                                  "\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1" + attributes + "},"
                                   "\"indices\":2,\"material\":0}]}]"));
         return io::load_gltf(path);
     };
@@ -485,7 +501,35 @@ void test_gltf(const std::filesystem::path& directory) {
     CHECK(alpha(",\"alphaMode\":\"MASK\"").alpha_cutoff == 0.5f && alpha(",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.2").alpha_cutoff == 0.2f);
     CHECK(test::throws([&] { alpha(",\"alphaMode\":\"GLOW\""); }));
 
+    // Without alphaMode there are no holes, whatever the image says and however it is kept, and no colour is lost.
+    const auto deep = [&](const std::vector<std::uint16_t>& samples, const std::string& mode) {
+        const Bytes bytes = test::png_file(2, 1, 16, 6, 0.0, test::big_endian(samples));
+        const auto scene = file("\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}" + mode,
+                                "{\"uri\":\"data:image/png;base64," + base64(bytes) + "\"},{\"bufferView\":4},{\"bufferView\":5}");
+        const auto& s = *scene.program.session.current().state;
+        return std::pair{*s.textures[s.materials[0].value->base_color_tex].value, features(s)};
+    };
+    const std::vector<std::uint16_t> white_and_black = {65535, 65535, 65535, 0, 0, 0, 0, 0};
+    const auto [solid, solid_features] = deep(white_and_black, "");
+    CHECK(solid.data->unorm8 == (Bytes{255, 255, 255, 255, 0, 0, 0, 255}));
+    CHECK(!solid.translucent && (solid_features & kFeatureCutouts) == 0);
+    const auto [sheer, sheer_features] = deep(white_and_black, ",\"alphaMode\":\"BLEND\"");
+    CHECK(sheer.translucent && (sheer_features & kFeatureCutouts) != 0);
+    const auto [painted, painted_features] = deep({40000, 20000, 65535, 0, 40000, 20000, 65535, 65535}, "");
+    const std::vector<Texel> both = texels(*painted.data);
+    CHECK(both[0].alpha == 1.0f && both[0].color.x > 0.3f && length(both[0].color - both[1].color) < 1e-6f);
+    CHECK((painted_features & kFeatureCutouts) == 0);
+
     // Whatever is left out is said.
+    const auto says = [](const io::GltfScene& scene, const std::string& what) {
+        const auto& list = scene.data->warnings;
+        return std::count_if(list.begin(), list.end(), [&](const std::string& w) { return w.find(what) != std::string::npos; });
+    };
+    const auto mirror = file("\"extensions\":{\"KHR_materials_ior\":{\"ior\":0}}", "");
+    CHECK(says(mirror, "ior of 0") == 1 && mirror.program.session.current().state->materials[0].value->ior == 1.5f);
+    CHECK(says(file("\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.3}}", ""), "ior") == 0);
+    CHECK(says(gltf, "TANGENT") == 0 && says(file(maps, "", "", ",\"TANGENT\":0"), "TANGENT") == 1);
+    CHECK(says(file("\"doubleSided\":true", "", "", ",\"TANGENT\":0"), "TANGENT") == 0);  // nobody needs them
     const auto warnings = file("\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"texCoord\":0}},\"normalTexture\":{\"index\":2,\"texCoord\":1}",
                                "").data->warnings;
     CHECK(std::any_of(warnings.begin(), warnings.end(), [](const std::string& w) { return w.find("texture coordinates") != std::string::npos; }));
@@ -577,6 +621,19 @@ void test_bevels() {
     }
     const Mesh rim = bevel_mesh(can, 0.05f);
     CHECK(rim.indices.size() / 3 == can.indices.size() / 3 + 2 * 24 * 2);  // two rims, and the side stays round
+
+    // Vertices that faces share, with a mean of their normals: once the faces are apart, each of them is flat again.
+    Mesh soft = make_box();
+    for (Vec3 p : soft.positions) soft.normals.push_back(normalize(p));
+    const Mesh flat = bevel_mesh(soft, 0.05f), hard = bevel_mesh(make_box(), 0.05f);
+    const Shape shape = measure(flat);
+    CHECK(flat.positions.size() == hard.positions.size() && shape.sound && shape.open == 0);
+    for (Vec3 n : flat.normals) CHECK(std::max({std::abs(n.x), std::abs(n.y), std::abs(n.z)}) > 0.9999f);
+    // The side of the can stays smooth around its axis, and the vertices of a smooth mesh keep what they have.
+    Mesh smooth_can = can;
+    for (Vec3 p : can.positions) smooth_can.normals.push_back(normalize(p - vec3(0, 0.5f, 0)));
+    for (const Mesh side = bevel_mesh(smooth_can, 0.05f); const Vec3 n : side.normals)
+        CHECK(std::abs(n.y) > 0.9999f || std::abs(n.y) < 1e-4f);
 
     // Textures go on: on the faces every point keeps its coordinates, on the strips they do not jump.
     const Mesh mapped = bevel_mesh(box_mapped(make_box(), {2, 1, 3}), 0.1f);

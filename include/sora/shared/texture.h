@@ -3,7 +3,7 @@
 // 3.1. The templates take the images of a backend, which have
 //     u32 width, height, levels;                   // level k has the size level_side() of these
 //     Texel texel(u32 level, u32 x, u32 y);        // linear; roughness, metallic and directions as TextureUse says
-//     float spread(u32 level, u32 x, u32 y);       // of normal maps, from level 1 on: see spread_of_length()
+//     float spread(u32 level, u32 x, u32 y);       // of normal maps, from level 1 on: see stored_spread()
 #ifndef SORA_SHARED_TEXTURE_H
 #define SORA_SHARED_TEXTURE_H
 
@@ -154,9 +154,12 @@ SORA_HD Texel direction_texel(float x, float y) {
 // the variance of their slopes along either axis is (1 - length) / length, and a microfacet distribution of the width
 // alpha has slopes with the variance alpha^2 / 2. So this is what to add to alpha^2.
 SORA_HD float spread_of_length(float length) { return 2.0f * (1.0f - length) / f_max(length, 1e-3f); }
-// Images store its fourth root, which is in units of roughness.
 SORA_HD float fourth_power(float x) { return (x * x) * (x * x); }
 SORA_HD float fourth_root(float x) { return f_sqrt(f_sqrt(x)); }
+// Images store the fourth root of the length that is lost. Unlike the spread, that never leaves [0, 1], and the root, which
+// is about in units of roughness, keeps small ones apart.
+SORA_HD float stored_spread(float length) { return fourth_root(1.0f - length); }
+SORA_HD float spread_of_stored(float x) { return spread_of_length(1.0f - fourth_power(x)); }
 
 struct NormalSample {
     Vec3 value;    // as mapped_normal() takes it
@@ -165,9 +168,9 @@ struct NormalSample {
 template <class Image>
 SORA_HD float sample_spread_level(Image image, u32 level, Vec2 uv) {
     BilinearTap t = bilinear_tap(uv, level_side(image.width, level), level_side(image.height, level), false);
-    return fourth_power(f_lerp(f_lerp(image.spread(level, t.left, t.top), image.spread(level, t.right, t.top), t.fx),
-                               f_lerp(image.spread(level, t.left, t.bottom), image.spread(level, t.right, t.bottom), t.fx),
-                               t.fy));
+    float top = f_lerp(image.spread(level, t.left, t.top), image.spread(level, t.right, t.top), t.fx);
+    float bottom = f_lerp(image.spread(level, t.left, t.bottom), image.spread(level, t.right, t.bottom), t.fx);
+    return spread_of_stored(f_lerp(top, bottom, t.fy));
 }
 template <class Image>
 SORA_HD float sample_spread(Image image, Vec2 uv, float level) {

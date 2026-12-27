@@ -43,6 +43,7 @@ public:
         for (std::uint32_t corner = 0; corner < point_.size(); ++corner)
             if (sector_[corner] == kNone) walk_around(corner);
         for (Sector& s : sectors_) s.offset = inset(s);
+        find_split_vertices();
         make_room();
         emit();
         return std::move(out_);
@@ -169,7 +170,30 @@ private:
         }
     }
 
-    Vec3 normal_of(std::uint32_t corner) const { return in_.normals.empty() ? face_[corner / 3] : in_.normals[index_[corner]]; }
+    // Vertices that corners of several sectors share. Their normals are means over the edges between those.
+    void find_split_vertices() {
+        split_.assign(in_.positions.size(), false);
+        std::vector<std::uint32_t> first(in_.positions.size(), kNone);
+        for (std::uint32_t c = 0; c < point_.size(); ++c) {
+            std::uint32_t& s = first[index_[c]];
+            if (s == kNone) s = sector_[c];
+            split_[index_[c]] = split_[index_[c]] || s != sector_[c];
+        }
+    }
+
+    Vec3 normal_of(std::uint32_t corner) const {
+        if (in_.normals.empty()) return face_[corner / 3];
+        if (!split_[index_[corner]]) return in_.normals[index_[corner]];
+        // Smooth within the sector only: the mean of its triangles at this vertex, by their angles.
+        Vec3 sum = vec3(0.0f);
+        for (std::uint32_t c : sectors_[sector_[corner]].corners) {
+            if (index_[c] != index_[corner]) continue;
+            const Vec3 a = at(next(c)) - at(c), b = at(previous(c)) - at(c);
+            sum = sum + face_[c / 3] * std::atan2(length(cross(a, b)), dot(a, b));
+        }
+        const float size = length(sum);
+        return size > 1e-6f ? sum / size : face_[corner / 3];
+    }
 
     // (u, v) of the map that triangle of `corner` has, at the position p or below it.
     Vec2 uv_at(std::uint32_t corner, Vec3 p) const {
@@ -244,6 +268,7 @@ private:
     std::vector<bool> sharp_;                   // by side
     std::vector<std::uint32_t> sector_;         // by corner
     std::vector<Sector> sectors_;
+    std::vector<bool> split_;                   // by vertex of the mesh
     std::vector<Fan> fans_;
     std::vector<float> room_;                   // by position: share of the offset for which there is room
     std::vector<std::uint32_t> made_;           // by corner: vertex of the result
