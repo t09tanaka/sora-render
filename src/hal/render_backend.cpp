@@ -49,6 +49,29 @@ void validate(const RenderConfig& c) {
     if (c.look.film > kFilmLog) throw std::invalid_argument("unknown film stock");
 }
 
+std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const scene::SceneState& state,
+                                             const scene::Camera& camera, bool blur) {
+    std::vector<DroppedFeature> list;
+    if (config.mode != RenderMode::kFast) return list;
+    constexpr std::pair<std::uint32_t, std::pair<const char*, const char*>> kLeftOut[] = {
+        {kFeatureNormalMaps, {"normal_maps", "surfaces are smooth"}},
+        {kFeatureLayers, {"layers", "no clearcoat, sheen, anisotropy, multiscatter and subsurface light"}},
+        {kFeatureRoughGlass, {"rough_glass", "it is drawn as smooth glass"}},
+        {kFeaturePanes, {"panes", "thin glass blocks the light of lamps"}},
+        {kFeatureSun, {"sun", "it does not shine"}},
+        {kFeatureSpots, {"spots", "lamps shine everywhere, without cones, curves and gobos"}},
+    };
+    const std::uint32_t missing = scene::features(state) & ~kFastFeatures;
+    for (const auto& [bit, text] : kLeftOut)
+        if (missing & bit) list.push_back({text.first, text.second});
+    if (blur) list.push_back({"motion_blur", "every frame is an instant"});
+    if (camera.distortion_k1 != 0.0f || camera.distortion_k2 != 0.0f)
+        list.push_back({"lens_distortion", "straight lines stay straight"});
+    if (scene::camera_lens(camera).radius > 0.0f)
+        list.push_back({"depth_of_field", "a camera with an aperture is refused"});
+    return list;
+}
+
 FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& state, std::uint32_t light_count) {
     FrameParams f{};
     scene::validate(state.camera);
@@ -121,6 +144,7 @@ void add(UploadStats& sum, const UploadStats& s) {
     sum.blas_builds += s.blas_builds;
     sum.tlas_builds += s.tlas_builds;
     sum.build_ms += s.build_ms;
+    sum.blas_ms += s.blas_ms;
 }
 
 // All but render_ms and mean_luminance.

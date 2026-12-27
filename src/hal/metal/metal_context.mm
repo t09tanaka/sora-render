@@ -131,7 +131,8 @@ id<MTLBuffer> MetalContext::buffer(std::size_t bytes, MTLResourceOptions options
     return result;
 }
 
-id<MTLTexture> MetalContext::texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels) {
+MTLTextureDescriptor* MetalContext::describe(MTLPixelFormat format, NSUInteger width, NSUInteger height,
+                                             NSUInteger levels) const {
     MTLTextureDescriptor* d = [MTLTextureDescriptor new];
     d.pixelFormat = format;
     d.width = width;
@@ -143,8 +144,22 @@ id<MTLTexture> MetalContext::texture(MTLPixelFormat format, NSUInteger width, NS
     if (!device.hasUnifiedMemory) d.storageMode = MTLStorageModeManaged;  // graphics cards cannot share textures
 #pragma clang diagnostic pop
     d.usage = MTLTextureUsageShaderRead;
-    check_budget([device heapTextureSizeAndAlignWithDescriptor:d].size, "Metal texture allocation");
-    id<MTLTexture> result = [device newTextureWithDescriptor:d];
+    return d;
+}
+
+std::uint64_t MetalContext::buffer_size(std::uint64_t bytes) {
+    constexpr std::uint64_t kPage = 16384;  // no buffer shares one
+    return (std::max<std::uint64_t>(bytes, 1) + kPage - 1) / kPage * kPage;
+}
+
+std::uint64_t MetalContext::texture_size(MTLPixelFormat format, NSUInteger width, NSUInteger height,
+                                         NSUInteger levels) const {
+    return [device heapTextureSizeAndAlignWithDescriptor:describe(format, width, height, levels)].size;
+}
+
+id<MTLTexture> MetalContext::texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels) {
+    check_budget(texture_size(format, width, height, levels), "Metal texture allocation");
+    id<MTLTexture> result = [device newTextureWithDescriptor:describe(format, width, height, levels)];
     if (!result) throw std::runtime_error("Metal texture allocation failed");
     return result;
 }

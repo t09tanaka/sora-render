@@ -103,6 +103,13 @@ public:
             for (std::size_t i = 0; i < 256; ++i) decoded_[i] = srgb_to_linear(static_cast<float>(i) / 255.0f);
     }
 
+    BakedLayout layout() const {
+        std::uint32_t levels = 1;
+        if (use_ != TextureUse::Environment)
+            while (level_side(out_.width, levels - 1) > 1 || level_side(out_.height, levels - 1) > 1) ++levels;
+        return {out_.width, out_.height, levels, out_.format};
+    }
+
     BakedTexture run() {
         const std::size_t texels = std::size_t{out_.width} * out_.height;
         std::vector<std::uint8_t>& image = out_.levels.emplace_back(texels * bytes_per_texel(out_.format));
@@ -245,5 +252,7 @@ TextureViews texture_views(const SceneState& state) {
 }
 
 BakedTexture bake(const TextureView& view) { return Baker(view).run(); }
+
+BakedLayout baked_layout(const TextureView& view) { return Baker(view).layout(); }
 
 }  // namespace sora::scene

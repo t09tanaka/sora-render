@@ -27,6 +27,8 @@ public:
     // Makes room for an image, not in the memory of one that the host still holds. Returns the buffer the
     // linear image ends up in; an integrator may write its result there and pass the same buffer to encode().
     id<MTLBuffer> allocate(std::uint32_t pixels);
+    // What `images` images take, together with what encode() needs.
+    static std::uint64_t estimate(const RenderConfig& config, std::uint32_t images);
     // `film` holds the sum of `samples` samples per pixel. The camera matters for optics only.
     void encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config, id<MTLBuffer> film,
                 std::uint32_t samples, const CameraBasis& camera);

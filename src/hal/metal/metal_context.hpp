@@ -46,6 +46,9 @@ public:
     id<MTLBuffer> buffer(std::size_t bytes, MTLResourceOptions options);
     // For the CPU to fill and kernels to read; counts against the memory budget like a buffer.
     id<MTLTexture> texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels);
+    // What they take, for estimates.
+    static std::uint64_t buffer_size(std::uint64_t bytes);
+    std::uint64_t texture_size(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels) const;
     template <class T>
     id<MTLBuffer> shared_buffer(const std::vector<T>& data) {
         id<MTLBuffer> result = buffer(data.size() * sizeof(T), MTLResourceStorageModeShared);
@@ -65,6 +68,8 @@ public:
     id<MTLCounterSet> timestamps;  // nil when the device cannot sample stage boundaries
 
 private:
+    MTLTextureDescriptor* describe(MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger levels) const;
+
     std::uint64_t memory_budget_ = 0;
     std::uint64_t peak_bytes_ = 0;
 };

@@ -40,6 +40,28 @@ id<MTLBuffer> Presenter::allocate(std::uint32_t pixels) {
     return linear_->metal;
 }
 
+namespace {
+
+// Vec3 of all levels of the glow, and one to bind when there is none.
+std::size_t glow_texels(const RenderConfig& config) {
+    std::size_t texels = 1;
+    if (config.look.bloom > 0.0f || config.look.halation > 0.0f)
+        for (u32 k = 0; k < glow_levels(config.height); ++k)
+            texels += std::size_t{glow_side(config.width, k)} * glow_side(config.height, k);
+    return texels;
+}
+
+}  // namespace
+
+std::uint64_t Presenter::estimate(const RenderConfig& config, std::uint32_t images) {
+    const std::uint64_t pixels = std::uint64_t{config.width} * config.height;
+    std::uint64_t sum = images * (MetalContext::buffer_size(pixels * sizeof(Vec3)) + MetalContext::buffer_size(pixels * 4)) +
+                        MetalContext::buffer_size((pixels / kGroupSize + 1) * sizeof(float));
+    if (has_optics(config.look)) sum += MetalContext::buffer_size(glow_texels(config) * sizeof(Vec3));
+    if (config.look.lut) sum += MetalContext::buffer_size(config.look.lut->table.size() * sizeof(config.look.lut->table[0]));
+    return sum;
+}
+
 void Presenter::encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config, id<MTLBuffer> film,
                        std::uint32_t samples, const CameraBasis& camera) {
     PresentParams p{};
@@ -96,9 +118,7 @@ void Presenter::encode_optics(id<MTLComputeCommandEncoder> encoder, const Render
                          config.height,
                          0u,
                          0u};
-    std::size_t texels = 1;  // something to bind when there is no glow
-    for (u32 k = 0; k < o.levels; ++k)
-        texels += std::size_t{glow_side(o.width, k)} * glow_side(o.height, k);
+    const std::size_t texels = glow_texels(config);
     if (!glow_ || glow_.length < texels * sizeof(Vec3))
         glow_ = context_.buffer(texels * sizeof(Vec3), MTLResourceStorageModePrivate);
 

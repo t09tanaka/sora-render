@@ -95,9 +95,70 @@ void acceleration_structures_are_checked_before_allocation() {
     CHECK(message.find("acceleration structure") != std::string::npos && message.find("budget") != std::string::npos);
 }
 
+// The estimate is made of the sizes that are asked for later on, so it has to agree with what is there in the end, and
+// with the guard about what is too much.
+void estimates_match_what_is_allocated() {
+    struct Case {
+        const char* scene;
+        hal::RenderMode mode;
+        std::uint32_t width, height, spp;
+        float bloom;
+    };
+    constexpr auto kPt = hal::RenderMode::kPathTrace, kFast = hal::RenderMode::kFast;
+    for (const Case& c : {Case{"cornell", kPt, 640, 360, 3, 0}, Case{"cinema_rain", kPt, 640, 360, 1, 0.2f},
+                          Case{"multilight", kFast, 640, 360, 1, 0}, Case{"cinema_rain", kFast, 320, 180, 3, 0}}) {
+        auto program = scene::make_builtin_scene(c.scene);
+        hal::RenderConfig config{};
+        config.mode = c.mode;
+        config.width = c.width;
+        config.height = c.height;
+        config.spp = c.spp;
+        config.max_bounces = 2;
+        config.look.bloom = c.bloom;
+        auto backend = hal::make_metal_backend();
+        const auto estimate = backend->estimate_memory(config, *program.session.current().state, {});
+        CHECK(estimate && estimate->fits());
+        if (!estimate) continue;
+        hal::RenderOutput out;
+        backend->upload_snapshot(program.session.current());
+        backend->render(config, out);
+        const double ratio = static_cast<double>(estimate->total()) / static_cast<double>(out.stats.peak_gpu_bytes);
+        std::printf("estimate of %s: %.1f MiB, %.3f of the peak\n", c.scene, static_cast<double>(estimate->total()) / 1048576.0, ratio);
+        CHECK(ratio > 0.93 && ratio < 1.1);
+        CHECK((estimate->fast_state > 0) == (c.mode == kFast) && (estimate->path_state > 0) == (c.mode == kPt));
+        CHECK((estimate->textures > 0) == (std::string(c.scene) == "cinema_rain"));
+    }
+}
+
+void estimates_tell_what_the_guard_refuses() {
+    const char* before = std::getenv("SORA_MAX_GPU_MIB");
+    const std::string saved = before ? before : "";
+    setenv("SORA_MAX_GPU_MIB", "4096", 1);
+    auto program = scene::make_builtin_scene("cornell");
+    auto backend = hal::make_metal_backend();
+    if (before) setenv("SORA_MAX_GPU_MIB", saved.c_str(), 1);
+    else unsetenv("SORA_MAX_GPU_MIB");
+    hal::RenderConfig config{};
+    config.width = 3840;
+    config.height = 2160;
+    config.spp = 1;
+    CHECK(backend->estimate_memory(config, *program.session.current().state, {})->fits());
+    config.mode = hal::RenderMode::kFast;
+    const auto estimate = backend->estimate_memory(config, *program.session.current().state, {});
+    std::printf("4K in the fast mode: %.0f MiB of %.0f\n", static_cast<double>(estimate->total()) / 1048576.0,
+                static_cast<double>(estimate->budget) / 1048576.0);
+    CHECK(!estimate->fits());
+    backend->upload_snapshot(program.session.current());
+    hal::RenderOutput out;
+    CHECK(test::throws([&] { backend->render(config, out); }));
+}
+
 }  // namespace
 
 int main() {
+    // First, because the guards look at everything that the process has allocated.
+    estimates_match_what_is_allocated();
+    estimates_tell_what_the_guard_refuses();
     fast_mode_huge_spp_rejected_before_allocation();
     env_budget_override_blocks_oversized_render();
     acceleration_structures_are_checked_before_allocation();

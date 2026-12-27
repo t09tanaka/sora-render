@@ -16,6 +16,8 @@ public:
 
     // Changes nothing if it throws.
     UploadStats upload(const scene::Snapshot& snapshot);
+    // Fills in what a scene takes: textures, geometry, acceleration_structures and updates.
+    void estimate(const scene::SceneState& state, const std::vector<std::uint32_t>& deforming, MemoryEstimate& sum) const;
 
     // Null before the first upload.
     const std::shared_ptr<const scene::SceneState>& state() const { return state_; }

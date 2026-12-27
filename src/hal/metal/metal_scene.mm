@@ -35,7 +35,75 @@ id<MTLTexture> make_texture(MetalContext& context, scene::TexelFormat format, st
     return texture;
 }
 
+// The buffers may be nil if only the size matters.
+MTLPrimitiveAccelerationStructureDescriptor* describe_mesh(id<MTLBuffer> positions, id<MTLBuffer> indices,
+                                                           std::size_t triangles) {
+    MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = positions;
+    geometry.vertexStride = sizeof(Vec3);
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.indexBuffer = indices;
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = triangles;
+    geometry.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    descriptor.geometryDescriptors = @[ geometry ];
+    return descriptor;
+}
+
+bool any_motion(const scene::DrawList& list) {
+    return std::any_of(list.instances.begin(), list.instances.end(),
+                       [](const scene::DrawInstance& in) { return !(in.transform.open == in.transform.close); });
+}
+
 }  // namespace
+
+void MetalScene::estimate(const scene::SceneState& state, const std::vector<std::uint32_t>& deforming,
+                          MemoryEstimate& sum) const {
+    const auto buffer = [](std::uint64_t count, std::size_t size) { return MetalContext::buffer_size(count * size); };
+    const scene::DrawList list = scene::build_draw_list(state);
+    std::uint64_t scratch = 0;  // the largest: structures are built one after the other
+    for (std::uint32_t i = 0; i < state.meshes.size(); ++i) {
+        if (!state.meshes[i].value) continue;
+        const scene::Mesh& mesh = *state.meshes[i].value->data;
+        const MTLAccelerationStructureSizes sizes = [context_->device
+            accelerationStructureSizesWithDescriptor:describe_mesh(nil, nil, mesh.indices.size() / 3)];
+        std::uint64_t points = buffer(mesh.positions.size(), sizeof(Vec3));
+        if (!mesh.normals.empty()) points += buffer(mesh.normals.size(), sizeof(Vec3));
+        sum.geometry += points + buffer(mesh.indices.size(), sizeof(u32));
+        if (!mesh.uvs.empty()) sum.geometry += buffer(mesh.uvs.size(), sizeof(Vec2));
+        const std::uint64_t structure = buffer(sizes.accelerationStructureSize, 1);
+        sum.acceleration_structures += structure;
+        scratch = std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
+        if (std::find(deforming.begin(), deforming.end(), i) != deforming.end()) sum.updates += points + structure;
+    }
+    MTLInstanceAccelerationStructureDescriptor* top = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    top.instanceCount = list.instances.size();
+    if (any_motion(list)) {
+        top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
+        top.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
+        top.motionTransformCount = 2 * list.instances.size();
+    }
+    const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:top];
+    sum.acceleration_structures += buffer(sizes.accelerationStructureSize, 1);
+    sum.updates += std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
+
+    const std::uint64_t lights = list.lights.size();
+    sum.geometry += buffer(list.instances.size(), sizeof(GpuInstance)) + buffer(state.materials.size(), sizeof(Material)) +
+                    buffer(state.materials.size(), sizeof(EmissionProfile)) + buffer(lights, sizeof(LightItem)) +
+                    buffer(lights, sizeof(AliasEntry)) + buffer(lights, sizeof(LightTriangle)) + buffer(lights, sizeof(LightMotion));
+    for (const scene::TextureView& view : scene::texture_views(state).list) {
+        if (!view.image) continue;
+        const scene::BakedLayout t = scene::baked_layout(view);
+        sum.textures += context_->texture_size(pixel_format(t.format), t.width, t.height, t.levels);
+        if (view.use == scene::TextureUse::Normal && t.levels > 1)
+            sum.textures += context_->texture_size(MTLPixelFormatR8Unorm, level_side(t.width, 1), level_side(t.height, 1),
+                                                   t.levels - 1);
+    }
+    if (const auto& map = state.environment_map)
+        sum.textures += buffer((std::uint64_t{map->width} + 1) * map->height, sizeof(SkyTexel));
+}
 
 UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
     const auto start = Clock::now();
@@ -61,9 +129,7 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::TextureViews views = scene::texture_views(state);
     sync_textures(views.list, stats);
     materials = context_->shared_buffer(views.materials);
-    moving_ = std::any_of(list.instances.begin(), list.instances.end(), [](const scene::DrawInstance& in) {
-        return !(in.transform.open == in.transform.close);
-    });
+    moving_ = any_motion(list);
     build_lights(state, list);
     sync_sky(state, list);
     build_instances(list);
@@ -121,18 +187,9 @@ void MetalScene::sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& dst,
         stats.index_bytes += mesh.indices.size() * sizeof(std::uint32_t);
     }
 
-    MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
-        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-    geometry.vertexBuffer = dst.positions;
-    geometry.vertexStride = sizeof(Vec3);
-    geometry.vertexFormat = MTLAttributeFormatFloat3;
-    geometry.indexBuffer = dst.indices;
-    geometry.indexType = MTLIndexTypeUInt32;
-    geometry.triangleCount = mesh.indices.size() / 3;
-    geometry.opaque = YES;
-    MTLPrimitiveAccelerationStructureDescriptor* descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-    descriptor.geometryDescriptors = @[ geometry ];
-    dst.blas = build(descriptor);
+    const auto start = Clock::now();
+    dst.blas = build(describe_mesh(dst.positions, dst.indices, mesh.indices.size() / 3));
+    stats.blas_ms += ms_since(start);
     ++stats.blas_builds;
     dst.topology_version = src.topology_version;
     dst.points_version = src.points_version;

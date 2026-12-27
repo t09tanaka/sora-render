@@ -164,7 +164,35 @@ float brightest_texel(const scene::TextureDesc& t) {
     return most;
 }
 
+// Bytes of all buffers of allocate(): for `n` pixels with `layers` reservoirs each, `slots` paths and `tiles` tiles.
+std::uint64_t frame_bytes(std::uint64_t n, std::uint64_t layers, std::uint64_t slots, std::uint64_t tiles) {
+    const std::uint64_t per_frame_bytes =
+        n * (sizeof(SurfacePoint) + layers * sizeof(PackedReservoir) + sizeof(Half2) + 2ULL * sizeof(History) +
+             sizeof(HistoryCounts) + sizeof(Nearness) + sizeof(FilteredSignal) + sizeof(Half));
+    const std::uint64_t per_slot_bytes = sizeof(PathSlot) + sizeof(PathName) + 2ULL * sizeof(PathRay) +
+                                         sizeof(RayHit) + sizeof(ShadowRay) + sizeof(DirectRay);
+    const std::uint64_t fixed_pixel_bytes =
+        n * (sizeof(Track) + sizeof(SlotRange) + sizeof(ChainMeans) + sizeof(Nearness) + sizeof(FilterGuide) +
+             sizeof(u32) + sizeof(FilteredSignal) + 2ULL * sizeof(Half2) + sizeof(Half2) + 2ULL * sizeof(u32)) +
+        tiles * (sizeof(TileChange) + sizeof(HistoryLimit));
+    return 2ULL * per_frame_bytes + slots * per_slot_bytes + fixed_pixel_bytes;
+}
+
+// The same for allocate_looks(), each count for one of the things that a scene may need.
+std::uint64_t look_bytes(std::uint64_t looks, std::uint64_t points, std::uint64_t veils) {
+    return 2ULL * (looks * sizeof(PixelLook) + points * sizeof(SeenPoint) + veils * (sizeof(VeilHistory) + sizeof(Half4)));
+}
+
 }  // namespace
+
+std::uint64_t FastRenderer::estimate(const RenderConfig& config, std::uint32_t features) {
+    const std::uint64_t pixels = std::uint64_t{config.width} * config.height;
+    const std::uint64_t slots = pixels * config.spp + extra_capacity(static_cast<std::uint32_t>(pixels));
+    return frame_bytes(pixels, std::min(config.spp, 2u), slots,
+                       std::uint64_t{tiles_along(config.width)} * tiles_along(config.height)) +
+           look_bytes(features != 0 ? pixels : 0, (features & kFeatureGlass) ? pixels : 0,
+                      (features & kVeilFeatures) ? pixels : 0);
+}
 
 void FastRenderer::prepare(bool moving, std::uint32_t features) {
     features_ = features;
@@ -212,17 +240,7 @@ void FastRenderer::allocate(std::uint32_t width, std::uint32_t height, std::uint
 
     // Pre-flight check before allocating a single wired Metal buffer, so huge --spp / resolution
     // combinations fail immediately instead of exhausting system wired memory.
-    const std::uint64_t per_frame_bytes =
-        n * (sizeof(SurfacePoint) + layers * sizeof(PackedReservoir) + sizeof(Half2) + 2ULL * sizeof(History) +
-             sizeof(HistoryCounts) + sizeof(Nearness) + sizeof(FilteredSignal) + sizeof(Half));
-    const std::uint64_t per_slot_bytes = sizeof(PathSlot) + sizeof(PathName) + 2ULL * sizeof(PathRay) +
-                                         sizeof(RayHit) + sizeof(ShadowRay) + sizeof(DirectRay);
-    const std::uint64_t fixed_pixel_bytes =
-        n * (sizeof(Track) + sizeof(SlotRange) + sizeof(ChainMeans) + sizeof(Nearness) + sizeof(FilterGuide) +
-             sizeof(u32) + sizeof(FilteredSignal) + 2ULL * sizeof(Half2) + sizeof(Half2) + 2ULL * sizeof(u32)) +
-        std::uint64_t{most_tiles} * (sizeof(TileChange) + sizeof(HistoryLimit));
-    const std::uint64_t planned_bytes = 2ULL * per_frame_bytes + slots * per_slot_bytes + fixed_pixel_bytes;
-    context_.check_budget(planned_bytes, "FastRenderer");
+    context_.check_budget(frame_bytes(n, layers, slots, most_tiles), "FastRenderer");
 
     // What there is stays in use until all of the new ones exist.
     std::vector<std::pair<id<MTLBuffer> __strong*, id<MTLBuffer>>> made;
@@ -284,9 +302,7 @@ void FastRenderer::allocate_looks(std::uint32_t pixels) {
     if (looks <= look_pixels_ && points <= point_pixels_ && veils <= veil_pixels_) return;
     const std::uint64_t look_count = std::max(looks, look_pixels_), point_count = std::max(points, point_pixels_),
                         veil_count = std::max(veils, veil_pixels_);
-    context_.check_budget(2ULL * (look_count * sizeof(PixelLook) + point_count * sizeof(SeenPoint) +
-                                  veil_count * (sizeof(VeilHistory) + sizeof(Half4))),
-                          "FastRenderer");
+    context_.check_budget(look_bytes(look_count, point_count, veil_count), "FastRenderer");
     Look made[2];
     id<MTLBuffer> new_veil[2];
     std::vector<id<MTLResource>> resources;

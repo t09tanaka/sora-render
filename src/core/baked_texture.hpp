@@ -49,5 +49,11 @@ struct BakedTexture {
     std::uint64_t bytes() const;
 };
 BakedTexture bake(const TextureView& view);
+// The size and format that bake() chooses, and for how many levels, without doing the work.
+struct BakedLayout {
+    std::uint32_t width, height, levels;
+    TexelFormat format;
+};
+BakedLayout baked_layout(const TextureView& view);
 
 }  // namespace sora::scene

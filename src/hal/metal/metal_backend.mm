@@ -55,6 +55,26 @@ public:
         }
     }
 
+    std::optional<MemoryEstimate> estimate_memory(const RenderConfig& config, const scene::SceneState& state,
+                                                  const MemoryDemand& demand) override {
+        @autoreleasepool {
+            validate(config);
+            MemoryEstimate sum;
+            sum.budget = context_.memory_budget();
+            scene_.estimate(state, demand.deforming_meshes, sum);
+            sum.framebuffers = Presenter::estimate(config, demand.images);
+            const std::uint32_t features = scene::features(state);
+            if (config.mode == RenderMode::kFast) {
+                sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures);
+                return sum;
+            }
+            const WaveParams wave = plan_waves(config).front();
+            sum.framebuffers += MetalContext::buffer_size(std::uint64_t{config.width} * config.height * sizeof(Vec3));
+            sum.path_state = path_bytes(wave.pixel_count * wave.sample_count, features);
+            return sum;
+        }
+    }
+
     void render(const RenderConfig& config, RenderOutput& out) override {
         @autoreleasepool {
             validate(config);
@@ -101,6 +121,29 @@ private:
         return p;
     }
 
+    // Entries of what kernels only touch for some scenes. Its slot must not be empty, even so.
+    static std::size_t media(std::size_t capacity, std::uint32_t features) {
+        return (features & (kFeatureGlass | kFeatureFog)) ? capacity : 1;
+    }
+    static std::size_t straight(std::size_t capacity, std::uint32_t features) {
+        return (features & kFeaturePanes) ? capacity : 1;
+    }
+    static std::size_t cones(std::size_t capacity, std::uint32_t features) {
+        return (features & kFeatureTextures) ? capacity : 1;
+    }
+
+    // All that allocate() makes but the film. Keep the two alike.
+    static std::uint64_t path_bytes(std::uint64_t capacity, std::uint32_t features) {
+        std::uint64_t sum = 0;
+        for (const std::uint64_t bytes : {sizeof(float), sizeof(Vec3), sizeof(Vec3), sizeof(float), sizeof(RayItem),
+                                          sizeof(RayItem), sizeof(HitItem), sizeof(ShadowRayItem)})
+            sum += MetalContext::buffer_size(capacity * bytes);
+        return sum + MetalContext::buffer_size(sizeof(QueueState)) +
+               MetalContext::buffer_size(media(capacity, features) * sizeof(std::uint32_t)) +
+               MetalContext::buffer_size(straight(capacity, features) * sizeof(float)) +
+               MetalContext::buffer_size(cones(capacity, features) * sizeof(RayCone));
+    }
+
     void allocate(std::uint32_t capacity, std::uint32_t pixels) {
         const auto gpu_only = MTLResourceStorageModePrivate;
         if (capacity > capacity_) {
@@ -115,15 +158,12 @@ private:
             queues_ = context_.buffer(sizeof(QueueState), gpu_only);
             capacity_ = capacity;
         }
-        // Kernels without glass do not touch it, but its slot must not be empty.
-        const std::size_t media = (features_ & kFeatureGlass) || (features_ & kFeatureFog) ? capacity_ : 1;
-        if (!medium_ || medium_.length < media * sizeof(std::uint32_t))
-            medium_ = context_.buffer(media * sizeof(std::uint32_t), gpu_only);
-        const std::size_t straight = (features_ & kFeaturePanes) ? capacity_ : 1;
-        if (!straight_ || straight_.length < straight * sizeof(float))
-            straight_ = context_.buffer(straight * sizeof(float), gpu_only);
-        const std::size_t cones = (features_ & kFeatureTextures) ? capacity_ : 1;
-        if (!cones_ || cones_.length < cones * sizeof(RayCone)) cones_ = context_.buffer(cones * sizeof(RayCone), gpu_only);
+        const auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t bytes) {
+            if (!buffer || buffer.length < bytes) buffer = context_.buffer(bytes, gpu_only);
+        };
+        grow(medium_, media(capacity_, features_) * sizeof(std::uint32_t));
+        grow(straight_, straight(capacity_, features_) * sizeof(float));
+        grow(cones_, cones(capacity_, features_) * sizeof(RayCone));
         if (pixels > film_pixels_) {
             film_ = context_.buffer(pixels * sizeof(Vec3), gpu_only);
             film_pixels_ = pixels;

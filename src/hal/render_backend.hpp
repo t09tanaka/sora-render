@@ -62,6 +62,28 @@ struct UploadStats {
     std::uint32_t blas_builds = 0;
     std::uint32_t tlas_builds = 0;
     double build_ms = 0.0;
+    double blas_ms = 0.0;  // the part of it that went into acceleration structures of meshes
+};
+
+// What a sequence needs beyond its first scene.
+struct MemoryDemand {
+    std::vector<std::uint32_t> deforming_meshes;  // slots of the meshes whose points change between frames
+    std::uint32_t images = 1;                     // finished images that may be waiting to be written, and the one in work
+};
+// GPU memory by what it is for, in bytes. Made of the sizes that the backend is about to ask for, before it does.
+struct MemoryEstimate {
+    std::uint64_t framebuffers = 0;             // film, finished images, glow
+    std::uint64_t path_state = 0;               // of the path tracing mode
+    std::uint64_t fast_state = 0;               // of the fast mode: paths, reservoirs, histories
+    std::uint64_t textures = 0;                 // with their smaller versions, and the table of an environment map
+    std::uint64_t geometry = 0;                 // vertices, instances, materials, lights
+    std::uint64_t acceleration_structures = 0;
+    std::uint64_t updates = 0;                  // for a moment: scratch memory, and new meshes beside the old ones
+    std::uint64_t budget = 0;                   // what the backend allows itself, see SORA_MAX_GPU_MIB
+    std::uint64_t total() const {
+        return framebuffers + path_state + fast_state + textures + geometry + acceleration_structures + updates;
+    }
+    bool fits() const { return total() <= budget; }
 };
 
 // Stages of the wavefront path tracer.
@@ -113,6 +135,11 @@ public:
     // Optional: does now what the first render() of the uploaded scene would otherwise have to do, such
     // as compiling shaders.
     virtual void prepare(const RenderConfig&) {}
+    // What rendering this would take, without allocating any of it. Nothing for a backend without GPU memory, or that
+    // cannot tell.
+    virtual std::optional<MemoryEstimate> estimate_memory(const RenderConfig&, const scene::SceneState&, const MemoryDemand&) {
+        return {};
+    }
     // Lets go of the images that `output` holds; their memory may be used again.
     virtual void render(const RenderConfig& config, RenderOutput& output) = 0;
 };
@@ -126,6 +153,13 @@ std::unique_ptr<RenderBackend> make_backend(const std::string& name);
 
 // Shared by the backends.
 void validate(const RenderConfig& config);
+// Something that a scene or a shot asks for and the mode does not draw.
+struct DroppedFeature {
+    std::string feature, detail;
+};
+// `camera` as it renders; `blur`: is anything to move while the shutter is open?
+std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const scene::SceneState& state,
+                                             const scene::Camera& camera, bool blur);
 FrameParams make_frame_params(const RenderConfig& config, const scene::SceneState& state, std::uint32_t light_count);
 // Splits the frame into batches of at most config.max_wave_rays paths.
 std::vector<WaveParams> plan_waves(const RenderConfig& config);
