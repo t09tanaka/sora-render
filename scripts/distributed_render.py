@@ -15,7 +15,7 @@ or does not run sora-cli is given up; bad chunks are not its fault.
 
 Every node needs the same build of sora-cli, and SSH nodes a login without a password. Shot and LUT files and the scene
 of --gltf or --scene-file are sent along; nothing stays behind on a node. SSH nodes only take scenes in a single file: a
-.glb with its buffers and images inside, or a scene file without images and OBJ meshes.
+.glb with its buffers and images inside, or a scene file without images, OBJ meshes, LUTs and glTF files.
 
 effective_ms_per_frame covers everything from the start to the last file in its place. S_c is the time per
 frame of Blender Cycles on one machine, taken from --baseline, divided by it. It is null when that baseline is
@@ -43,14 +43,15 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 PATIENCE = 2  # failures in a row after which a node is given up, and tries that a node has with one chunk
-INVALID_SAMPLES = 3  # exit code of sora-cli
+INVALID_SAMPLES, REFUSED = 3, 4  # exit codes of sora-cli; the latter one is that of --strict
 CHUNKS_PER_NODE = 6
 CHUNK_SIZES = 64, 256  # the least and the most that chunk_size() returns
 WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--diagnostics-json", "--export-scene-json", "--shot-json", "--lut",
+                    "--diagnostics-json", "--export-scene-json", "--dry-run", "--shot-json", "--lut",
                     "--lens-profile"}
+SWITCHES = {"--strict"}  # the options of sora-cli that take no value
 SCENE_OPTIONS = "--gltf", "--scene-file"  # these name a file, too
 # Where the time of a node goes. other_ms: launching sora-cli, its last files, and the way back.
 PARTS = ("render_ms", "warmup_ms", "startup_ms", "other_ms")
@@ -221,9 +222,10 @@ def blames_node(error):
 
 
 def tries(error):
-    """How often a node may fail with a chunk. Invalid samples come from the scene: the same node finds them again."""
-    invalid = isinstance(error, subprocess.CalledProcessError) and error.returncode == INVALID_SAMPLES
-    return 1 if invalid else PATIENCE
+    """How often a node may fail with a chunk. Invalid samples come from the scene: the same node finds them again. So it
+    is with what --strict refuses, though another node may have more memory."""
+    final = isinstance(error, subprocess.CalledProcessError) and error.returncode in (INVALID_SAMPLES, REFUSED)
+    return 1 if final else PATIENCE
 
 
 def distribute(nodes, chunks, work):
@@ -383,16 +385,37 @@ def other_files(option, path):
     if option == "--gltf":
         uris = values("buffers", None, "uri") + values("images", None, "uri")
         return [uri for uri in uris if not uri[:5].lower() == "data:"]
-    return values("environment_map", "image") + values("textures", None, "image") + values("meshes", None, "obj")
+    others = []
+    for name in values("gltf") + values("gltf", "path"):
+        others.append(name)
+        try:  # what that file needs in turn, by names that are relative to the scene file as well
+            others += [str(Path(name).parent / uri) for uri in other_files("--gltf", path.parent / name)]
+        except (OSError, ValueError, struct.error):
+            pass  # sora-cli tells what is wrong with it
+    return (others + values("environment_map", "image") + values("textures", None, "image") + values("meshes", None, "obj") +
+            values("look", "lut"))
+
+
+def options_of(cli_args):
+    """The options of sora-cli with their values, as lists of one or two strings. Raises ValueError."""
+    options, rest = [], list(cli_args)
+    while rest:
+        size = 1 if rest[0] in SWITCHES else 2
+        if len(rest) < size:
+            raise ValueError(f"{rest[0]} has no value or is one too many")
+        options.append(rest[:size])
+        del rest[:size]
+    return options
 
 
 def take_scene(parser, args):
     """Moves the option that names a scene file from cli_args to scene_args, with an absolute path."""
-    args.scene_args = []
-    for i in range(len(args.cli_args) - 2, -1, -2):
-        option, value = args.cli_args[i:i + 2]
+    args.scene_args, kept = [], []
+    for option, *value in options_of(args.cli_args):
         if option not in SCENE_OPTIONS:
+            kept += [option, *value]
             continue
+        value, = value
         if args.scene_args:
             parser.error(f"more than one of {' and '.join(SCENE_OPTIONS)}")
         path = Path(value).resolve()
@@ -408,7 +431,7 @@ def take_scene(parser, args):
             if others:
                 parser.error(f"{value} needs other files, which are not sent to SSH nodes: {', '.join(others[:3])}")
         args.scene_args = [option, str(path)]
-        del args.cli_args[i:i + 2]
+    args.cli_args = kept
 
 
 def tell_apart(nodes):
@@ -444,13 +467,13 @@ def parse_args(argv=None):
     parser.add_argument("cli_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    # Every option of sora-cli takes one value.
-    if len(args.cli_args) % 2:
-        parser.error(f"behind the --, {args.cli_args[-1]} has no value or is one too many")
-    options = dict(zip(args.cli_args[::2], args.cli_args[1::2]))
-    reserved = RESERVED_OPTIONS.intersection(options)
+    reserved = RESERVED_OPTIONS.intersection(args.cli_args)
     if reserved:
         parser.error(f"not allowed behind the --: {', '.join(sorted(reserved))}")
+    try:
+        options = {option: value[0] if value else None for option, *value in options_of(args.cli_args)}
+    except ValueError as error:
+        parser.error(f"behind the --, {error}")
     if not args.out and not args.out_hdr:
         parser.error("pass --out and / or --out-hdr")
     for path in filter(None, (args.shot_json, args.lut, args.lens_profile, args.baseline)):

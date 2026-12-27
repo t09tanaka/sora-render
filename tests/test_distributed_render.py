@@ -34,7 +34,8 @@ CLI = Path(os.environ.get("SORA_CLI") or ROOT / "build" / "sora-cli").resolve()
 STUB_CLI = '''#!{python}
 import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
-options = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+pairs = [a for a in sys.argv[1:] if a != "--strict"]
+options = dict(zip(pairs[::2], pairs[1::2]))
 if "--export-scene-json" in options:
     open(options["--export-scene-json"], "w").write("the scene")
     sys.exit(0)
@@ -163,15 +164,16 @@ class Distribute(unittest.TestCase):
                     self.assertNotIn("given up", log)
 
     def test_invalid_samples_are_not_looked_for_twice_on_a_node(self):
-        tried = []
+        for code in (3, 4):  # nor is what --strict refuses
+            tried = []
 
-        def work(node, chunk):
-            tried.append((node.name, chunk.start))
-            if chunk.start == 1:
-                raise self.failure(3)
-        missing, _ = self.run_nodes(["a", "b"], distributed.split(Chunk(0, 4), 1), work)
-        self.assertEqual(missing, [(1, 1)])
-        self.assertEqual(sorted(t for t in tried if t[1] == 1), [("a", 1), ("b", 1)])
+            def work(node, chunk):
+                tried.append((node.name, chunk.start))
+                if chunk.start == 1:
+                    raise self.failure(code)
+            missing, _ = self.run_nodes(["a", "b"], distributed.split(Chunk(0, 4), 1), work)
+            self.assertEqual(missing, [(1, 1)])
+            self.assertEqual(sorted(t for t in tried if t[1] == 1), [("a", 1), ("b", 1)])
 
     def test_a_node_that_does_everything_wrong_costs_no_chunk(self):
         chunks = distributed.split(Chunk(0, 12), 1)
@@ -389,6 +391,20 @@ class Runs(unittest.TestCase):
             self.assertTrue(os.path.isabs(path) and os.path.samefile(path, name))
             self.assertEqual(arguments[:4], ["--spp", "4", "--mode", "pt"])
 
+    def test_strict_takes_no_value(self):
+        (self.home / "scene.json").write_text("{}")
+        scene = str((self.home / "scene.json").resolve())
+        for cli_args in (("--strict", "--scene-file", scene, "--mode", "fast"),
+                         ("--scene-file", scene, "--strict", "--mode", "fast"),
+                         ("--mode", "fast", "--scene-file", scene, "--strict")):
+            with self.subTest(cli_args=cli_args):
+                (self.tools / "calls").unlink(missing_ok=True)
+                code, output = self.run_script("--frame-range", "0:1", "--out", self.out / "f.png", cli_args=cli_args)
+                self.assertEqual(code, 0, output)
+                (_, arguments), = self.calls()
+                self.assertEqual(arguments[arguments.index("--scene-file") + 1], scene)
+                self.assertEqual((arguments.count("--strict"), arguments[arguments.index("--warmup") + 1]), (1, "8"))
+
     def test_ssh_nodes_are_sent_the_scene(self):
         document = json.dumps({"buffers": [{"byteLength": 4}, {"uri": "data:;base64,AAAA"}],
                                "images": [{"bufferView": 0}, {"uri": "DATA:image/png;base64,AAAA"}]}).encode()
@@ -406,12 +422,16 @@ class Runs(unittest.TestCase):
             self.assertEqual((files, arguments[arguments.index(option) + 1]), ([sent], sent))
 
     def test_ssh_nodes_refuse_scenes_in_several_files(self):
+        (self.home / "sub").mkdir()
+        (self.home / "sub" / "a.gltf").write_text('{"buffers": [{"uri": "mesh.bin"}]}')
         for name, option, text, missing in (
                 ("a.gltf", "--gltf", '{"buffers": [{"uri": "mesh.bin"}]}', "mesh.bin"),
                 ("i.gltf", "--gltf", '{"buffers": [{"uri": "data:;base64,"}], "images": [{"uri": "wood.png"}]}', "wood.png"),
                 ("b.json", "--scene-file", '{"textures": {"t": {"image": "wood.png"}}}', "wood.png"),
                 ("c.json", "--scene-file", '{"environment_map": {"image": "sky.hdr"}}', "sky.hdr"),
                 ("d.json", "--scene-file", '{"meshes": {"m": {"obj": "house.obj"}}}', "house.obj"),
+                ("g.json", "--scene-file", '{"gltf": "none.glb", "look": {"lut": "x.cube"}}', "none.glb, x.cube"),
+                ("h.json", "--scene-file", '{"gltf": {"path": "sub/a.gltf"}}', "sub/a.gltf, sub/mesh.bin"),
                 ("e.glb", "--gltf", "glTF", "JSON"), ("f.json", "--scene-file", "{", "f.json")):
             with self.subTest(name=name):
                 (self.home / name).write_text(text)
@@ -427,7 +447,7 @@ class Runs(unittest.TestCase):
                                (("--frame-range", "5", *good[2:]), ()), ((*good, "--local", 0), ()),
                                ((*good, "--chunk", 0), ()), ((*good, "--warmup", -1), ()), ((*good, "--local", -1), ()),
                                ((*good, "--lut", self.out / "none.cube"), ()),
-                               (good, ("--frames", "3")), (good, ("--mode", "fast", "--out")),
+                               (good, ("--frames", "3")), (good, ("--strict", "--dry-run")), (good, ("--strict", "--mode")), (good, ("--mode", "fast", "--out")),
                                (good, ("--mode", "fast", "--frames")), (good, ("--gltf", "none.glb")),
                                (good, ("--gltf", __file__, "--scene-file", __file__)), (good, ("--scene", "cornell", "--out", "x.png"))):
             with self.subTest(args=args, cli_args=cli_args):
