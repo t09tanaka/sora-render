@@ -60,6 +60,11 @@ python3 examples/make_workshop.py out/workshop
 # a glTF 2.0 file with its camera, textures and animation; Blender scenes become one with scripts/export_blender_to_sora.py
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
 
+# the same kind of file in a scene of your own, with a sun, fog, a spot and other materials
+python3 examples/make_night_drive.py out/night_drive.glb
+./build/sora-cli --strict --scene-file examples/evening_drive.json --frame 24 --shutter-angle 180 --spp 512 \
+  --width 1280 --height 536 --out out/evening_drive.png
+
 # a sequence in the fast mode
 ./build/sora-cli --scene multilight --mode fast --spp 1 --frames 8 --out out/frame.qoi
 ```
@@ -67,7 +72,7 @@ python3 examples/make_workshop.py out/workshop
 | Option | Meaning |
 |---|---|
 | `--scene` | `furnace`, `cornell`, `multilight` (64 area lights), `moving_shadow` or `cinema_rain` |
-| `--scene-file` | a JSON scene of your own with OBJ meshes and images, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md) |
+| `--scene-file` | a JSON scene of your own with OBJ meshes, images and a glTF file, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md) |
 | `--gltf` | a `.glb` or `.gltf` file; frame `k` shows the time k / 24 s |
 | `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
@@ -101,6 +106,8 @@ python3 examples/make_workshop.py out/workshop
 | `--export-scene-json` | scene, materials and camera track for other renderers |
 | `--diagnostics-json` | statistics file; the same JSON always goes to stdout |
 | `--profile on` | time every stage (`pt`) or kernel (`fast`), which makes the frame a little slower |
+| `--strict` | takes no value. Exits with code 4 before rendering if the mode leaves something out or the memory will not do, see [below](#before-rendering) |
+| `--dry-run` | takes no value. Renders nothing and reports the same |
 | `--shot-json` | overrides, see below. Values in this file win over the command line |
 
 Bloom, halation, vignetting and chromatic aberration work with Metal and the CPU, not with CUDA, and change only
@@ -159,7 +166,7 @@ LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 m
 Max. QOI files are about as large as PNG and take about 7 ms to write instead of 45.
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / Inf samples or
-inconsistent ray times were found.
+inconsistent ray times were found, `4` refused by `--strict` before rendering.
 
 A shot file may contain any subset of these keys; unknown keys are errors. `camera` also takes `aperture` or
 `f_stop`, `focus_distance` and `aperture_blades`; next to it may stand `shutter_angle` and `shutter_steps`.
@@ -170,6 +177,27 @@ A shot file may contain any subset of these keys; unknown keys are errors. `came
   "exposure_ev": 0.5, "spp": 32, "max_bounces": 8, "seed": 1, "time": 0.0
 }
 ```
+
+### Before rendering
+
+The JSON on stdout says what an image lacks and what it takes. `--dry-run` prints that part alone, without rendering.
+
+```sh
+./build/sora-cli --dry-run --scene-file examples/sun_and_spots.json --mode fast --width 3840 --height 2160
+```
+
+- `dropped_features`: what the scene or the shot asks for and `--mode fast` leaves out, each with a `feature` and a `detail`:
+  `normal_maps`, `layers`, `rough_glass`, `panes`, `sun`, `spots`, `motion_blur`, `lens_distortion`, `depth_of_field`.
+- `memory_estimate`: GPU memory by what it is for (`framebuffer_bytes`, `path_state_bytes`, `fast_state_bytes`,
+  `texture_bytes`, `geometry_bytes`, `acceleration_structure_bytes`, `update_bytes`), `total_bytes`, the safety budget in
+  `budget_bytes` (`SORA_MAX_GPU_MIB`) and `fits_budget`. It is made of the sizes that are asked for later on and comes within
+  a few percent of `peak_gpu_bytes`; for sequences it counts three images, which slow files may need. Metal only, else null.
+- `warnings`: what was left out or filled in while the files were read, and an estimate above the budget.
+
+By default all of this is only said, on stderr as well. `--strict` stops with exit code 4 before anything is rendered if
+`dropped_features` is not empty or the estimate is above the budget. The JSON then has `"status": "refused"` and names the
+reasons in `problems`. Other `warnings`, such as glTF extensions that the loader does not know, do not stop it. Scenes that
+another backend refuses altogether still fail with exit code 1.
 
 ### Long sequences and several machines
 
@@ -211,6 +239,8 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
 - A frame is made of `sync_ms` (uploads and acceleration structures, wall-clock) and four GPU times:
   `trace_ms`, `restir_ms`, `denoise_ms` and `post_ms` (tone mapping, look). `fixed_ms` is the frame
   without `trace_ms` and `restir_ms`, the part that fewer samples cannot reduce.
+- `blas_ms` is the part of `sync_ms` that builds acceleration structures of meshes, as skinned ones need in every frame and
+  for every part of the shutter interval.
 - `io_ms` is the time spent writing files. A second thread does that while the next frame renders, so
   it is not part of any other number. The report of a sequence also has the number of its `first_frame`, a
   list of `frame_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.

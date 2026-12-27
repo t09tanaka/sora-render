@@ -4,6 +4,8 @@ wheels that turn by 84 degrees while a 180 degree shutter is open, and a skinned
 
     python3 examples/make_night_drive.py out/night_drive.glb
     ./build/sora-cli --gltf out/night_drive.glb --frame 24 --shutter-angle 180 --spp 512 --out out/night_drive.png
+
+evening_drive.json next to this script turns the same file into an evening with a low sun, fog and a searchlight.
 """
 import json
 import math
@@ -34,8 +36,8 @@ def shape(points, triangles):
     return {"POSITION": accessor([c for p in points for c in p])}, accessor([i for t in triangles for i in t], "SCALAR", "H")
 
 
-def material(color=(0, 0, 0), roughness=0.5, metallic=0.0, light=None):
-    m = {"pbrMetallicRoughness": {"baseColorFactor": [*color, 1], "roughnessFactor": roughness, "metallicFactor": metallic}}
+def material(name, color=(0, 0, 0), roughness=0.5, metallic=0.0, light=None):
+    m = {"name": name, "pbrMetallicRoughness": {"baseColorFactor": [*color, 1], "roughnessFactor": roughness, "metallicFactor": metallic}}
     if light:
         peak = max(light)
         m["emissiveFactor"] = [c / peak for c in light]
@@ -77,20 +79,20 @@ disc = shape([(0, 0, -0.5), (0, 0, 0.5)] + [(x, y, z) for z in (-0.5, 0.5) for x
               [(0, 2 + j, 2 + i), (1, 2 + SIDES + i, 2 + SIDES + j),
                (2 + i, 2 + j, 2 + SIDES + j), (2 + i, 2 + SIDES + j, 2 + SIDES + i)]])
 
-asphalt = material((0.035, 0.037, 0.042), 0.32)
-wall = material((0.07, 0.065, 0.075), 0.9)
-steel = material((0.10, 0.10, 0.11), 0.4, 1.0)
-paint = material((0.55, 0.05, 0.03), 0.22)
-trim = material((0.03, 0.03, 0.035), 0.3)
-rubber = material((0.02, 0.02, 0.02), 0.8)
-alloy = material((0.85, 0.85, 0.88), 0.25, 1.0)
-cloth = material((0.9, 0.55, 0.08), 0.8)
-sodium = material(light=(140, 66, 20))
-headlamp = material(light=(60, 56, 48))
-brake = material(light=(26, 1.2, 0.8))
-sky_panel = material(light=(4.5, 5.6, 7.5))
-windows = [material(light=c) for c in ((9, 5.2, 2.2), (3.2, 5.0, 7.5), (8, 6.6, 4.4))]
-signs = [material(light=c) for c in ((2, 14, 12), (16, 2.4, 8))]
+asphalt = material("asphalt", (0.035, 0.037, 0.042), 0.32)
+wall = material("wall", (0.07, 0.065, 0.075), 0.9)
+steel = material("steel", (0.10, 0.10, 0.11), 0.4, 1.0)
+paint = material("paint", (0.55, 0.05, 0.03), 0.22)
+trim = material("trim", (0.03, 0.03, 0.035), 0.3)
+rubber = material("rubber", (0.02, 0.02, 0.02), 0.8)
+alloy = material("alloy", (0.85, 0.85, 0.88), 0.25, 1.0)
+cloth = material("cloth", (0.9, 0.55, 0.08), 0.8)
+sodium = material("sodium", light=(140, 66, 20))
+headlamp = material("headlamp", light=(60, 56, 48))
+brake = material("brake", light=(26, 1.2, 0.8))
+sky_panel = material("sky panel", light=(4.5, 5.6, 7.5))
+windows = [material("window", light=c) for c in ((9, 5.2, 2.2), (3.2, 5.0, 7.5), (8, 6.6, 4.4))]
+signs = [material("sign", light=c) for c in ((2, 14, 12), (16, 2.4, 8))]
 
 dice = random.Random(6)
 put(box, asphalt, (0, -0.5, 0), (240, 1, 80))
@@ -107,7 +109,7 @@ for k in range(-12, 13):  # houses, their windows and signs, and the lamps along
     put(box, steel, (k * 7.0 + 3.5, 2.6, -5.5), (0.12, 5.2, 0.12))
     put(box, sodium, (k * 7.0 + 3.5, 5.2, -5.1), (0.25, 0.12, 0.7))
 
-bulbs = [material(light=c) for c in ((70, 34, 10), (60, 10, 8), (12, 46, 60), (56, 50, 40))]
+bulbs = [material("bulb", light=c) for c in ((70, 34, 10), (60, 10, 8), (12, 46, 60), (56, 50, 40))]
 for k in range(-150, 151):  # strings of bulbs that sag between the lamps
     sag = 0.5 * math.cos(math.pi * ((k * 0.55 - 3.5) % 7.0 - 3.5) / 7.0)
     put(box, bulbs[k % 4], (k * 0.55, 3.3 - sag, -5.5), (0.06, 0.06, 0.06))

@@ -10,6 +10,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 
 | Key | Content |
 |---|---|
+| `gltf` | a glTF 2.0 file with its animation, to which everything else here is added, see [below](#a-gltf-file-in-a-scene) |
 | `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9); motion blur, see below |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
 | `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
@@ -19,6 +20,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `materials` | by name, see below |
 | `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions`; `size`, `bevel_width` |
 | `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
+| `look` | display settings, by the names of the flags: `tone_map`, `film_stock`, `lut`, `exposure_ev`, `grain`, `bloom`, `bloom_threshold`, `halation`, `vignette`, `chromatic_aberration` (`--ca`). Flags win, and the `exposure_ev` of a shot file |
 
 - **motion blur** of the `camera`, `--mode pt` only: `position_end`, `target_end` and `up_end` say where it is one frame
   later; what is left out stays. `shutter_angle` from 0 to 360 is the part of the frame that the shutter is open, 180 for
@@ -58,6 +60,37 @@ Where a colour is expected, a single number stands for three equal ones, except 
   whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only.
 
 Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
+
+## A glTF file in a scene
+
+```json
+{
+  "gltf": { "path": "car.glb", "material_overrides": { "paint": { "base_color": [0.03, 0.2, 0.32], "clearcoat": 1 } } },
+  "sun": { "direction": [-0.9, 0.4, 0.25] },
+  "fog": { "density": 0.02, "inscatter_radiance": [0.16, 0.12, 0.12] }
+}
+```
+
+`"gltf": "car.glb"` is the short form. Shapes, skins, the animation and, unless the scene file has one, the camera come from
+the glTF file; light, air, further objects and the look come from the scene file. Frame `k` shows the time k / 24 s, and
+`--frame`, `--frames`, `--shutter-angle` and `--shutter-steps` do what they do with `--gltf`.
+[examples/evening_drive.json](../examples/evening_drive.json) is a whole one.
+
+- **Materials.** A change in `material_overrides` belongs to all materials of the glTF file that have this name, in every
+  frame and while the shutter is open. It takes the keys of `materials` and leaves alone what it does not mention, textures
+  included. These multiply the values; `"base_color_tex": null` takes one away. A name that nothing in the file is drawn with
+  is an error. An entry of `materials` with the name of a glTF material does the same, and `instances` may use it as well. One
+  that neither changes nor is used gives a warning. With an `emission` and a `spot`, a mesh of the file becomes a lamp.
+- **Light.** By itself, a glTF file without an emissive surface is lit by a uniform environment of 0.8. A scene file that has
+  `sun`, `environment` or `environment_map`, whatever their values, or a lamp among its instances or the changed materials
+  gets no such light. `fog` alone does not count.
+- **Camera.** With `camera` in the scene file, that of the glTF file is not used at all, nor its animation. `position` and
+  `target` are then required. This camera stands still from frame to frame: there is no camera track, and `position_end` and
+  the like only blur each frame. Without `camera`, that of the glTF file is used, or one that frames its shapes. To give that
+  one a lens or a shutter, use a lens profile, a shot file or flags.
+
+`--export-scene-json` does not take such scenes. `distributed_render.py` renders them with local processes; SSH nodes refuse
+them, as all scenes in more than one file.
 
 ## OBJ and MTL
 
