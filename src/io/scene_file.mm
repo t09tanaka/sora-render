@@ -84,6 +84,17 @@ private:
         assign(c.position, o.triple("position"));
         assign(c.target, o.triple("target"));
         assign(c.up, o.triple("up"));
+        const auto position_end = o.triple("position_end"), target_end = o.triple("target_end"), up_end = o.triple("up_end");
+        if (position_end || target_end || up_end)
+            c.end = CameraPose{position_end.value_or(c.position), target_end.value_or(c.target), up_end.value_or(c.up)};
+        const auto angle = o.number("shutter_angle"), open = o.number("shutter_open"), close = o.number("shutter_close");
+        if (angle && (open || close)) o.fail("shutter_angle", "excludes shutter_open and shutter_close");
+        if (angle && !(*angle >= 0.0f && *angle <= 360.0f)) o.fail("shutter_angle", "must be from 0 to 360");
+        if (angle) c.shutter_close = *angle / 360.0f;
+        assign(c.shutter_open, open);
+        assign(c.shutter_close, close);
+        if (!(c.shutter_open >= 0.0f && c.shutter_open <= c.shutter_close && c.shutter_close <= 1.0f))
+            o.fail("shutter_close", "must be from shutter_open to 1, and shutter_open not below 0");
         assign(c.vfov_deg, o.number("vfov_deg"));
         if (!(c.vfov_deg > 0.0f && c.vfov_deg < 180.0f)) o.fail("vfov_deg", "must be between 0 and 180");
         const auto aperture = o.number("aperture"), f_stop = o.number("f_stop");

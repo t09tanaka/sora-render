@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/builtin_scenes.hpp"
@@ -70,6 +71,10 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                --distortion-k2 <k2> is the next term. pt mode only
   --breathing <strength>       0 to 1: the view narrows as the focus comes closer
   --handheld <strength>        0 to 4: hand-held pan, tilt and roll, set by the frame number
+  --shutter-angle <deg>        motion blur: the shutter is open for this part of a frame, 0 (default) to
+                               360; film has 180. Needs --mode pt. Blurs the moves of the camera from
+                               frame to frame and the animation of a glTF file
+  --shutter-steps <n>          poses of skinned meshes while the shutter is open, 1 to 64, default: 8
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
   --f-stop <n>                 the same as an f-number, scene units in metres
@@ -113,7 +118,8 @@ struct Options {
     std::optional<float> sensor_height, focal_length;
     std::optional<std::string> tone_map, film_stock;
     std::string lens_profile;
-    std::optional<float> anamorphic, catseye, distortion_k1, distortion_k2, breathing, handheld;
+    std::optional<float> anamorphic, catseye, distortion_k1, distortion_k2, breathing, handheld, shutter_angle;
+    std::optional<std::uint32_t> shutter_steps;
     sora::hal::RenderConfig config;
 };
 
@@ -234,6 +240,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--distortion-k2") o.distortion_k2 = parse_number(flag, value);
         else if (flag == "--breathing") o.breathing = parse_number(flag, value);
         else if (flag == "--handheld") o.handheld = parse_number(flag, value);
+        else if (flag == "--shutter-angle") o.shutter_angle = parse_non_negative(flag, value);
+        else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -257,6 +265,11 @@ Options parse(int argc, char** argv) {
     if (o.f_stop && !(*o.f_stop > 0.0f)) throw UsageError{"--f-stop must be positive"};
     if (o.handheld && !(*o.handheld >= 0.0f && *o.handheld <= 4.0f))
         throw UsageError{"--handheld expects a number from 0 to 4"};
+    if (o.shutter_angle && *o.shutter_angle > 360.0f) throw UsageError{"--shutter-angle expects a number from 0 to 360"};
+    if (o.shutter_steps && (*o.shutter_steps == 0 || *o.shutter_steps > sora::io::kMaxShutterSteps))
+        throw UsageError{"--shutter-steps expects a number from 1 to 64"};
+    if (o.shutter_angle.value_or(0.0f) > 0.0f && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--shutter-angle needs --mode pt"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
@@ -381,8 +394,16 @@ int run(Options o) {
         if (shot.camera_up) camera.up = *shot.camera_up;
         if (shot.camera_vfov_deg) camera.vfov_deg = *shot.camera_vfov_deg, camera.focal_length_mm = 0.0f;
         apply(shot.lens);
+        if (shot.camera_position || shot.camera_target || shot.camera_up) camera.end.reset();
+        if (const auto angle = shot.shutter_angle ? shot.shutter_angle : o.shutter_angle)
+            camera.shutter_open = 0.0f, camera.shutter_close = *angle / 360.0f;
+        // Its filter needs the camera to stand still, and nothing may blur without it.
+        if (o.config.mode == sora::hal::RenderMode::kFast) camera.shutter_open = camera.shutter_close = 0.0f;
         return camera;
     };
+    const std::uint32_t shutter_steps = shot.shutter_steps.value_or(o.shutter_steps.value_or(8));
+    if (shutter_steps == 0 || shutter_steps > sora::io::kMaxShutterSteps)
+        throw std::invalid_argument("shutter_steps must be from 1 to 64");
     const sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
     if (!o.export_scene.empty()) {
@@ -390,6 +411,7 @@ int run(Options o) {
             throw std::invalid_argument("--export-scene-json has no thin lens");
         if (base.distortion_k1 != 0.0f || base.distortion_k2 != 0.0f)
             throw std::invalid_argument("--export-scene-json has no lens distortion");
+        if (base.shutter_close > base.shutter_open) throw std::invalid_argument("--export-scene-json has no motion blur");
         std::vector<sora::scene::Camera> cameras;
         for (std::uint32_t k = 0; k < sora::scene::kTrackFrames; ++k)
             cameras.push_back(sora::scene::handheld_camera(sora::scene::track_camera(base, k), handheld, k));
@@ -426,6 +448,10 @@ int run(Options o) {
                              "--mode pt shows them\n");
     if (o.config.mode == sora::hal::RenderMode::kFast && (base.distortion_k1 != 0.0f || base.distortion_k2 != 0.0f))
         std::fprintf(stderr, "sora-cli: the fast mode leaves out lens distortion; --mode pt shows it\n");
+    const sora::scene::Camera& own_camera = program.session.current().state->camera;
+    if (o.config.mode == sora::hal::RenderMode::kFast &&
+        (own_camera.shutter_close > own_camera.shutter_open || shot.shutter_angle.value_or(0.0f) > 0.0f))
+        std::fprintf(stderr, "sora-cli: the fast mode has no motion blur of the camera; --mode pt shows it\n");
 
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
@@ -440,17 +466,36 @@ int run(Options o) {
         sora::hal::RenderOutput output = writer.acquire();
 
         const auto frame_start = Clock::now();
-        if (gltf) {
-            const float time = shot.time.value_or(static_cast<float>(k / kGltfFps));
-            delta = program.evaluate(time);
-            delta.set_camera(sora::scene::handheld_camera(with_shot(gltf->camera_at(time)), handheld, k));
-        } else {
-            delta.set_camera(sora::scene::handheld_camera(tracked ? sora::scene::track_camera(base, k) : base, handheld, k));
-        }
-        info.frame_upload = backend->upload_snapshot(program.session.commit(delta));
-        backend->render(info.config, output);
+        const float time = shot.time.value_or(static_cast<float>(k / kGltfFps));
+        // The camera of this frame, and of the next one, `later` seconds after it.
+        const auto camera_of = [&](std::uint32_t frame, float later) {
+            sora::scene::Camera camera = gltf      ? with_shot(gltf->camera_at(time + later))
+                                         : tracked ? sora::scene::track_camera(base, frame)
+                                                   : base;
+            if (frame > k && !gltf && !tracked && base.end)
+                camera.position = base.end->position, camera.target = base.end->target, camera.up = base.end->up;
+            return sora::scene::handheld_camera(camera, handheld, frame);
+        };
+        constexpr auto kFrameSeconds = static_cast<float>(1.0 / kGltfFps);
+        sora::scene::Camera camera = camera_of(k, 0.0f);
+        const bool shutter = camera.shutter_close > camera.shutter_open;
+        camera.end.reset();
+        if (shutter) camera.end = sora::scene::pose_of(camera_of(k + 1, kFrameSeconds));
+        const auto seconds = [&](const sora::scene::Camera& c) {
+            return std::pair{time + c.shutter_open * kFrameSeconds, time + c.shutter_close * kFrameSeconds};
+        };
+        const std::uint32_t steps =
+            gltf && shutter ? gltf->shutter_steps(seconds(camera).first, seconds(camera).second, shutter_steps) : 1;
+        info.frame_upload = sora::hal::render_in_steps(
+            *backend, program.session, info.config, steps,
+            [&](float from, float to) {
+                const sora::scene::Camera part = sora::scene::shutter_part(camera, from, to);
+                if (gltf) delta = gltf->evaluate_between(seconds(part).first, seconds(part).second);
+                delta.set_camera(part);
+                return std::exchange(delta, {});
+            },
+            output);
         const double elapsed_ms = ms_since(frame_start);
-        delta = {};
         if (info.config.hidden) {
             hidden_invalid += invalid_samples(output.stats);
             info.warmup_ms += elapsed_ms;

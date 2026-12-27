@@ -49,6 +49,8 @@ struct Shot {
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> exposure_ev, time;
     std::optional<std::uint32_t> spp, max_bounces, seed;
+    std::optional<float> shutter_angle;  // 0 to 360
+    std::optional<std::uint32_t> shutter_steps;
     // The further keys of "camera" that a lens profile has, too; its f_stop, focus_distance and aperture_blades are
     // the ones above.
     LensProfile lens;

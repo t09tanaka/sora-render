@@ -186,6 +186,10 @@ Shot load_shot(const std::string& path) {
         shot.spp = root.integer("spp");
         shot.max_bounces = root.integer("max_bounces");
         shot.seed = root.integer("seed");
+        shot.shutter_angle = root.number("shutter_angle");
+        if (shot.shutter_angle && !(*shot.shutter_angle >= 0.0f && *shot.shutter_angle <= 360.0f))
+            root.fail("shutter_angle", "must be from 0 to 360");
+        shot.shutter_steps = root.integer("shutter_steps");
         root.finish();
         return shot;
     }
