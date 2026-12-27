@@ -4,14 +4,17 @@
     blender -b scene.blend --python-exit-code 1 -P scripts/export_blender_to_sora.py -- --out <dir>
 
 Writes <name>.glb (meshes, skins, animation, camera, PBR factors), <name>.sora_shot.json (for --shot-json)
-and <name>.export.json (frame range, fps, converted lights and everything that was left out).
+and <name>.export.json (frame range, fps, converted lights and everything that was left out). If images are connected to
+the base colour, roughness, metallic or normal of a Principled BSDF, they go to <name>_textures/, and <name>.scene.json
+(for --scene-file) puts them on the materials of the .glb.
 
-sora-render knows only emissive surfaces, so every light becomes an emissive mesh of the same power, which,
-unlike a Blender light, the camera can see. Textures, morph targets and the world are not carried over.
+Every light becomes an emissive mesh of the same power, which, unlike a Blender light, the camera can see. Images
+elsewhere, other nodes in between, morph targets and the world are not carried over.
 """
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -209,6 +212,166 @@ def fill_materials(bpy):
                 slot.material = default
 
 
+# What a scene file calls the inputs of a Principled BSDF: the value that a texture multiplies, the texture, and the
+# channel of it that counts.
+IMAGE_INPUTS = {
+    "Base Color": ("base_color", [1, 1, 1], "base_color_tex", None),
+    "Roughness": ("roughness", 1, "roughness_tex", "Green"),
+    "Metallic": ("metallic", 1, "metallic_tex", "Blue"),
+}
+
+
+def source(socket):
+    """The node and output socket that feed an input, past reroutes; (None, None) if nothing does."""
+    while socket is not None and socket.is_linked:
+        link = socket.links[0]
+        if link.from_node.type != "REROUTE":
+            return link.from_node, link.from_socket
+        socket = link.from_node.inputs[0]
+    return None, None
+
+
+def principled(material):
+    """The Principled BSDF that the surface of a material comes from, or None."""
+    nodes = material.node_tree.nodes if material.node_tree else []
+    outputs = [n for n in nodes if n.type == "OUTPUT_MATERIAL"]
+    for output in sorted(outputs, key=lambda n: not n.is_active_output):
+        node, _ = source(output.inputs["Surface"])
+        return node if node is not None and node.type == "BSDF_PRINCIPLED" else None
+    return None
+
+
+def usable_image(node, what, warnings):
+    """Whether the image of a texture node can be written; says what is lost."""
+    if node.image is None:
+        return False
+    if node.image.source not in ("FILE", "GENERATED"):
+        warnings.append(f"{what}: the image is left out, only single images are supported")
+        return False
+    mapping, _ = source(node.inputs["Vector"])
+    if mapping is not None and mapping.type not in ("UVMAP", "TEX_COORD"):
+        warnings.append(f"{what}: the image follows the plain texture coordinates, the {mapping.name} node is lost")
+    return True
+
+
+def material_images(material, warnings):
+    """The entry of a material for a scene file, with (image, keep_alpha) in place of the names of textures."""
+    shader = principled(material)
+    if shader is None:
+        return {}
+    entry = {}
+    alpha_node, _ = source(shader.inputs.get("Alpha"))
+    for name, (factor, one, key, channel) in IMAGE_INPUTS.items():
+        what = f"{material.name}, {name}"
+        node, output = source(shader.inputs[name])
+        if node is None:
+            continue
+        if node.type in ("SEPARATE_COLOR", "SEPRGB") and channel is not None:
+            if output.name not in (channel, channel[0]):
+                warnings.append(f"{what}: the image is left out, it has to be the {channel.lower()} channel")
+                continue
+            node, output = source(node.inputs[0])
+        if node is None or node.type != "TEX_IMAGE" or output.name != "Color":
+            warnings.append(f"{what}: left out, only an image that is connected directly is supported")
+            continue
+        if usable_image(node, what, warnings):
+            entry[factor] = one
+            entry[key] = (node.image, channel is None and alpha_node is node)
+    what = f"{material.name}, Normal"
+    node, _ = source(shader.inputs["Normal"])
+    if node is not None:
+        image, _ = source(node.inputs["Color"]) if node.type == "NORMAL_MAP" else (None, None)
+        if image is None or image.type != "TEX_IMAGE" or node.space != "TANGENT":
+            warnings.append(f"{what}: left out, only an image behind a Normal Map node in tangent space is supported")
+        elif usable_image(image, what, warnings):
+            entry["normal_strength"] = node.inputs["Strength"].default_value
+            entry["normal_texture"] = (image.image, False)
+    for name in ("Emission Color", "Transmission Weight", "Coat Weight"):
+        if source(shader.inputs.get(name))[0] is not None:
+            warnings.append(f"{material.name}, {name}: what is connected there is left out")
+    return entry
+
+
+def file_stem(name, taken):
+    """A file name for an image that no other one has, whatever the case of its letters."""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", re.sub(r"\.[A-Za-z0-9]{2,4}$", "", name)) or "image"
+    candidate, count = stem, 1
+    while candidate.lower() in taken:
+        count += 1
+        candidate = f"{stem}_{count}"
+    taken.add(candidate.lower())
+    return candidate
+
+
+def write_image(bpy, image, keep_alpha, path):
+    """Writes an image as PNG and returns its colour space as a scene file calls it."""
+    import numpy as np
+
+    width, height = image.size
+    pixels = np.empty(width * height * 4, dtype=np.float32)  # of byte images as in the file, of others linear
+    image.pixels.foreach_get(pixels)
+    data = image.colorspace_settings.is_data
+    linear = data or image.colorspace_settings.name.startswith("Linear")
+    if image.is_float and not data:
+        color = np.clip(pixels.reshape(-1, 4)[:, :3], 0, 1)
+        pixels.reshape(-1, 4)[:, :3] = np.where(color <= 0.0031308, color * 12.92, 1.055 * color ** (1 / 2.4) - 0.055)
+        linear = False
+    if not keep_alpha:  # which would punch holes that Blender does not show
+        pixels[3::4] = 1
+    copy = bpy.data.images.new("sora_export", width, height, alpha=True)
+    copy.alpha_mode = "CHANNEL_PACKED"  # colours stay what they are where nothing is opaque
+    copy.pixels.foreach_set(np.clip(pixels, 0, 1))
+    copy.file_format = "PNG"
+    copy.filepath_raw = str(path)
+    copy.save()
+    bpy.data.images.remove(copy)
+    return "linear" if linear else "srgb"
+
+
+def drawn_materials(bpy, warnings):
+    """The materials of everything that is rendered, by name."""
+    found = {}
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or obj.hide_render:
+            continue
+        used = {p.material_index for p in obj.data.polygons}
+        materials = [slot.material for i, slot in enumerate(obj.material_slots) if i in used and slot.material]
+        found.update((m.name, m) for m in materials)
+        layers = obj.data.uv_layers
+        if len(layers) > 1 and not layers[0].active_render:
+            warnings.append(f"{obj.name}: images follow its first UV map, not the one that is active for rendering")
+    return dict(sorted(found.items()))
+
+
+def export_textures(bpy, folder, warnings):
+    """Writes the images of all materials; returns the `textures` and `materials` of a scene file."""
+    textures, materials, names, taken = {}, {}, {}, set()
+    for material in drawn_materials(bpy, warnings).values():
+        entry = material_images(material, warnings)
+        for key, value in list(entry.items()):
+            if not isinstance(value, tuple):
+                continue
+            image, keep_alpha = value
+            identity = (image.name_full, keep_alpha)
+            if identity not in names:
+                if 0 in image.size or not image.has_data and not len(image.pixels):
+                    warnings.append(f"{material.name}: the image {image.name} cannot be read")
+                    names[identity] = None
+                else:
+                    folder.mkdir(exist_ok=True)
+                    stem = names[identity] = file_stem(image.name, taken)
+                    space = write_image(bpy, image, keep_alpha, folder / f"{stem}.png")
+                    textures[stem] = {"image": f"{folder.name}/{stem}.png", "color_space": space}
+            if names[identity] is None:
+                entry.pop(key)
+                entry.pop(key.removesuffix("_tex"), None)
+            else:
+                entry[key] = names[identity]
+        if any(key.endswith(("_tex", "_texture")) for key in entry):
+            materials[material.name] = entry
+    return textures, materials
+
+
 def camera_shot(bpy, frame_start, frame_end):
     """The camera at the first frame and whether it ever changes."""
     scene = bpy.context.scene
@@ -267,6 +430,8 @@ def export(args):
     if not lights:
         warnings.append("no light; emissive materials, or else a uniform environment, light the scene")
 
+    textures, materials = export_textures(bpy, args.out / f"{name}_textures", warnings)
+
     glb = args.out / f"{name}.glb"
     options = {
         "filepath": str(glb), "export_format": "GLB", "use_renderable": True, "export_cameras": True,
@@ -283,8 +448,15 @@ def export(args):
     if camera and not camera_moves:
         shot["camera"] = camera
     (args.out / f"{name}.sora_shot.json").write_text(json.dumps(shot, indent=2) + "\n")
+    scene_file = args.out / f"{name}.scene.json"
+    if materials:
+        document = {"gltf": glb.name, "textures": textures, "materials": materials}
+        scene_file.write_text(json.dumps(document, indent=2) + "\n")
+    else:
+        scene_file.unlink(missing_ok=True)  # of an export before
     report = {
-        "glb": glb.name, "fps": fps, "frame_start": start, "frame_end": end,
+        "glb": glb.name, "scene_file": scene_file.name if materials else None, "textures": len(textures),
+        "fps": fps, "frame_start": start, "frame_end": end,
         "sora_frames": int(math.floor((end - start) / fps * SORA_FPS + 1e-6)) + 1,
         "width": scene.render.resolution_x * scene.render.resolution_percentage // 100,
         "height": scene.render.resolution_y * scene.render.resolution_percentage // 100,
@@ -293,7 +465,8 @@ def export(args):
     (args.out / f"{name}.export.json").write_text(json.dumps(report, indent=2) + "\n")
     for warning in warnings:
         print(f"export_blender_to_sora.py: {warning}", file=sys.stderr)
-    print(f"render with: sora-cli --gltf {glb} --shot-json {args.out / f'{name}.sora_shot.json'} "
+    scene_option = f"--scene-file {scene_file}" if materials else f"--gltf {glb}"
+    print(f"render with: sora-cli {scene_option} --shot-json {args.out / f'{name}.sora_shot.json'} "
           f"--frames {report['sora_frames']} --width {report['width']} --height {report['height']} "
           f"--out <dir>/{name}.png")
 

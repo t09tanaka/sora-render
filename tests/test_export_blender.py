@@ -107,6 +107,149 @@ scene.render.resolution_x, scene.render.resolution_y = 320, 180
 bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
 """
 
+# Two plates that face the camera, lit by a lamp behind it. The left one takes its colour from an image with holes that
+# nothing asks for, roughness and metallic from the channels of a second one and bumps from a third. The right one has no
+# image. A plate that is not rendered has one, too.
+TEXTURED_SCENE = """
+import math, sys, bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+def image(name, data, pixels):
+    i = bpy.data.images.new(name, 2, len(pixels) // 2, alpha=True, is_data=data)
+    i.pixels = [v for p in pixels for v in p]  # from the lower left corner on
+    i.pack()  # or the file does not keep them
+    return i
+
+def plate(name, x):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(x - 1, 0, -1), (x + 1, 0, -1), (x + 1, 0, 1), (x - 1, 0, 1)], [], [[0, 1, 2, 3]])
+    layer = mesh.uv_layers.new(name="UVMap")
+    for corner, uv in zip(layer.data, ((0, 0), (1, 0), (1, 1), (0, 1))):
+        corner.uv = uv
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    material = bpy.data.materials.new(name)
+    if material.node_tree is None:
+        material.use_nodes = True
+    mesh.materials.append(material)
+    return obj, material.node_tree
+
+def texture(tree, i):
+    node = tree.nodes.new("ShaderNodeTexImage")
+    node.image = i
+    return node
+
+_, tree = plate("left", -1.1)
+shader = tree.nodes["Principled BSDF"]
+red, green = (1, 0, 0, 0), (0, 0.5, 0, 0.5)
+color = texture(tree, image("paint.png", False, [red] * 8 + [green] * 8))
+tree.links.new(color.outputs["Color"], shader.inputs["Base Color"])
+split = tree.nodes.new("ShaderNodeSeparateColor")
+packed = texture(tree, image("packed", True, [(0, 0.8, 0.2, 1)] * 4))
+tree.links.new(packed.outputs["Color"], split.inputs["Color"])
+tree.links.new(split.outputs["Green"], shader.inputs["Roughness"])
+tree.links.new(split.outputs["Blue"], shader.inputs["Metallic"])
+bumps = tree.nodes.new("ShaderNodeNormalMap")
+bumps.inputs["Strength"].default_value = 0.5
+tree.links.new(texture(tree, image("bumps", True, [(0.5, 0.5, 1, 1)] * 4)).outputs["Color"], bumps.inputs["Color"])
+tree.links.new(bumps.outputs["Normal"], shader.inputs["Normal"])
+plate("right", 1.1)
+hidden, tree = plate("hidden", 5)
+hidden.hide_render = True
+tree.links.new(texture(tree, color.image).outputs["Color"], tree.nodes["Principled BSDF"].inputs["Base Color"])
+
+lamp = bpy.data.lights.new("lamp", "AREA")
+lamp.energy, lamp.size = 800, 2.0
+light = bpy.data.objects.new("lamp", lamp)
+light.location, light.rotation_euler = (0, -8, 0), (math.pi / 2, 0, 0)
+scene.collection.objects.link(light)
+camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
+camera.location, camera.rotation_euler = (0, -6, 0), (math.pi / 2, 0, 0)
+scene.collection.objects.link(camera)
+scene.camera = camera
+scene.frame_start = scene.frame_end = 1
+scene.render.resolution_x, scene.render.resolution_y = 160, 90
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+
+
+class Node(SimpleNamespace):
+    """As much of a shader node as the exporter looks at."""
+    def __init__(self, kind, inputs=(), **more):
+        sockets = {name: SimpleNamespace(is_linked=False, links=[], default_value=0.0) for name in inputs}
+        super().__init__(type=kind, name=kind, inputs=sockets, **more)
+
+    def link(self, name, node, output="Color"):
+        link = SimpleNamespace(from_node=node, from_socket=SimpleNamespace(name=output))
+        self.inputs[name] = SimpleNamespace(is_linked=True, links=[link], default_value=0.0)
+        return self
+
+
+class Materials(unittest.TestCase):
+    def setUp(self):
+        self.shader = Node("BSDF_PRINCIPLED", ("Base Color", "Roughness", "Metallic", "Normal", "Alpha", "Emission Color"))
+        output = Node("OUTPUT_MATERIAL", ("Surface",), is_active_output=True).link("Surface", self.shader, "BSDF")
+        self.material = SimpleNamespace(name="paint", node_tree=SimpleNamespace(nodes=[self.shader, output]))
+        self.warnings = []
+
+    def image(self, name="image", source="FILE"):
+        return Node("TEX_IMAGE", ("Vector",), image=SimpleNamespace(name=name, source=source))
+
+    def entry(self):
+        return exporter.material_images(self.material, self.warnings)
+
+    def test_plain_material_has_no_entry(self):
+        self.assertEqual((self.entry(), self.warnings), ({}, []))
+        self.assertEqual(exporter.material_images(SimpleNamespace(name="old", node_tree=None), self.warnings), {})
+
+    def test_images_replace_the_values_that_they_multiply(self):
+        color, packed = self.image("color"), self.image("packed")
+        self.shader.link("Base Color", color)
+        split = Node("SEPARATE_COLOR").link(0, packed)
+        self.shader.link("Roughness", split, "Green").link("Metallic", split, "Blue")
+        bumps = Node("NORMAL_MAP", ("Strength",), space="TANGENT").link("Color", self.image("bumps"))
+        bumps.inputs["Strength"].default_value = 0.7
+        self.shader.link("Normal", bumps, "Normal")
+        entry = self.entry()
+        self.assertEqual({k: v[0].name for k, v in entry.items() if isinstance(v, tuple)},
+                         {"base_color_tex": "color", "roughness_tex": "packed", "metallic_tex": "packed",
+                          "normal_texture": "bumps"})
+        self.assertEqual([entry[k] for k in ("base_color", "roughness", "metallic", "normal_strength")],
+                         [[1, 1, 1], 1, 1, 0.7])
+        self.assertEqual(self.warnings, [])
+
+    def test_alpha_counts_only_if_it_is_connected(self):
+        color = self.image()
+        self.shader.link("Base Color", color)
+        self.assertFalse(self.entry()["base_color_tex"][1])
+        self.shader.link("Alpha", color, "Alpha")
+        self.assertTrue(self.entry()["base_color_tex"][1])
+
+    def test_what_is_left_out_is_said(self):
+        split = Node("SEPARATE_COLOR").link(0, self.image())
+        for name, node, output in (("Base Color", Node("MIX"), "Color"), ("Roughness", split, "Red"),
+                                   ("Metallic", self.image(source="TILED"), "Color"), ("Normal", Node("BUMP"), "Normal"),
+                                   ("Emission Color", self.image(), "Color")):
+            self.setUp()
+            self.shader.link(name, node, output)
+            self.assertEqual(self.entry(), {}, name)
+            self.assertEqual(len(self.warnings), 1, name)
+        self.setUp()
+        self.shader.link("Base Color", self.image().link("Vector", Node("MAPPING"), "Vector"))
+        self.assertIn("base_color_tex", self.entry())
+        self.assertIn("MAPPING", self.warnings[0])
+
+    def test_reroutes_are_followed(self):
+        self.shader.link("Base Color", Node("REROUTE").link(0, self.image("far")))
+        self.assertEqual(self.entry()["base_color_tex"][0].name, "far")
+
+    def test_file_names_are_safe_and_unique(self):
+        taken = set()
+        names = [exporter.file_stem(n, taken) for n in ("wood.png", "Wood.jpg", "../a b", "\u6728", "wood.001")]
+        self.assertEqual(names[:4], ["wood", "Wood_2", "_a_b", "_"])
+        self.assertEqual(len({n.lower() for n in names}), 5)
+
 
 class Math(unittest.TestCase):
     def test_arguments_after_the_separator(self):
@@ -188,6 +331,42 @@ class EndToEnd(unittest.TestCase):
                 images.append(struct.unpack(f"<{160 * 90 * 3}f", raw.read_bytes()))
             changed = sum(abs(a - b) > 0.05 for a, b in zip(*images))
             self.assertGreater(changed, 300)
+
+    def test_images_reach_the_picture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            build, blend, out = d / "build_scene.py", d / "plates.blend", d / "export"
+            build.write_text(TEXTURED_SCENE)
+            blender = (BLENDER, "-b", "--factory-startup", "--python-exit-code", "1")
+            self.run_checked(*blender, "-P", build, "--", blend)
+            self.run_checked(*blender[:3], blend, *blender[3:], "-P", ROOT / "scripts" / "export_blender_to_sora.py",
+                             "--", "--out", out)
+            report = json.loads((out / "plates.export.json").read_text())
+            self.assertEqual((report["scene_file"], report["textures"], report["warnings"]), ("plates.scene.json", 3, []))
+            scene = json.loads((out / "plates.scene.json").read_text())
+            self.assertEqual(scene["textures"], {
+                "paint": {"image": "plates_textures/paint.png", "color_space": "srgb"},
+                "packed": {"image": "plates_textures/packed.png", "color_space": "linear"},
+                "bumps": {"image": "plates_textures/bumps.png", "color_space": "linear"}})
+            self.assertEqual(scene["materials"], {"left": {
+                "base_color": [1, 1, 1], "base_color_tex": "paint", "roughness": 1, "roughness_tex": "packed",
+                "metallic": 1, "metallic_tex": "packed", "normal_strength": 0.5, "normal_texture": "bumps"}})
+
+            raw = d / "plates.bin"
+            result = self.run_checked(CLI, "--scene-file", out / "plates.scene.json", "--shot-json",
+                                      out / "plates.sora_shot.json", "--width", 160, "--height", 90, "--spp", 64, "--out-hdr", raw)
+            self.assertNotIn("changes nothing", result.stderr)
+            values = struct.unpack(f"<{160 * 90 * 3}f", raw.read_bytes())
+
+            def mean(x0, x1, y0, y1):
+                pixels = [(y * 160 + x) * 3 for y in range(y0, y1) for x in range(x0, x1)]
+                return [sum(values[p + c] for p in pixels) / len(pixels) for c in range(3)]
+            # The lower half of the image is red, the upper one a darker green; neither has holes.
+            red, green, grey = mean(35, 65, 52, 62), mean(35, 65, 28, 38), mean(95, 125, 52, 62)
+            self.assertGreater(red[0], 4 * red[1])
+            self.assertGreater(green[1], 2 * green[0])
+            self.assertGreater(red[0], 1.5 * green[1])
+            self.assertLess(max(grey) - min(grey), 0.05 * max(grey))
 
 
 if __name__ == "__main__":
