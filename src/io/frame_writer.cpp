@@ -1,12 +1,24 @@
 #include "io/frame_writer.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <utility>
 
+#include "io/exr_writer.hpp"
 #include "io/io.hpp"
 #include "io/qoi.hpp"
 
 namespace sora::io {
+
+namespace {
+
+void write_aov(const std::string& path, const hal::RenderOutput& o, const hal::PixelArray<Vec3>& image) {
+    if (path.empty()) return;
+    if (std::filesystem::path(path).extension() == ".exr") write_exr(path, o.width, o.height, image);
+    else write_hdr(path, image);
+}
+
+}  // namespace
 
 FrameWriter::FrameWriter() : thread_([this] { run(); }) {}
 
@@ -32,7 +44,7 @@ hal::RenderOutput FrameWriter::acquire() {
 
 void FrameWriter::submit(hal::RenderOutput output, Files files) {
     if (files.png.empty() && files.qoi.empty()) output.rgba8 = {};
-    if (files.hdr.empty()) output.linear = {};
+    if (files.hdr.empty() && files.exr.empty()) output.linear = {};
     {
         const std::lock_guard lock(mutex_);
         jobs_.push_back({std::move(output), std::move(files)});
@@ -61,6 +73,14 @@ void FrameWriter::run() {
             if (!job.files.png.empty()) write_png(job.files.png, o.width, o.height, o.rgba8);
             if (!job.files.qoi.empty()) write_qoi(job.files.qoi, o.width, o.height, o.rgba8);
             if (!job.files.hdr.empty()) write_hdr(job.files.hdr, o.linear);
+            if (!job.files.exr.empty()) {
+                const bool layers = job.files.exr_layers;
+                write_exr(job.files.exr, o.width, o.height, o.linear,
+                          layers ? std::span<const Vec3>(o.albedo) : std::span<const Vec3>(),
+                          layers ? std::span<const Vec3>(o.normal) : std::span<const Vec3>());
+            }
+            write_aov(job.files.albedo, o, o.albedo);
+            write_aov(job.files.normal, o, o.normal);
         } catch (...) {
             error = std::current_exception();
         }

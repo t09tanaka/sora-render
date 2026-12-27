@@ -11,12 +11,14 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "core/builtin_scenes.hpp"
+#include "hal/denoise.hpp"
 #include "hal/render_backend.hpp"
 #include "io/frame_writer.hpp"
 #include "io/gltf_loader.hpp"
@@ -47,7 +49,9 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                across frames and pixels, adaptive sampling and a denoiser; meant
                                for 1 to 4 spp, needs metal or cuda
   --restir <on|off>            fast mode: reuse of light samples, default: on
-  --denoise <on|off>           fast mode: denoiser, history and extra samples, default: on
+  --denoise <on|off|none|oidn> fast mode: on|off, its denoiser, history and extra samples, default: on.
+                               pt mode: oidn runs OpenImageDenoise on the linear image before it is
+                               displayed or written, and needs a build with SORA_ENABLE_OIDN; default: none
   --width <px> --height <px>   default: 1280 x 720
   --spp <n>                    samples per pixel, default: 16, or 1 with --mode fast, which takes
                                at most 1024
@@ -55,6 +59,11 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --out <file.png|file.qoi>    tone-mapped image (AgX unless --tone-map film); QOI is lossless too and much faster to write
   --out-qoi <file>             the same image as QOI, whatever the file is called
   --out-hdr <file.bin>         linear float32 RGB, raw, row 0 at the top
+  --out-exr <file.exr>         linear RGB as OpenEXR, 16-bit half, uncompressed
+  --aov <on|off>               pt mode: --out-exr also gets the layers albedo.R/G/B and normal.X/Y/Z of
+                               the first surface, the normal in world space; default: off
+  --out-albedo <file>          pt mode: those images on their own, raw float32 as --out-hdr, or EXR
+  --out-normal <file>          (in R, G, B) if the name ends in .exr
   --tone-map <agx|film>        display transform of --out and --out-qoi, default: agx
   --film-stock <name>          with --tone-map film: neutral (default), vision_500t, vision_250d,
                                bleach_bypass, or log (ARRI LogC for a print LUT). Uncalibrated
@@ -116,8 +125,8 @@ struct FrameRange {
 
 struct Options {
     std::string scene, scene_file, gltf, backend = kDefaultBackend, out, out_qoi, out_hdr, diagnostics, shot,
-        export_scene;
-    bool strict = false, dry_run = false;
+        export_scene, out_exr, out_albedo, out_normal;
+    bool strict = false, dry_run = false, exr_layers = false, oidn = false;
     sora::io::LookSettings look;
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
@@ -244,6 +253,10 @@ Options parse(int argc, char** argv) {
         else if (flag == "--max-bounces") o.config.max_bounces = parse_count(flag, value);
         else if (flag == "--out") o.out = value;
         else if (flag == "--out-qoi") o.out_qoi = value;
+        else if (flag == "--out-exr") o.out_exr = value;
+        else if (flag == "--out-albedo") o.out_albedo = value;
+        else if (flag == "--out-normal") o.out_normal = value;
+        else if (flag == "--aov") o.exr_layers = parse_switch(flag, value);
         else if (flag == "--lut") o.look.lut = value;
         else if (flag == "--grain") o.look.grain = parse_strength(flag, value);
         else if (flag == "--bloom") o.look.bloom = parse_strength(flag, value);
@@ -281,7 +294,13 @@ Options parse(int argc, char** argv) {
         else if (flag == "--export-scene-json") o.export_scene = value;
         else if (flag == "--mode") o.config.mode = parse_mode(value);
         else if (flag == "--restir") o.restir = parse_switch(flag, value);
-        else if (flag == "--denoise") o.denoise = parse_switch(flag, value);
+        else if (flag == "--denoise") {
+            const std::string_view text = value;
+            o.oidn = text == "oidn";
+            if (text == "on" || text == "off") o.denoise = text == "on";
+            else if (text != "none" && text != "oidn")
+                throw UsageError{"--denoise expects on, off, none or oidn, got '" + std::string(text) + "'"};
+        }
         else throw UsageError{"unknown option: " + std::string(flag)};
     }
     if (!o.scene.empty() + !o.scene_file.empty() + !o.gltf.empty() != 1)
@@ -299,6 +318,10 @@ Options parse(int argc, char** argv) {
         throw UsageError{"--shutter-angle needs --mode pt"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
+    if (o.exr_layers && o.out_exr.empty()) throw UsageError{"--aov on needs --out-exr"};
+    o.config.aov = o.exr_layers || o.oidn || !o.out_albedo.empty() || !o.out_normal.empty();
+    if (o.config.aov && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--aov, --out-albedo, --out-normal and --denoise oidn need --mode pt"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--texture-filter needs --mode pt"};
@@ -326,7 +349,8 @@ std::string numbered(const std::string& path, std::uint32_t frame) {
 
 sora::io::FrameWriter::Files output_files(const Options& o, std::uint32_t frame) {
     const auto name = [&](const std::string& path) { return path.empty() || !o.range ? path : numbered(path, frame); };
-    sora::io::FrameWriter::Files files{name(o.out), name(o.out_qoi), name(o.out_hdr)};
+    sora::io::FrameWriter::Files files{name(o.out),        name(o.out_qoi),    name(o.out_hdr), name(o.out_exr),
+                                       name(o.out_albedo), name(o.out_normal), o.exr_layers};
     if (std::filesystem::path(o.out).extension() == ".qoi") {
         files.qoi = files.png;
         files.png.clear();
@@ -364,6 +388,10 @@ int run(Options o) {
     if (shot.max_bounces) o.config.max_bounces = *shot.max_bounces;
     if (shot.seed) o.config.seed = *shot.seed;
     output_files(o, 0);  // reports conflicting names before anything is rendered
+    if (o.oidn && !sora::hal::oidn_available())
+        throw std::runtime_error(
+            "--denoise oidn: this build has no OpenImageDenoise; configure with -DSORA_ENABLE_OIDN=ON where it is "
+            "installed, or denoise the file of --out-exr --aov on with scripts/denoise_exr_blender.py");
 
     // The scene file, or one that stands for whatever else was asked for.
     sora::io::SceneFile scene;
@@ -471,7 +499,9 @@ int run(Options o) {
         exported.session.commit(exported.evaluate(shot.time.value_or(0.0f)));
         const auto snapshot = exported.session.commit(sora::scene::SceneDelta().set_camera(base));
         sora::io::write_text(o.export_scene, sora::io::scene_json(scene_name, *snapshot.state, o.config, cameras));
-        if (o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.diagnostics.empty()) return 0;
+        if (o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
+            o.out_normal.empty() && o.diagnostics.empty())
+            return 0;
     }
 
     struct Frame {
@@ -586,6 +616,13 @@ int run(Options o) {
                 return std::exchange(delta, {});
             },
             output);
+        if (o.oidn) {  // the displayed image again, from the denoised linear one
+            const auto denoise_start = Clock::now();
+            sora::hal::denoise_oidn(output);
+            const auto& state = *program.session.current().state;
+            sora::hal::develop(info.config, sora::hal::make_frame_params(info.config, state, 0).camera, output);
+            output.stats.denoise_ms = ms_since(denoise_start);
+        }
         const double elapsed_ms = ms_since(frame_start);
         if (info.config.hidden) {
             hidden_invalid += invalid_samples(output.stats);

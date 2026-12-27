@@ -12,6 +12,8 @@ if(SORA_ENABLE_CUDA)
   endif()
 endif()
 
+option(SORA_ENABLE_OIDN "Enable OpenImageDenoise for --mode pt" OFF)
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -100,11 +102,13 @@ add_library(sora STATIC
   src/core/skinning.cpp
   src/hal/render_backend.cpp
   src/hal/look.cpp
+  src/hal/denoise.cpp
   src/hal/cpu_ref/cpu_backend.cpp
   src/io/diagnostics.cpp
   src/io/scene_export.cpp
   src/io/gltf_loader.cpp
   src/io/qoi.cpp
+  src/io/exr_writer.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp
   src/io/obj.cpp)
@@ -146,6 +150,17 @@ if(SORA_ENABLE_CUDA)
   set_target_properties(sora PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
   target_compile_options(sora PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
   target_compile_definitions(sora PUBLIC SORA_HAS_CUDA)
+endif()
+
+if(SORA_ENABLE_OIDN)
+  find_package(OpenImageDenoise 2 QUIET)
+  if(OpenImageDenoise_FOUND)
+    target_link_libraries(sora PRIVATE OpenImageDenoise)
+    target_compile_definitions(sora PUBLIC SORA_HAS_OIDN)
+  else()
+    message(WARNING "OpenImageDenoise 2 not found: built without --denoise oidn. "
+                    "Set CMAKE_PREFIX_PATH to where it is installed.")
+  endif()
 endif()
 
 add_executable(sora-cli src/cli/main.cpp)

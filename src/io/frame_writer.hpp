@@ -22,6 +22,10 @@ public:
     // Where a frame goes; an empty path means that this kind of file is not wanted.
     struct Files {
         std::string png, qoi, hdr;
+        std::string exr{};
+        // Raw float32 as `hdr`, or an EXR file if the name ends in .exr.
+        std::string albedo{}, normal{};
+        bool exr_layers = false;  // the two are also layers of `exr`
     };
 
     FrameWriter();
