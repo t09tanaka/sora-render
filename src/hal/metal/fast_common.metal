@@ -99,6 +99,7 @@ static float surface_coverage(constant FastBindings& r, device const GpuInstance
 static Material textured(constant FastBindings& r, Material m, Vec2 uv) {
     if (m.base_color_tex != kNoTexture) m.base_color = m.base_color * sample_texture(r, m.base_color_tex, uv, false).color;
     if (m.roughness_tex != kNoTexture) m.roughness = m.roughness * sample_texture(r, m.roughness_tex, uv, false).color.y;
+    if (m.metallic_tex != kNoTexture) m.metallic = m.metallic * sample_texture(r, m.metallic_tex, uv, false).color.z;
     if (m.emission_tex != kNoTexture) m.emission = m.emission * sample_texture(r, m.emission_tex, uv, false).color;
     return m;
 }
@@ -289,6 +290,7 @@ static Material material_of(constant FastBindings& r, SurfacePoint s, device con
     if (kTextures) {
         m.base_color = from_half(looks[pixel].base_color, 1.0f);
         m.roughness = float(looks[pixel].roughness);
+        if (m.metallic_tex != kNoTexture) m.metallic = float(looks[pixel].events_metallic >> 8) / 255.0f;
     }
     return m;
 }
@@ -597,7 +599,7 @@ static Material average_material(constant FastBindings& r, RayHit hit, Surface s
     Material m = r.materials[in.material];
     if (!in.uvs) return textured(r, m, vec2(0.0f, 0.0f));
     metal::float2 texels(0.0f);
-    for (u32 texture : {m.base_color_tex, m.roughness_tex, m.emission_tex})
+    for (u32 texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex})
         if (texture != kNoTexture)
             texels = metal::max(texels, metal::float2(r.textures[texture].width, r.textures[texture].height));
     const Vec2 centre = surface_uv(in, hit.primitive, hit.b1, hit.b2);
@@ -620,7 +622,7 @@ static Material average_material(constant FastBindings& r, RayHit hit, Surface s
         counts[k] = u32(f_clamp(metal::ceil(covered), 1.0f, kPixelTexels));  // one for whatever is not a number
     }
     Vec3 color = vec3(0.0f), emission = vec3(0.0f);
-    float roughness = 0.0f, solid = 0.0f;
+    float roughness = 0.0f, metallic = 0.0f, solid = 0.0f;
     for (u32 j = 0; j < counts[1]; ++j)
         for (u32 i = 0; i < counts[0]; ++i) {
             const Vec2 uv = centre + steps[0] * ((float(i) + 0.5f) / float(counts[0]) - 0.5f) +
@@ -634,6 +636,8 @@ static Material average_material(constant FastBindings& r, RayHit hit, Surface s
             }
             if (m.roughness_tex != kNoTexture)
                 roughness += sample_texture(r, m.roughness_tex, uv, false).color.y * there;
+            if (m.metallic_tex != kNoTexture)
+                metallic += sample_texture(r, m.metallic_tex, uv, false).color.z * there;
             if (m.emission_tex != kNoTexture)
                 emission = emission + sample_texture(r, m.emission_tex, uv, false).color * there;
             solid += there;
@@ -641,6 +645,7 @@ static Material average_material(constant FastBindings& r, RayHit hit, Surface s
     if (!(solid > 0.0f)) return textured(r, m, centre);
     if (m.base_color_tex != kNoTexture) m.base_color = m.base_color * color / solid;
     if (m.roughness_tex != kNoTexture) m.roughness = m.roughness * (roughness / solid);
+    if (m.metallic_tex != kNoTexture) m.metallic = m.metallic * (metallic / solid);
     if (m.emission_tex != kNoTexture) m.emission = m.emission * emission / solid;
     return m;
 }

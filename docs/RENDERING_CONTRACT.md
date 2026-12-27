@@ -95,7 +95,7 @@ Single scattering only, unless `multiscatter` (3.5) asks for more.
 Meshes may carry texture coordinates `(u, v)`, interpolated like positions; without them they are `(0, 0)`. `(0, 0)` is
 the lower left corner of the image and `(1, 1)` the upper right one. Images repeat. Values are interpolated bilinearly
 between texel centres, after sRGB data have been decoded. There is no other filter: samples within the pixel do that.
-The base colour is multiplied by the RGB of its texture, the roughness by green, the emission by RGB.
+The base colour is multiplied by the RGB of its texture, the roughness by green, metallic by blue, the emission by RGB.
 
 ### 3.2 Holes
 

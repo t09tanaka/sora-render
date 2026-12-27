@@ -228,6 +228,7 @@ private:
         };
         reference("base_color_tex", m.base_color_tex);
         reference("roughness_tex", m.roughness_tex);
+        reference("metallic_tex", m.metallic_tex);
         reference("emission_tex", m.emission_tex);
         reference("normal_texture", m.normal_tex);
         auto spot = o.object("spot");
@@ -240,6 +241,7 @@ private:
     Handle<MaterialDesc> obj_material(const ObjMaterial& source) {
         MaterialDesc m = source.values;
         if (!source.roughness_map.empty()) m.roughness_tex = texture(source.roughness_map, false);
+        if (!source.metallic_map.empty()) m.metallic_tex = texture(source.metallic_map, false);
         if (!source.emission_map.empty()) m.emission_tex = texture(source.emission_map, true);
         if (!source.opacity_map.empty()) m.alpha_cutoff = 0.5f;
         if (!source.normal_map.empty()) m.normal_tex = texture(source.normal_map, false);

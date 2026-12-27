@@ -220,7 +220,7 @@ struct PixelLook {
     Half3 weight;  // part of the light reflected by the surface that arrives at the camera
     u16 glass;     // names the way through glass, zero if there is none on it
     Half3 shown;   // what needs no sampling: emission, the sky behind everything and the uniform light in fog
-    u16 events;    // scattering events on the way
+    u16 events_metallic;  // scattering events on the way, at most kGlassEvents, plus 256 times the metallic in 1 / 255
 };
 static_assert(sizeof(PixelLook) == 24, "PixelLook layout");
 // Where that surface really is. Only for scenes with glass, which bends the way there.

@@ -97,7 +97,7 @@ void load_mtl(const std::string& path, std::map<std::string, ObjMaterial>& mater
         const std::string& k = line.keyword;
         if (k == "newmtl") {
             finish();
-            m = &(materials[line.rest] = {scene::make_material(vec3(0.8f)), {}, {}, {}, {}, {}, {}});
+            m = &(materials[line.rest] = {scene::make_material(vec3(0.8f)), {}, {}, {}, {}, {}, {}, {}});
             filter.reset();
             dissolve = 1.0f;
             illumination = 2;
@@ -124,6 +124,7 @@ void load_mtl(const std::string& path, std::map<std::string, ObjMaterial>& mater
         else if (k == "map_Kd") m->base_color_map = map();
         else if (k == "map_Ke") m->emission_map = map();
         else if (k == "map_Pr") m->roughness_map = map();
+        else if (k == "map_Pm") m->metallic_map = map();
         else if (k == "map_d") m->opacity_map = map();
         else if (k == "norm" || k == "map_Bump" || k == "map_bump" || k == "bump") {
             (k == "norm" ? m->normal_map : m->bump_map) = map();

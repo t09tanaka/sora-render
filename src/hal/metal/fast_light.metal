@@ -88,7 +88,9 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
         look.weight = to_half(sight.weight, 1.0f);
         look.glass = u16(kGlass ? sight.glass & 0xffffu : 0u);
         look.shown = to_half(sight.shown, f.signal_scale);
-        look.events = u16(sight.events);
+        look.events_metallic = u16(sight.events);
+        if (kTextures && hit.instance != kNoHit)
+            look.events_metallic |= u16(u32(f_clamp(sight.material.metallic, 0.0f, 1.0f) * 255.0f + 0.5f) << 8);
         r.looks[pixel] = look;
     }
     if (kGlass) {
@@ -317,7 +319,7 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     if (surface.depth <= 0.0f || f.max_bounces == 0u) return slot;
     const Material material = material_of(r, surface, pixel);
     if (!scatters(material)) return slot;
-    if (kGlass && u32(r.looks[pixel].events) >= f.max_bounces) return slot;
+    if (kGlass && (u32(r.looks[pixel].events_metallic) & 0xffu) >= f.max_bounces) return slot;
     const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
     const u32 medium = through_glass(surface) ? r.points[pixel].medium : 0u;
     const ChainSample sample = unpack_sample(packed);

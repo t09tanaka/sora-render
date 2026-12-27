@@ -287,6 +287,8 @@ private:
             m.base_color = m.base_color * sample_texture(m.base_color_tex, uv, false).color;
         if (m.roughness_tex != kNoTexture)
             m.roughness = m.roughness * sample_texture(m.roughness_tex, uv, false).color.y;
+        if (m.metallic_tex != kNoTexture)
+            m.metallic = m.metallic * sample_texture(m.metallic_tex, uv, false).color.z;
         if (m.emission_tex != kNoTexture)
             m.emission = m.emission * sample_texture(m.emission_tex, uv, false).color;
         return m;

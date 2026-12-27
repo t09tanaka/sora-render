@@ -28,8 +28,8 @@ Where a colour is expected, a single number stands for three equal ones, except 
 - **sun**: a white surface that faces it reflects its `radiance` times `(angular_diameter_deg / 114.6)^2`. At the default size
   that is 1 / 47,000, so useful values are around 100,000.
 - **materials**: `base_color`, `roughness`, `metallic`, `specular`, `ior`, `emission`, `transmission`, `absorption`,
-  `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex` and `emission_tex` name textures, which multiply the
-  values. All of the following are zero or neutral by default:
+  `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex`, `metallic_tex` and `emission_tex` name textures,
+  which multiply the values. Roughness is read from green and metallic from blue, so one combined image serves both. All of the following are zero or neutral by default:
   - `normal_texture` names a normal map (`"color_space": "linear"`, green is up), `normal_strength` scales it.
   - `clearcoat` and `clearcoat_roughness` (0.05): a film of water or lacquer.
   - `subsurface` and `subsurface_color` (1): light below the surface. With `"thin": 1` it comes out on the other side, as
@@ -65,7 +65,7 @@ without a `material` uses those of the file.
 | `Ns` | roughness `(2 / (Ns + 2))^(1/4)` |
 | `d`, `Tr` | opacity |
 | `illum` 4, 6, 7, 9 | glass, tinted by `Tf`; `d` below one then is the part that is not glass |
-| `map_Kd`, `map_Ke`, `map_Pr` | textures. As the format defines it, they multiply `Kd`, `Ke` and `Pr` |
+| `map_Kd`, `map_Ke`, `map_Pr`, `map_Pm` | textures. As the format defines it, they multiply `Kd`, `Ke`, `Pr` and `Pm` |
 | `map_d` | holes, with a cutoff at one half |
 | `norm` | normal map |
 | `map_Bump`, `bump` | grey images are heights, where white is 1% of the width of the image; all others are normal maps |

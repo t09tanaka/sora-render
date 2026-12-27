@@ -24,6 +24,7 @@ struct Material {
     float alpha_cutoff;      // above zero: whatever is less opaque than this is a hole, the rest is solid
     u32 base_color_tex = kNoTexture;  // each multiplies its value: RGB,
     u32 roughness_tex = kNoTexture;   // green channel,
+    u32 metallic_tex = kNoTexture;    // blue channel, both as in the combined images of glTF,
     u32 emission_tex = kNoTexture;    // RGB
     u32 normal_tex = kNoTexture;      // directions in tangent space, from [0, 1] to [-1, 1]
     float normal_strength = 1.0f;     // scales the slope of normal_tex
@@ -37,13 +38,14 @@ struct Material {
     float transmission_roughness;     // of glass; zero is smooth
     u32 thin;                         // one for sheets: leaves let light through, panes do not block lamps
 };
-static_assert(sizeof(Material) == 128, "Material layout");
+static_assert(sizeof(Material) == 132, "Material layout");
 SORA_HD bool operator==(Material a, Material b) {
     return a.base_color == b.base_color && a.roughness == b.roughness && a.emission == b.emission &&
            a.metallic == b.metallic && a.specular == b.specular && a.ior == b.ior &&
            a.transmission == b.transmission && a.opacity == b.opacity && a.absorption == b.absorption &&
            a.alpha_cutoff == b.alpha_cutoff && a.base_color_tex == b.base_color_tex &&
-           a.roughness_tex == b.roughness_tex && a.emission_tex == b.emission_tex && a.normal_tex == b.normal_tex &&
+           a.roughness_tex == b.roughness_tex && a.metallic_tex == b.metallic_tex &&
+           a.emission_tex == b.emission_tex && a.normal_tex == b.normal_tex &&
            a.normal_strength == b.normal_strength && a.clearcoat == b.clearcoat &&
            a.clearcoat_roughness == b.clearcoat_roughness && a.subsurface == b.subsurface &&
            a.subsurface_color == b.subsurface_color && a.sheen == b.sheen && a.anisotropy == b.anisotropy &&

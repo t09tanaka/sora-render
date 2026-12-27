@@ -561,8 +561,8 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
 
     for (const auto& slot : next->materials) {
         if (!slot.value) continue;
-        for (std::uint32_t texture : {slot.value->base_color_tex, slot.value->roughness_tex, slot.value->emission_tex,
-                                      slot.value->normal_tex})
+        for (std::uint32_t texture : {slot.value->base_color_tex, slot.value->roughness_tex, slot.value->metallic_tex,
+                                      slot.value->emission_tex, slot.value->normal_tex})
             if (texture != kNoTexture && (texture >= next->textures.size() || !next->textures[texture].value))
                 throw std::invalid_argument("a material uses a texture that does not exist");
     }
@@ -596,7 +596,7 @@ std::uint32_t features(const SceneState& state) {
             bits |= kFeatureLayers;
         if (rough_glass(m)) bits |= kFeatureRoughGlass;
         if (is_pane(m)) bits |= kFeaturePanes;
-        for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.emission_tex, m.normal_tex})
+        for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex, m.normal_tex})
             if (texture != kNoTexture) bits |= kFeatureTextures;
         if (m.base_color_tex != kNoTexture && state.textures[m.base_color_tex].value->translucent)
             bits |= kFeatureCutouts;
