@@ -255,5 +255,55 @@ class Preflight(unittest.TestCase):
         self.assertIn("glTF", self.run_cli(*fixed, "--export-scene-json", self.dir / "e.json", code=1)[1])
 
 
+@unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
+class Images(unittest.TestCase):
+    size = "--scene", "cornell", "--width", "32", "--height", "18", "--spp", "2"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def run_cli(self, *args):
+        return subprocess.run([CLI, *self.size, *args], capture_output=True, text=True)
+
+    def test_exr_and_the_images_of_the_first_surface(self):
+        names = "beauty.exr", "albedo.bin", "normal.exr"
+        flags = "--out-exr", "--out-albedo", "--out-normal"
+        args = [x for flag, name in zip(flags, names) for x in (flag, str(self.dir / name))]
+        run = self.run_cli(*args, "--aov", "on", "--frames", "2")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for frame in ("0000", "0001"):
+            beauty = (self.dir / f"beauty_{frame}.exr").read_bytes()
+            self.assertEqual(beauty[:4], b"\x76\x2f\x31\x01")
+            for channel in (b"R\0", b"albedo.R\0", b"normal.Z\0"):
+                self.assertIn(channel, beauty)
+            self.assertEqual((self.dir / f"albedo_{frame}.bin").stat().st_size, 32 * 18 * 12)
+            self.assertNotIn(b"albedo", (self.dir / f"normal_{frame}.exr").read_bytes())
+        plain = self.run_cli("--out-exr", str(self.dir / "plain.exr"), "--denoise", "none")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotIn(b"albedo", (self.dir / "plain.exr").read_bytes())
+
+    def test_what_the_images_need(self):
+        for args, message in ((("--aov", "on"), "--out-exr"),
+                              (("--mode", "fast", "--out-albedo", "a.bin"), "--mode pt"),
+                              (("--mode", "fast", "--denoise", "oidn"), "--mode pt"),
+                              (("--denoise", "on"), "--mode fast"),
+                              (("--denoise", "sharpen"), "expects on, off, none or oidn")):
+            run = self.run_cli(*args)
+            self.assertEqual(run.returncode, 2, args)
+            self.assertIn(message, run.stderr, args)
+
+    def test_oidn_runs_or_says_why_not(self):
+        out = self.dir / "denoised.png"
+        run = self.run_cli("--denoise", "oidn", "--out", str(out))
+        if run.returncode == 0:
+            self.assertTrue(out.is_file())
+        else:
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("SORA_ENABLE_OIDN", run.stderr)
+            self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
