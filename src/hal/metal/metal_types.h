@@ -43,9 +43,10 @@ struct QueueState {
     u32 shadow_pending;  // left by the bounce before, being traced
     u32 ray_groups[3];
     u32 shadow_groups[3];
-    u32 pad[2];
+    u32 medium_groups[3];  // of the rays again, for medium()
+    u32 pad[3];
 };
-static_assert(sizeof(QueueState) == 48, "QueueState layout");
+static_assert(sizeof(QueueState) == 64, "QueueState layout");
 
 struct WaveStats {
     u32 path_rays, shadow_rays;
@@ -61,6 +62,7 @@ struct StageParams {
 };
 
 SORA_CONSTANT u32 kGroupSize = 64u;
+SORA_CONSTANT u32 kMediumGroupSize = 256u;  // more, as its threads share their work
 
 SORA_CONSTANT u32 kBufFrame = 0u;
 SORA_CONSTANT u32 kBufWave = 1u;

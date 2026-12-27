@@ -28,12 +28,18 @@ SORA_CONSTANT u32 kDimMedium = 256u;
 SORA_CONSTANT u32 kDimLens = 512u;
 // Level of the textures at the end of segment k: kDimTextures + k.
 SORA_CONSTANT u32 kDimTextures = 640u;
-SORA_CONSTANT u32 kDimsPerSegment = 2u;
+// Segment k uses kDimMedium + k * kDimsPerSegment + i, which ends right below kDimLens for the longest path.
+SORA_CONSTANT u32 kDimsPerSegment = 4u;
 SORA_CONSTANT u32 kDimMediumLight = 0u;
-SORA_CONSTANT u32 kDimMediumDistance = 1u;
-// Light samples in the fog along the ray from the camera, whose noise shows most, and along all others.
-SORA_CONSTANT u32 kFogSamplesFirst = 4u;
-SORA_HD u32 fog_samples(u32 depth) { return depth == 0u ? kFogSamplesFirst : 1u; }
+SORA_CONSTANT u32 kDimMediumDistance = 1u;  // and which candidate is taken
+SORA_CONSTANT u32 kDimMediumRoulette = 3u;
+// Light samples in the fog along the ray from the camera, whose noise shows most, and along all others. Of all of them
+// one is traced.
+SORA_HD u32 fog_candidates(u32 depth) { return depth == 0u ? 8u : 4u; }
+// Chance that a segment looks for lamps in its fog at all, by how much light that may bring. Always from the camera.
+SORA_HD float fog_survival(Vec3 throughput, float opacity, u32 depth) {
+    return depth == 0u ? 1.0f : f_clamp(3.0f * max_component(throughput) * opacity, 0.05f, 1.0f);
+}
 
 SORA_CONSTANT u32 kRouletteStart = 3u;
 

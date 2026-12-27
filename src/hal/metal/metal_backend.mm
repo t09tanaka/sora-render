@@ -279,8 +279,9 @@ private:
         [e setBuffer:scene_.sky_table offset:0 atIndex:kBufSkyTable];
         [e setBuffer:aov_ offset:0 atIndex:kBufAov];
         [e setBuffer:aov_film_ offset:0 atIndex:kBufAovFilm];
-        [e setThreadgroupMemoryLength:16 atIndex:0];  // two counters each, for the two queues shade() fills
-        [e setThreadgroupMemoryLength:16 atIndex:1];
+        // Two counters each for the two queues that shade() fills; medium() has one, and 16 bytes for every thread.
+        [e setThreadgroupMemoryLength:16 atIndex:0];
+        [e setThreadgroupMemoryLength:kMediumGroupSize * 16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
         set_wave(e, wave_);
         set_depth(e, stage_.depth);
@@ -291,11 +292,12 @@ private:
         [encoder setComputePipelineState:state];
         [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(kGroupSize, 1, 1)];
     }
-    void dispatch_queue(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state, NSUInteger offset) {
+    void dispatch_queue(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state, NSUInteger offset,
+                        NSUInteger group = kGroupSize) {
         [encoder setComputePipelineState:state];
         [encoder dispatchThreadgroupsWithIndirectBuffer:queues_
                                    indirectBufferOffset:offset
-                                  threadsPerThreadgroup:MTLSizeMake(kGroupSize, 1, 1)];
+                                  threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
     }
 
     void encode_wave(Batch& batch, const WaveParams& wave) {
@@ -313,7 +315,8 @@ private:
             dispatch_queue(e, p.intersect, offsetof(QueueState, ray_groups));
             if (depth > 0)
                 dispatch_queue(next_stage(batch, kShadow, true), p.shadow, offsetof(QueueState, shadow_groups));
-            if (p.medium) dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, ray_groups));
+            if (p.medium)
+                dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, medium_groups), kMediumGroupSize);
             dispatch_queue(next_stage(batch, kShade), p.shade, offsetof(QueueState, ray_groups));
         }
         dispatch(next_stage(batch, kAccumulate), p.accumulate, wave.pixel_count);

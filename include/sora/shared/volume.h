@@ -28,15 +28,26 @@ SORA_HD float fog_density(Fog f, float y) {
     return f.density * f_exp(f_min(f.height_falloff * (f.base_height - y), 60.0f));
 }
 
-// Part of the light that passes a segment, by the closed-form integral of the density along it. That is taken from the
-// lower end, where the fog is densest, so that nothing grows on the way: tau = density(low) * (1 - exp(-x)) / rate
-// with x = rate * distance. Rays without an end are nothing special.
-SORA_HD float fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float distance) {
+// Integral of the density along a segment, in closed form. That is taken from the lower end, where the fog is densest, so
+// that nothing grows on the way: density(low) * (1 - exp(-x)) / rate with x = rate * distance. Rays without an end are
+// nothing special.
+SORA_HD float fog_depth(Fog f, Vec3 origin, Vec3 direction, float distance) {
     float rate = f_abs(f.height_falloff * direction.y), x = rate * distance;
     float low = direction.y < 0.0f ? origin.y + direction.y * distance : origin.y;
     // How long the segment would be if the fog were as dense everywhere.
     float reach = x < 1e-2f ? distance * (1.0f - x * (0.5f - x * (1.0f / 6.0f))) : (1.0f - f_exp(-x)) / rate;
-    return f_exp(-(fog_density(f, low) * reach));
+    return fog_density(f, low) * reach;
+}
+
+// Part of the light that passes a segment.
+SORA_HD float fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float distance) {
+    return f_exp(-fog_depth(f, origin, direction, distance));
+}
+
+// Part of the light that does not, exact in thin fog as well, where the difference to one is lost in rounding.
+SORA_HD float fog_opacity(Fog f, Vec3 origin, Vec3 direction, float distance) {
+    float depth = fog_depth(f, origin, direction, distance);
+    return depth < 1e-2f ? depth * (1.0f - depth * (0.5f - depth * (1.0f / 6.0f))) : 1.0f - f_exp(-depth);
 }
 
 // Density over solid angle; `cosine` is that of the angle between the old and the new direction of travel.
@@ -63,6 +74,74 @@ SORA_HD DistanceSample sample_equiangular(Vec3 origin, Vec3 direction, float t_m
     bool inside = r.distance >= 0.0f && r.distance <= t_max;
     r.pdf = inside && b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f;
     return r;
+}
+
+// Density of sample_equiangular() at a distance between zero and t_max.
+SORA_HD float equiangular_pdf(Vec3 origin, Vec3 direction, float t_max, Vec3 light, float distance) {
+    float nearest = dot(light - origin, direction);
+    float d = f_max(length(origin + direction * nearest - light), 1e-4f);
+    float a = f_atan(-nearest / d), b = f_atan((t_max - nearest) / d);
+    float s = distance - nearest;
+    return b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f;
+}
+
+// Density over distance of the points where light on its way along a segment is stopped, given that it is. `opacity` is
+// that of the whole segment.
+SORA_HD float fog_stop_pdf(Fog f, Vec3 origin, Vec3 direction, float distance, float opacity) {
+    if (!(opacity > 0.0f)) return 0.0f;
+    return fog_density(f, origin.y + direction.y * distance) * fog_transmittance(f, origin, direction, distance) / opacity;
+}
+
+// -log(1 - x) / x for any x below one.
+SORA_HD float log_ratio(float x) {
+    if (f_abs(x) < 1e-2f) return 1.0f + x * (0.5f + x * (1.0f / 3.0f + x * 0.25f));
+    return -f_log(1.0f - x) / x;
+}
+
+// Such a point, by the inverse of the distribution in closed form: first the depth that light gets through, then the
+// distance at which the fog is that deep. Works for segments without an end, which may still let light pass.
+SORA_HD DistanceSample sample_fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, float u) {
+    float stopped = u * opacity, depth = stopped * log_ratio(stopped);
+    float rate = f.height_falloff * direction.y, above = f.height_falloff * (origin.y - f.base_height);
+    DistanceSample r;
+    r.distance = t_max;
+    r.pdf = 0.0f;
+    float distance;
+    if (above < 60.0f) {
+        // The distance in fog that is as dense everywhere as at the origin, and what the change of density makes of it.
+        float even = f_min(depth / fog_density(f, origin.y), 1e30f);
+        distance = even * log_ratio(f_min(rate * even, 0.99999994f));
+    } else if (rate < 0.0f) {
+        // From so far above that the density there is no number any more.
+        distance = f_max((f_log(depth * -rate / f.density) + above) / -rate, 0.0f);
+    } else {
+        return r;  // nor does it become one: less than 1e-12 of the light is stopped
+    }
+    r.distance = f_min(distance, t_max);
+    r.pdf = fog_stop_pdf(f, origin, direction, r.distance, opacity);
+    return r;
+}
+
+// Point on a segment for the light of a given point: half of the samples look for the light, the other half for the fog
+// that shows. The density is that of both together (balance heuristic, Veach & Guibas 1995).
+SORA_HD DistanceSample sample_fog_distance(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, Vec3 light,
+                                           float u) {
+    DistanceSample r;
+    if (u < 0.5f) {
+        r = sample_equiangular(origin, direction, t_max, light, 2.0f * u);
+        if (r.pdf > 0.0f) r.pdf = 0.5f * (r.pdf + fog_stop_pdf(f, origin, direction, r.distance, opacity));
+    } else {
+        r = sample_fog_transmittance(f, origin, direction, t_max, opacity, 2.0f * u - 1.0f);
+        if (r.pdf > 0.0f) r.pdf = 0.5f * (r.pdf + equiangular_pdf(origin, direction, t_max, light, r.distance));
+    }
+    return r;
+}
+
+// What becomes of light on its way through the fog: from a source at `way` from the point at `reached` on a ray, where it
+// is scattered, back to the origin of the ray. Per unit of length and solid angle, for fog that absorbs nothing.
+SORA_HD float fog_scattering(Fog f, Vec3 origin, Vec3 direction, float reached, Vec3 point, Vec3 wi, float way) {
+    return fog_density(f, point.y) * phase_hg(f.anisotropy_g, dot(direction, wi)) *
+           fog_transmittance(f, origin, direction, reached) * fog_transmittance(f, point, wi, way);
 }
 
 }  // namespace sora

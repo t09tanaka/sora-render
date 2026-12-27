@@ -72,6 +72,7 @@ function(embed_shader name variable math)
 endfunction()
 embed_shader(present kPresentShader strict ${shared_headers} include/sora/shared/optics.h src/hal/metal/present.metal)
 embed_shader(wavefront kWavefrontShader strict ${shared_headers}
+  include/sora/shared/restir.h
   include/sora/shared/lights.h
   include/sora/shared/shutter.h
   src/hal/metal/gpu_common.metal

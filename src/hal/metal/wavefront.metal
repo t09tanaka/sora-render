@@ -293,6 +293,8 @@ kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
     queues.shadow_groups[0] = (shadows + kGroupSize - 1) / kGroupSize;
     queues.ray_groups[1] = queues.ray_groups[2] = 1;
     queues.shadow_groups[1] = queues.shadow_groups[2] = 1;
+    queues.medium_groups[0] = (rays + kMediumGroupSize - 1) / kMediumGroupSize;
+    queues.medium_groups[1] = queues.medium_groups[2] = 1;
     queues.shadow_pending = shadows;
     queues.ray_count[stage.in_queue ^ 1u] = 0;
     queues.shadow_count = 0;
@@ -320,38 +322,61 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
                     wave_sample(wave, ray.path_id), path_segment(stage.depth));
 }
 
-// One estimate of the light that a segment of length `end` scatters from lights towards its start.
-static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, u32 k,
-                      u32 count, RayItem ray, float end, float t, thread u32& shadow_rays) {
-    const u32 pixel = wave_pixel(wave, ray.path_id), sample = wave_sample(wave, ray.path_id);
-    const u32 dim = kDimMedium + depth * kDimsPerSegment;
-    const LightPoint light = sample_light(
-        world, frame.light_count,
-        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumLight), t);
-    const DistanceSample s = sample_equiangular(
-        ray.origin, ray.direction, end, light.position,
-        sample_2d(frame.sampler, frame.seed, pixel, sample * count + k, dim + kDimMediumDistance).x);
-    if (!(s.pdf > 0.0f)) return vec3(0.0f);
-    const Vec3 point = ray.origin + ray.direction * s.distance;
-    const Vec3 to_light = light.position - point;
-    const float distance = length(to_light);
-    const Vec3 wi = to_light / distance;
-    const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, distance * distance,
-                                                -dot(light.normal, wi));
-    if (!(light_pdf > 0.0f)) return vec3(0.0f);
-    const float weight = fog_density(fog, point.y) * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
-                         fog_transmittance(fog, ray.origin, ray.direction, s.distance) *
-                         fog_transmittance(fog, point, wi, distance) / (light_pdf * s.pdf * float(count));
-    const Vec3 light_in = light_emission(world, light, -wi) * weight;
-    if (is_black(light_in)) return vec3(0.0f);
+// One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on
+// a lamp and one on the segment each. One is traced, chosen by the light that it would bring if nothing were in the way
+// (resampled importance sampling, Talbot et al. 2005).
+static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, RayItem ray,
+                      float end, float opacity, float t, thread u32& shadow_rays) {
+    const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment, count = fog_candidates(depth);
+    const Sample2 pick = path_random(frame, wave, path, dim + kDimMediumLight),
+                  along = path_random(frame, wave, path, dim + kDimMediumDistance);
+    Selection s = begin_selection(along.y);
+    Vec3 value = vec3(0.0f), place = vec3(0.0f), way = vec3(0.0f);
+    float target = 0.0f, distance = 0.0f;
+    for (u32 i = 0; i < count; ++i) {
+        Sample2 u = rotate_r2(pick, i);
+        u.x = (float(i) + pick.x) / float(count);
+        const LightPoint light = sample_light(world, frame.light_count, u, t);
+        const DistanceSample d = sample_fog_distance(fog, ray.origin, ray.direction, end, opacity, light.position,
+                                                     fraction(along.x + float(i) * 0.61803399f));
+        if (!(d.pdf > 0.0f)) continue;
+        const Vec3 point = ray.origin + ray.direction * d.distance;
+        const Vec3 to_light = light.position - point;
+        const float length_ = length(to_light);
+        const Vec3 wi = to_light / length_;
+        const float light_pdf = area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, length_ * length_,
+                                                    -dot(light.normal, wi));
+        if (!(light_pdf > 0.0f)) continue;
+        const Vec3 v = light_emission(world, light, -wi) *
+                       (fog_scattering(fog, ray.origin, ray.direction, d.distance, point, wi, length_) /
+                        (light_pdf * d.pdf * float(count)));
+        const float weight = luminance(v);
+        s = select(s, weight);
+        if (!s.taken) continue;
+        value = v;
+        target = weight;
+        place = point;
+        way = wi;
+        distance = length_;
+    }
+    if (!(target > 0.0f)) return vec3(0.0f);
     ++shadow_rays;
-    return light_in *
-           visibility(tlas, world, point, wi, distance, t, frame.seed, pixel, sample, fog_segment(depth, k));
+    return value * contribution_weight(s.sum, target) *
+           visibility(tlas, world, place, way, distance, t, frame.seed, wave_pixel(wave, path), wave_sample(wave, path),
+                      fog_segment(depth, 0u));
 }
 
+// A segment that looks for light in its fog, and what the light that it finds is worth.
+struct FogTask {
+    Vec3 weight;
+    u32 ray;
+};
+
 // What the fog does to a segment of a path: it dims whatever lies at the end of it and adds the light that it scatters
-// once towards the start. The shadow rays for that are traced here, before any other stage touches the path. Exists only
-// for scenes with fog.
+// once towards the start. The shadow rays for that are traced here, before any other stage touches the path. Few segments
+// but the first look for light, so a threadgroup shares out those that do among as few of its threads as possible. Exists
+// only for scenes with fog.
+[[max_total_threads_per_threadgroup(kMediumGroupSize)]]
 kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
                    constant StageParams& stage [[buffer(kBufStage)]],
@@ -370,29 +395,42 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device const GpuTexture* textures [[buffer(kBufTextures)]],
                    device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
                    Tlas tlas [[buffer(kBufTlas)]],
+                   threadgroup atomic_uint& task_count [[threadgroup(0)]],
+                   threadgroup FogTask* tasks [[threadgroup(1)]],
+                   u32 lane [[thread_index_in_threadgroup]],
                    u32 i [[thread_position_in_grid]]) {
-    if (i >= queues.ray_count[stage.in_queue]) return;
-    const RayItem ray = rays[i];
-    const HitItem hit = hits[i];
-    const u32 path = ray.path_id;
-    if (media[path] != kNoMedium) return;
     const Fog fog = fog_params;
-    const float end = hit.instance == kNoHit ? ray.t_max : hit.distance;
-    const Vec3 throughput = throughputs[path];
-    const float transmittance = fog_transmittance(fog, ray.origin, ray.direction, end);
-    throughputs[path] = throughput * transmittance;
-    if (stage.depth >= frame.max_bounces) return;
-    const Vec3 scattered = throughput * fog.scatter_albedo;
-    add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - transmittance));
-    if (frame.light_count == 0) return;
+    if (lane == 0) atomic_store_explicit(&task_count, 0u, memory_order_relaxed);
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (i < queues.ray_count[stage.in_queue] && media[rays[i].path_id] == kNoMedium) {
+        const RayItem ray = rays[i];
+        const u32 path = ray.path_id;
+        const float end = hits[i].instance == kNoHit ? ray.t_max : hits[i].distance;
+        const Vec3 throughput = throughputs[path];
+        const float transmittance = fog_transmittance(fog, ray.origin, ray.direction, end);
+        throughputs[path] = throughput * transmittance;
+        if (stage.depth < frame.max_bounces) {
+            const Vec3 scattered = throughput * fog.scatter_albedo;
+            add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - transmittance));
+            const float survival =
+                fog_survival(throughput, fog_opacity(fog, ray.origin, ray.direction, end), stage.depth);
+            const u32 dim = kDimMedium + stage.depth * kDimsPerSegment;
+            if (frame.light_count > 0 &&
+                (survival >= 1.0f || path_random(frame, wave, path, dim + kDimMediumRoulette).y < survival))
+                tasks[atomic_fetch_add_explicit(&task_count, 1u, memory_order_relaxed)] = {scattered / survival, i};
+        }
+    }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
+    if (lane >= atomic_load_explicit(&task_count, memory_order_relaxed)) return;
 
     const World world = {instances, materials, lights, textures, profiles};
-    const u32 count = fog_samples(stage.depth);
-    Vec3 sum = vec3(0.0f);
+    const FogTask task = tasks[lane];
+    const RayItem ray = rays[task.ray];
+    const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
     u32 shadow_rays = 0;
-    for (u32 k = 0; k < count; ++k)
-        sum = sum + fog_light(tlas, world, frame, wave, fog, stage.depth, k, count, ray, end, time[path], shadow_rays);
-    add_radiance(radiance, path, sum * scattered);
+    const Vec3 light = fog_light(tlas, world, frame, wave, fog, stage.depth, ray, end,
+                                 fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id], shadow_rays);
+    add_radiance(radiance, ray.path_id, light * task.weight);
     if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }
 

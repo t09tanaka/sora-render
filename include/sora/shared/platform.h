@@ -81,6 +81,7 @@ SORA_CONSTANT float kInvPi = 0.31830988618379067154f;
 SORA_HD float f_sqrt(float x) { return SORA_MATH(sqrt)(x); }
 SORA_HD float f_sin(float x) { return SORA_MATH(sin)(x); }
 SORA_HD float f_cos(float x) { return SORA_MATH(cos)(x); }
+SORA_HD float f_log(float x) { return SORA_MATH(log)(x); }
 SORA_HD float f_log2(float x) { return SORA_MATH(log2)(x); }
 SORA_HD float f_exp(float x) { return SORA_MATH(exp)(x); }
 SORA_HD float f_pow(float x, float y) { return SORA_MATH(pow)(x, y); }

@@ -168,6 +168,64 @@ void test_refraction() {
     }
 }
 
+// Points in the fog by the closed-form inverse of what it stops, for any direction, height and length, u = 1 included,
+// which rounding on a GPU may lead to.
+void test_fog_distances() {
+    std::printf("distances in fog\n");
+    double worst = 0;
+    for (float density : {1e-4f, 0.04f, 3.0f})
+        for (float falloff : {0.0f, 1e-4f, 0.12f, 5.0f})
+            for (float dy : {-1.0f, -0.3f, -1e-4f, 0.0f, 1e-4f, 0.3f, 1.0f})
+                for (float y : {-1.0f, 0.5f, 20.0f, 1000.0f})
+                    for (float end : {0.01f, 7.0f, 900.0f, 1e30f}) {
+                        Fog fog{};
+                        fog.density = density;
+                        fog.height_falloff = falloff;
+                        fog.base_height = 0.2f;
+                        fog.anisotropy_g = 0.5f;
+                        const Vec3 o{0, y, 0}, d{std::sqrt(1 - dy * dy), dy, 0};
+                        const float opacity = fog_opacity(fog, o, d, end);
+                        CHECK(opacity >= 0.0f && opacity <= 1.0f);
+                        for (float u : {0.0f, 1e-6f, 0.25f, 0.5f, 0.75f, 0.99999994f, 1.0f}) {
+                            const DistanceSample s = sample_fog_transmittance(fog, o, d, end, opacity, u);
+                            CHECK(s.distance >= 0.0f && s.distance <= end);
+                            CHECK(s.pdf >= 0.0f && std::isfinite(s.pdf));
+                            const DistanceSample both = sample_fog_distance(fog, o, d, end, opacity, {2, 1, 0.5f}, u);
+                            CHECK(both.pdf >= 0.0f && std::isfinite(both.pdf));
+                            // As much of the light has been stopped there as u says. Where a float cannot tell heights
+                            // apart well enough, the depth cannot be, either.
+                            if (s.pdf > 0.0f && opacity > 1e-20f && u < 0.9f && y < 100.0f && !(dy < 0.0f && end > 1e3f)) {
+                                const double part = fog_opacity(fog, o, d, s.distance) / opacity;
+                                worst = std::max(worst, std::abs(part - double{u}));
+                            }
+                        }
+                    }
+    near("share of the light stopped before the sample", worst, 0, 2e-3);
+
+    // The density belongs to the samples: the mean of 1 / pdf is the length, whatever the technique.
+    Fog fog{};
+    fog.density = 0.3f;
+    fog.height_falloff = 0.7f;
+    const Vec3 o{0, 1, 0}, d{0.6f, 0.8f, 0}, lamp{1, 1.5f, 0.4f};
+    const float opacity = fog_opacity(fog, o, d, 3.0f);
+    double one = 0, both = 0;
+    constexpr int kCount = 100000;
+    for (int i = 0; i < kCount; ++i) {
+        const auto u = static_cast<float>((i + 0.5) / kCount);
+        one += 1.0 / sample_fog_transmittance(fog, o, d, 3, opacity, u).pdf / kCount;
+        both += 1.0 / sample_fog_distance(fog, o, d, 3, opacity, lamp, u).pdf / kCount;
+        const DistanceSample s = sample_equiangular(o, d, 3, lamp, u);
+        CHECK(std::abs(equiangular_pdf(o, d, 3, lamp, s.distance) / s.pdf - 1.0f) < 1e-4f);
+    }
+    near("length from distances by transmittance", one, 3, 1e-3);
+    near("length from distances by both techniques", both, 3, 1e-3);
+    // From so high that the density there is below the smallest float: samples lie where the fog is.
+    fog.height_falloff = 0.5f;
+    const float high = fog_opacity(fog, {0, 1000, 0}, {0, -1, 0}, 1000.0f);
+    const DistanceSample ground = sample_fog_transmittance(fog, {0, 1000, 0}, {0, -1, 0}, 1000.0f, high, 0.5f);
+    near("half of the light from far above", fog_opacity(fog, {0, 1000, 0}, {0, -1, 0}, ground.distance) / high, 0.5, 1e-3);
+}
+
 void test_fog_arithmetic() {
     std::printf("fog arithmetic\n");
     Fog fog{};
@@ -886,6 +944,7 @@ int main() {
     test_texture_lookup();
     test_refraction();
     test_fog_arithmetic();
+    test_fog_distances();
     test_texture_render();
     test_enclosure();
     test_cutouts();
