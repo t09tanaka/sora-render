@@ -44,6 +44,9 @@ struct RenderConfig {
     // Path tracing mode only: look textures up over what a ray stands for. False: at the points that rays hit, which is
     // what an unfiltered reference needs.
     bool texture_filter = true;
+    // Path tracing mode only: also look for small lamps and the sun in glossy surfaces. Without that, the few scattered
+    // rays that find them there are very bright dots. The mean of the image is the same.
+    bool manifold_nee = false;
     bool aov = false;  // path tracing mode only: also the images RenderOutput::albedo and ::normal
     std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed

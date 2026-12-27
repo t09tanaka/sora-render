@@ -19,6 +19,7 @@ constant bool kPanes = (kFeatures & kFeaturePanes) != 0;
 constant bool kSun = (kFeatures & kFeatureSun) != 0;
 constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
 constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
+constant bool kMirrors = (kFeatures & kFeatureMirrors) != 0;  // see manifold.metal
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 constant bool kAov [[function_constant(kConstantAov)]];
@@ -213,8 +214,10 @@ static SkyPoint sample_sky(World world, Sky sky, u32 environment_tex, u32 source
     return p;
 }
 
-// What a ray sees that leaves the scene. Scattered ones share the map and the sun with the light samples.
-static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3 d, bool scattered, float pdf) {
+// What a ray sees that leaves the scene. Scattered ones share the map and the sun with the light samples. `mirrored`: see
+// MirrorPath, for the sun.
+static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3 d, bool scattered, float pdf,
+                         float mirrored) {
     Vec3 sum = frame.environment;
     if (kEnvironmentMap) {
         const Vec2 uv = equirect_uv(d);
@@ -227,7 +230,12 @@ static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3
     }
     if (kSun) {
         const SkyLights s = sky.lights;
-        if (in_sun(s, d)) sum = sum + s.sun_radiance * (scattered ? mis_power(pdf, s.sun_share * sun_pdf(s)) : 1.0f);
+        if (in_sun(s, d)) {
+            const float light_pdf = s.sun_share * sun_pdf(s);
+            float weight = scattered ? mis_power(pdf, light_pdf) : 1.0f;
+            if (kMirrors) weight = mis_with_mirrors(weight, light_pdf * mirrored);
+            sum = sum + s.sun_radiance * weight;
+        }
     }
     return sum;
 }
@@ -244,6 +252,7 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device RayCone* cones [[buffer(kBufCones)]],
                    device RayItem* rays [[buffer(kBufRaysOut)]],
                    device QueueState& queues [[buffer(kBufQueues)]],
+                   constant GpuMirrors& mirrors [[buffer(kBufMirrors), function_constant(kMirrors)]],
                    u32 path [[thread_position_in_grid]]) {
     const u32 pixel = wave_pixel(wave, path);
     const Sample2 film = path_random(frame, wave, path, kDimFilm);
@@ -255,6 +264,12 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     bsdf_pdf[path] = 0.0f;
     if (kGlass || kFog) medium[path] = kNoMedium;
     if (kPanes) straight[path] = kNoStraightWay;
+    if (kMirrors) {
+        MirrorPath none;
+        none.density = vec3(0.0f);
+        none.receiver = 0;
+        mirrors.paths[path] = none;
+    }
     CameraBasis camera = frame.camera;
     Lens lens = frame.lens;
     if (kCameraMotion) {
@@ -298,6 +313,7 @@ kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
     queues.shadow_pending = shadows;
     queues.ray_count[stage.in_queue ^ 1u] = 0;
     queues.shadow_count = 0;
+    queues.mirror_count = 0;
     stats.path_rays += rays;
     stats.shadow_rays += shadows;
 }
@@ -461,21 +477,42 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
 struct Scattering {
     RayItem ray;
     ShadowRayItem shadow;
-    bool continues, lit;
+    MirrorJob mirror;
+    bool continues, lit, searches;
 };
+
+static CurvedTriangle curved_triangle(device const GpuInstance& in, u32 primitive, Triangle t, Affine m) {
+    CurvedTriangle c;
+    c.v0 = t.v0;
+    c.e1 = t.v1 - t.v0;
+    c.e2 = t.v2 - t.v0;
+    if (!in.normals) {
+        c.n0 = cross(c.e1, c.e2);
+        c.n1 = c.n2 = vec3(0.0f);
+        return c;
+    }
+    c.n0 = transform_normal(m, in.normals[in.indices[primitive * 3]]);
+    c.n1 = transform_normal(m, in.normals[in.indices[primitive * 3 + 1]]) - c.n0;
+    c.n2 = transform_normal(m, in.normals[in.indices[primitive * 3 + 2]]) - c.n0;
+    return c;
+}
 
 static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
                           device Vec3* radiance, device float* bsdf_pdf, device u32* media, device float* straight,
-                          device RayCone* cones, device SurfaceAov* aov, constant Fog& fog, World world, Sky sky) {
+                          device RayCone* cones, device SurfaceAov* aov, constant Fog& fog, World world, Sky sky,
+                          constant GpuMirrors* mirrors) {
     Scattering out;
-    out.continues = out.lit = false;
+    out.continues = out.lit = out.searches = false;
     const u32 path = ray.path_id;
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
         if (kAov && stage.depth == 0) aov[path] = no_aov();
+        float mirrored = 0.0f;  // stays so unless the sun counts, see build_mirrors()
+        if (kMirrors && mirrors->lights.sun_share > 0.0f)
+            mirrored = mirror_density_at(mirrors->paths[path].density, 0.0f);
         add_radiance(radiance, path,
-                     throughput * sky_radiance(world, sky, frame, ray.direction, stage.depth > 0, bsdf_pdf[path]));
+                     throughput * sky_radiance(world, sky, frame, ray.direction, stage.depth > 0, bsdf_pdf[path], mirrored));
         return out;
     }
     const u32 medium = kGlass ? media[path] : kNoMedium;
@@ -519,6 +556,16 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     }
     if (kAov && stage.depth == 0) aov[path] = surface_aov(material, normals.shading);
 
+    // Is this the mirror on a way that the surface before may have found by a light sample? Then what `width` is.
+    float mirror = 0.0f;
+    CurvedTriangle curved;
+    const float last_pdf = kMirrors ? float(bsdf_pdf[path]) : 0.0f;
+    if (kMirrors && mirrors->paths[path].receiver != 0 && normals.front) {
+        mirror = mirrors->instances[hit.instance].width;
+        if (mirror != 0.0f) curved = curved_triangle(in, hit.primitive, tri, m);
+        if (mirror != 0.0f && !usable_mirror(curved)) mirror = 0.0f;
+    }
+
     if (normals.front && in.first_light != kNoLight) {
         float weight = 1.0f;
         if (stage.depth > 0) {
@@ -527,6 +574,9 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
             float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
             if (kSkyLit) light_pdf *= sky.lights.lamp_share;
             weight = mis_power(bsdf_pdf[path], light_pdf);
+            if (kMirrors && small_lamp(mirrors->instances[hit.instance], distance))
+                weight = mis_with_mirrors(weight,
+                                          light_pdf * mirror_density_at(mirrors->paths[path].density, 1.0f / distance));
         }
         if (kSpots) weight *= shape_of(world, in.material, ng, m.c0, wo);
         add_radiance(radiance, path, throughput * material.emission * weight);
@@ -542,6 +592,22 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     // Where a path is on the other side of the surface.
     const Vec3 origin_behind = offset_origin(position, -normals.geometric);
     const u32 medium_behind = material.transmission > 0.0f ? (normals.front ? in.material : kNoMedium) : medium;
+    bool receiver = false;
+    if (kMirrors && medium == kNoMedium && stage.depth + 1 < frame.max_bounces && mirror_receiver(material)) {
+        receiver = true;
+        out.searches = path_random(frame, wave, path, kDimMirror + stage.depth * kDimsPerMirror + kDimMirrorChance).x < kMirrorChance;
+        out.mirror.origin = origin;
+        out.mirror.geometric = normals.geometric;
+        out.mirror.shading = normals.shading;
+        out.mirror.wo = wo;
+        out.mirror.throughput = throughput;
+        out.mirror.base_color = material.base_color;
+        out.mirror.roughness = material.roughness;
+        out.mirror.metallic = material.metallic;
+        out.mirror.clearcoat_roughness = material.clearcoat_roughness;
+        out.mirror.material = in.material;
+        out.mirror.path_id = path;
+    }
 
     // Next event estimation: the light, like everything else, is evaluated at this path's time.
     if (kSkyLit || frame.light_count > 0) {
@@ -582,16 +648,30 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
             const Vec3 emission =
                 kSkyLit && choice.source != kFromLamps ? beyond.radiance : light_emission(world, light, -wi);
             Vec3 contribution;
+            // Density of a light sample by way of this mirror over that of the scattered ray and this sample.
+            float odds = 0.0f;
+            if (kMirrors && mirror > 0.0f && !behind) {
+                const bool lamp = !kSkyLit || choice.source == kFromLamps;
+                if (lamp ? small_lamp(mirrors->instances[light.item.instance], distance)
+                         : choice.source == kFromSun && mirrors->lights.sun_share > 0.0f)
+                    odds = mirrors->lights.ratio / last_pdf *
+                           mirror_density_at(mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror),
+                                             lamp ? 1.0f / distance : 0.0f);
+            }
             if (kWholeSurface) {
                 const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
-                contribution = throughput * e.value * emission * (mis_power(light_pdf, e.pdf) / light_pdf);
+                float weight = mis_power(light_pdf, e.pdf);
+                if (kMirrors) weight = mis_with_mirrors(weight, odds);
+                contribution = throughput * e.value * emission * (weight / light_pdf);
             } else {
                 BrdfEval e = eval_brdf(material, wo_local, wi_local);
                 if (kGlass) {
                     e.f = e.f * (1.0f - material.transmission);
                     e.pdf *= 1.0f - material.transmission;
                 }
-                const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
+                float share = mis_power(light_pdf, e.pdf);
+                if (kMirrors) share = mis_with_mirrors(share, odds);
+                const float weight = share * wi_local.z / light_pdf;
                 contribution = throughput * e.f * emission * weight;
             }
             const u32 through = behind ? medium_behind : medium;
@@ -612,11 +692,17 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     Sample2 lobe = path_random(frame, wave, path, dim + kDimLobeAndRoulette);
     Vec3 wi, next_origin = origin;
     float pdf, way = kNoStraightWay;
+    MirrorPath mirrored;
+    mirrored.density = vec3(0.0f);
+    mirrored.receiver = receiver ? 1 : 0;
+    float mirror_pdf = 0.0f;  // chance of this scattering, if light samples may have come by it
     if (kGlass && lobe.x < material.transmission && !(kRoughGlass && rough_glass(material))) {
         const GlassSample s =
             sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
         wi = s.wi;
         pdf = kDeltaPdf;
+        if (kMirrors && mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi))
+            mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
         if (s.refracted) {
             throughput = throughput * material.base_color;
             next_origin = origin_behind;
@@ -624,6 +710,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
             if (kPanes && straight[path] >= 0.0f && is_pane(material)) {
                 pdf = bsdf_pdf[path];
                 way = straight[path] + hit.distance;
+                if (kMirrors) mirrored.density = mirrors->paths[path].density;
             }
         }
     } else if (kWholeSurface) {
@@ -636,6 +723,8 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         if (behind ? height >= 0.0f : height <= 0.0f) return out;
         throughput = throughput * s.weight;
         pdf = s.pdf;
+        if (mirror > 0.0f && !behind) mirror_pdf = pdf;
+        if (behind) mirrored.receiver = 0;
         if (behind) next_origin = origin_behind;
         if (behind && kGlass) media[path] = medium_behind;
         if ((behind ? medium_behind : medium) == kNoMedium) way = 0.0f;
@@ -647,12 +736,19 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         if (dot(normals.geometric, wi) <= 0.0f) return out;
         throughput = throughput * s.weight;
         pdf = kGlass ? s.pdf * (1.0f - material.transmission) : s.pdf;
+        if (mirror > 0.0f) mirror_pdf = pdf;
         if (medium == kNoMedium) way = 0.0f;
     }
     const float survival = roulette_survival(throughput, stage.depth);
     if (is_black(throughput) || lobe.y >= survival) return out;
     throughputs[path] = throughput / survival;
     bsdf_pdf[path] = pdf;
+    if (kMirrors) {
+        if (mirror_pdf > 0.0f)
+            mirrored.density = mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror) *
+                               (mirrors->lights.ratio / (last_pdf * mirror_pdf));
+        mirrors->paths[path] = mirrored;
+    }
     if (kTextures) {
         if (!(way > 0.0f)) cone.spread += frame.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
         cones[path] = cone;
@@ -690,22 +786,30 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
                   constant SkyLights& sky [[buffer(kBufSky)]],
                   device const SkyTexel* sky_table [[buffer(kBufSkyTable)]],
+                  constant GpuMirrors& mirrors [[buffer(kBufMirrors), function_constant(kMirrors)]],
                   threadgroup atomic_uint* group_totals [[threadgroup(0)]],
                   threadgroup u32* group_bases [[threadgroup(1)]],
                   u32 lane [[thread_index_in_threadgroup]],
                   u32 i [[thread_position_in_grid]]) {
     Scattering s;
-    s.continues = s.lit = false;
+    s.continues = s.lit = s.searches = false;
+    constant GpuMirrors* mirrors_or_null = nullptr;
+    if (kMirrors) mirrors_or_null = &mirrors;
     // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
         s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, cones,
                     aov, fog,
-                    {instances, materials, lights, textures, profiles}, {sky, sky_table});
+                    {instances, materials, lights, textures, profiles}, {sky, sky_table}, mirrors_or_null);
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
     if (s.continues) next_rays[ray] = s.ray;
     const u32 shadow = append({&group_totals[1], &group_bases[1], lane}, &queues[2], s.lit ? 1u : 0u);
     if (s.lit) shadows[shadow] = s.shadow;
+    if (kMirrors) {
+        const u32 job = append({&group_totals[2], &group_bases[2], lane},
+                               &queues[kMirrorCount], s.searches ? 1u : 0u);
+        if (s.searches) mirrors.jobs[job] = s.mirror;
+    }
 }
 
 // A path has at most one shadow ray per bounce, so radiance[path_id] has a single writer.

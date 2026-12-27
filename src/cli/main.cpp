@@ -105,6 +105,9 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --export-scene-json <file>   scene, materials and the whole camera track; renders nothing
                                unless an image or diagnostics output is also requested
   --diagnostics-json <file>    machine-readable statistics
+  --manifold-nee <on|off>      pt mode: light samples by way of glossy surfaces, for small lamps and
+                               the sun. Slower, but without the bright dots that caustics leave;
+                               the mean stays the same. Default: off
   --texture-filter <on|off>    pt mode: look textures up over what a ray stands for, default: on.
                                off is for unfiltered references with many samples
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
@@ -134,7 +137,7 @@ struct Options {
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise, texture_filter;
+    std::optional<bool> restir, denoise, texture_filter, manifold_nee;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
@@ -290,6 +293,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--handheld") o.handheld = parse_number(flag, value);
         else if (flag == "--shutter-angle") o.shutter_angle = parse_non_negative(flag, value);
         else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
+        else if (flag == "--manifold-nee") o.manifold_nee = parse_switch(flag, value);
         else if (flag == "--texture-filter") o.texture_filter = parse_switch(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
@@ -335,6 +339,8 @@ Options parse(int argc, char** argv) {
     if (o.denoise_none && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--denoise none is for --mode pt; the fast mode takes on or off"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
+    if (o.manifold_nee && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--manifold-nee needs --mode pt"};
+    o.config.manifold_nee = o.manifold_nee.value_or(false);
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--texture-filter needs --mode pt"};
     o.config.texture_filter = o.texture_filter.value_or(true);

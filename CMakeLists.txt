@@ -75,9 +75,12 @@ embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   include/sora/shared/restir.h
   include/sora/shared/lights.h
   include/sora/shared/shutter.h
+  include/sora/shared/manifold.h
+  src/hal/metal/manifold_types.h
   src/hal/metal/gpu_common.metal
   src/hal/metal/textures.metal
-  src/hal/metal/wavefront.metal)
+  src/hal/metal/wavefront.metal
+  src/hal/metal/manifold.metal)
 set(fast_sources ${shared_headers}
   src/hal/metal/gpu_common.metal
   include/sora/shared/restir.h
@@ -99,6 +102,7 @@ endif()
 add_library(sora STATIC
   src/core/scene.cpp
   src/core/lighting.cpp
+  src/core/manifold.cpp
   src/core/texture.cpp
   src/core/baked_texture.cpp
   src/core/bevel.cpp

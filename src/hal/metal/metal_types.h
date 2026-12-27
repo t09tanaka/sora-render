@@ -44,9 +44,11 @@ struct QueueState {
     u32 ray_groups[3];
     u32 shadow_groups[3];
     u32 medium_groups[3];  // of the rays again, for medium()
+    u32 mirror_count;  // jobs of trace_mirrors(), all of the current bounce
+    u32 mirror_groups[3];
     u32 pad[3];
 };
-static_assert(sizeof(QueueState) == 64, "QueueState layout");
+static_assert(sizeof(QueueState) == 80, "QueueState layout");
 
 struct WaveStats {
     u32 path_rays, shadow_rays;

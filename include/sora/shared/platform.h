@@ -79,6 +79,14 @@ SORA_CONSTANT float kPi = 3.14159265358979323846f;
 SORA_CONSTANT float kInvPi = 0.31830988618379067154f;
 
 SORA_HD float f_sqrt(float x) { return SORA_MATH(sqrt)(x); }
+// These two may be wrong in the last few bits and differ between targets, for much less time.
+#if defined(__METAL_VERSION__)
+SORA_HD float rough_inverse(float x) { return metal::fast::divide(1.0f, x); }
+SORA_HD float rough_inverse_sqrt(float x) { return metal::fast::rsqrt(x); }
+#else
+SORA_HD float rough_inverse(float x) { return 1.0f / x; }
+SORA_HD float rough_inverse_sqrt(float x) { return 1.0f / f_sqrt(x); }
+#endif
 SORA_HD float f_sin(float x) { return SORA_MATH(sin)(x); }
 SORA_HD float f_cos(float x) { return SORA_MATH(cos)(x); }
 SORA_HD float f_log(float x) { return SORA_MATH(log)(x); }

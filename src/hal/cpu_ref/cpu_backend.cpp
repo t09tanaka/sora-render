@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "core/baked_texture.hpp"
+#include "core/manifold.hpp"
 #include "hal/cpu_ref/bvh.hpp"
 #include "hal/cpu_ref/parallel.hpp"
 #include "hal/render_backend.hpp"
@@ -123,6 +124,8 @@ public:
         }
         sky_ = scene::build_sky_lights(state, list, sky_table_);
         profiles_ = scene::build_emission_profiles(state);
+        mirrors_ = {};
+        mirrors_built_ = false;
         instances_ = std::move(list.instances);
         lights_ = std::move(list.lights);
 
@@ -151,6 +154,11 @@ public:
         frame_ = make_frame_params(config, *state_, static_cast<std::uint32_t>(lights_.size()));
         camera_motion_ = scene::camera_motion(state_->camera);
         features_ = scene::features(*state_);
+        if (config.manifold_nee && !mirrors_built_) {
+            mirrors_ = scene::build_mirrors(*state_, scene::build_draw_list(*state_), sky_);
+            mirrors_built_ = true;
+        }
+        if (config.manifold_nee && mirrors_.lights.node_count > 0) features_ |= kFeatureMirrors;
         fog_ = state_->fog;
         out.stats = {};
         out.stats.stage_ms.emplace();
@@ -230,6 +238,8 @@ private:
         rays_[0].items.resize(capacity);
         rays_[1].items.resize(capacity);
         shadows_.items.resize(capacity);
+        mirror_paths_.resize(has(kFeatureMirrors) ? capacity : 0);
+        mirror_jobs_.items.resize(has(kFeatureMirrors) ? capacity : 0);
     }
 
     void run_wave(const WaveParams& w, RenderOutput& out) {
@@ -249,16 +259,21 @@ private:
             if (count == 0) break;
             next.count = 0;
             shadows_.count = 0;
+            mirror_jobs_.count = 0;
             out.stats.path_rays += count;
             timed(ms.trace, count, [&](std::uint32_t i) { trace(w, depth, in.items[i], hits_[i]); });
             if (has(kFeatureFog)) {
-                medium_shadow_rays_ = 0;
+                extra_shadow_rays_ = 0;
                 timed(ms.medium, count, [&](std::uint32_t i) { medium(w, depth, in.items[i], hits_[i]); });
-                out.stats.shadow_rays += medium_shadow_rays_;
+                out.stats.shadow_rays += extra_shadow_rays_;
             }
             timed(ms.shade, count, [&](std::uint32_t i) { shade(w, depth, in.items[i], hits_[i], next); });
             out.stats.shadow_rays += shadows_.count;
             timed(ms.shadow, shadows_.count, [&](std::uint32_t i) { shadow(w, depth, shadows_.items[i]); });
+            if (mirror_jobs_.count == 0) continue;
+            extra_shadow_rays_ = 0;
+            timed(ms.shadow, mirror_jobs_.count, [&](std::uint32_t i) { mirror(w, depth, mirror_jobs_.items[i]); });
+            out.stats.shadow_rays += extra_shadow_rays_;
         }
         timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate(w, i, out.linear); });
         if (!aov_.empty()) timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate_aov(w, i); });
@@ -281,6 +296,7 @@ private:
         bsdf_pdf_[path] = 0.0f;
         medium_[path] = kNoMedium;
         straight_[path] = kNoStraightWay;
+        if (has(kFeatureMirrors)) mirror_paths_[path] = {vec3(0.0f), 0u};
         CameraBasis camera = frame_.camera;
         Lens lens = frame_.lens;
         if (has(kFeatureCameraMotion)) {
@@ -476,7 +492,8 @@ private:
     }
 
     // What a ray sees that leaves the scene. Scattered ones share the map and the sun with the light samples.
-    Vec3 sky_radiance(Vec3 d, bool scattered, float pdf) const {
+    // `mirrored`: see MirrorPath, for the sun.
+    Vec3 sky_radiance(Vec3 d, bool scattered, float pdf, float mirrored) const {
         Vec3 sum = frame_.environment;
         if (has(kFeatureEnvironmentMap)) {
             const Vec2 uv = equirect_uv(d);
@@ -487,8 +504,12 @@ private:
             }
             sum = sum + sample_texture(frame_.environment_tex, uv, true).color * weight;
         }
-        if (has(kFeatureSun) && in_sun(sky_, d))
-            sum = sum + sky_.sun_radiance * (scattered ? mis_power(pdf, sky_.sun_share * sun_pdf(sky_)) : 1.0f);
+        if (has(kFeatureSun) && in_sun(sky_, d)) {
+            const float light_pdf = sky_.sun_share * sun_pdf(sky_);
+            float weight = scattered ? mis_power(pdf, light_pdf) : 1.0f;
+            if (has(kFeatureMirrors) && mirrors_.lights.sun_share > 0.0f) weight = mis_with_mirrors(weight, light_pdf * mirrored);
+            sum = sum + sky_.sun_radiance * weight;
+        }
         return sum;
     }
 
@@ -529,7 +550,7 @@ private:
             const FogSun s = sample_fog_sun(fog_, sky_, ray.origin, ray.direction, end, opacity,
                                             (static_cast<float>(k) + along) / static_cast<float>(count), rotate_r2(disc, k));
             if (is_black(s.radiance)) continue;
-            medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
+            extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
             sum = sum + s.radiance * visibility(s.point, s.direction, 1e30f, time_[path],
                                                 ray_name(w, path, fog_segment(depth, 1 + k)));
         }
@@ -574,7 +595,7 @@ private:
             distance = length_;
         }
         if (!(target > 0.0f)) return vec3(0.0f);
-        medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
+        extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
         return value * contribution_weight(s.sum, target) *
                visibility(place, way, distance, t, ray_name(w, path, fog_segment(depth, 0)));
     }
@@ -591,7 +612,10 @@ private:
         Vec3 throughput = throughput_[path];
         if (hit.instance == kNoHit) {
             if (depth == 0 && !aov_.empty()) aov_[path] = no_aov();
-            radiance_[path] = radiance_[path] + throughput * sky_radiance(ray.direction, depth > 0, bsdf_pdf_[path]);
+            const float mirrored =
+                has(kFeatureMirrors) && depth > 0 ? mirror_density_at(mirror_paths_[path].density, 0.0f) : 0.0f;
+            radiance_[path] =
+                radiance_[path] + throughput * sky_radiance(ray.direction, depth > 0, bsdf_pdf_[path], mirrored);
             return;
         }
         if (has(kFeatureGlass) && medium_[path] != kNoMedium)
@@ -635,6 +659,15 @@ private:
         if (depth == 0 && !aov_.empty()) aov_[path] = surface_aov(material, normals.shading);
 
         const bool sky_lit = has(kFeatureEnvironmentMap | kFeatureSun);
+        // Is this the mirror on a way that the surface before may have found by a light sample? Then what `width` is.
+        float mirror = 0.0f;
+        CurvedTriangle curved{};
+        const float last_pdf = bsdf_pdf_[path];
+        if (has(kFeatureMirrors) && mirror_paths_[path].receiver != 0 && normals.front) {
+            mirror = mirrors_.instances[hit.instance].width;
+            if (mirror != 0.0f) curved = curved_triangle(mesh, hit.primitive, tri, m);
+            if (mirror != 0.0f && !usable_mirror(curved)) mirror = 0.0f;
+        }
         if (normals.front && in.first_light != kNoLight) {
             float weight = 1.0f;
             if (depth > 0) {
@@ -643,6 +676,9 @@ private:
                 float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
                 if (sky_lit) light_pdf *= sky_.lamp_share;
                 weight = mis_power(bsdf_pdf_[path], light_pdf);
+                if (has(kFeatureMirrors) && small_lamp(mirrors_.instances[hit.instance], distance))
+                    weight = mis_with_mirrors(weight,
+                                              light_pdf * mirror_density_at(mirror_paths_[path].density, 1.0f / distance));
             }
             if (has(kFeatureSpots)) weight *= emission_shape(profiles_[in.material], ng, m.c0, wo);
             radiance_[path] = radiance_[path] + throughput * material.emission * weight;
@@ -661,6 +697,11 @@ private:
         const std::uint32_t medium = medium_[path];
         const std::uint32_t medium_behind =
             material.transmission > 0.0f ? (normals.front ? in.material : kNoMedium) : medium;
+        const bool receiver =
+            has(kFeatureMirrors) && medium == kNoMedium && depth + 1 < frame_.max_bounces && mirror_receiver(material);
+        if (receiver && random(w, path, kDimMirror + depth * kDimsPerMirror + kDimMirrorChance).x < kMirrorChance)
+            mirror_jobs_.push({origin, normals.geometric, normals.shading, wo, throughput, material.base_color,
+                               material.roughness, material.metallic, material.clearcoat_roughness, in.material, path});
 
         if (frame_.light_count > 0 || sky_lit) {
             const Sample2 u = random(w, path, dim + kDimLight);
@@ -694,16 +735,25 @@ private:
             if (light_pdf > 0.0f && side * wi_local.z > 0.0f && side * dot(normals.geometric, wi) > 0.0f) {
                 const Vec3 emission = choice.source == kFromLamps ? light_emission(light, -wi) : sky.radiance;
                 Vec3 contribution;
+                // Density of a light sample by way of this mirror over that of the scattered ray and this sample.
+                float odds = 0.0f;
+                if (mirror > 0.0f && !behind && choice.source != kFromMap &&
+                    (choice.source == kFromSun ? mirrors_.lights.sun_share > 0.0f
+                                               : small_lamp(mirrors_.instances[light.item.instance], distance)))
+                    odds = mirrors_.lights.ratio / last_pdf *
+                           mirror_density_at(mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror),
+                                             choice.source == kFromSun ? 0.0f : 1.0f / distance);
                 if (whole_surface) {
                     const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
-                    contribution = throughput * e.value * emission * (mis_power(light_pdf, e.pdf) / light_pdf);
+                    const float weight = mis_with_mirrors(mis_power(light_pdf, e.pdf), odds);
+                    contribution = throughput * e.value * emission * (weight / light_pdf);
                 } else {
                     BrdfEval e = eval_brdf(material, wo_local, wi_local);
                     if (has(kFeatureGlass)) {
                         e.f = e.f * (1.0f - material.transmission);
                         e.pdf *= 1.0f - material.transmission;
                     }
-                    const float weight = mis_power(light_pdf, e.pdf) * wi_local.z / light_pdf;
+                    const float weight = mis_with_mirrors(mis_power(light_pdf, e.pdf), odds) * wi_local.z / light_pdf;
                     contribution = throughput * e.f * emission * weight;
                 }
                 const std::uint32_t through = behind ? medium_behind : medium;
@@ -727,11 +777,15 @@ private:
         Sample2 lobe = random(w, path, dim + kDimLobeAndRoulette);
         Vec3 wi, next_origin = origin;
         float pdf, way = kNoStraightWay;
+        MirrorPath mirrored{vec3(0.0f), receiver ? 1u : 0u};
+        float mirror_pdf = 0.0f;  // chance of this scattering, if light samples may have come by it
         if (has(kFeatureGlass) && lobe.x < material.transmission && !rough_glass(material)) {
             const GlassSample s =
                 sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
             wi = s.wi;
             pdf = kDeltaPdf;
+            if (mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi))
+                mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
             if (s.refracted) {
                 throughput = throughput * material.base_color;
                 next_origin = origin_behind;
@@ -739,6 +793,7 @@ private:
                 if (straight_[path] >= 0.0f && is_pane(material)) {
                     pdf = bsdf_pdf_[path];
                     way = straight_[path] + hit.distance;
+                    if (has(kFeatureMirrors)) mirrored.density = mirror_paths_[path].density;
                 }
             }
         } else if (whole_surface) {
@@ -750,7 +805,9 @@ private:
             if (behind ? height >= 0.0f : height <= 0.0f) return;
             throughput = throughput * s.weight;
             pdf = s.pdf;
+            if (mirror > 0.0f && !behind) mirror_pdf = pdf;
             if (behind) {
+                mirrored.receiver = 0u;
                 next_origin = origin_behind;
                 medium_[path] = medium_behind;
             }
@@ -763,12 +820,19 @@ private:
             if (dot(normals.geometric, wi) <= 0.0f) return;
             throughput = throughput * s.weight;
             pdf = has(kFeatureGlass) ? s.pdf * (1.0f - material.transmission) : s.pdf;
+            if (mirror > 0.0f) mirror_pdf = pdf;
             if (medium == kNoMedium) way = 0.0f;
         }
         const float survival = roulette_survival(throughput, depth);
         if (is_black(throughput) || lobe.y >= survival) return;
         throughput_[path] = throughput / survival;
         bsdf_pdf_[path] = pdf;
+        if (has(kFeatureMirrors)) {
+            if (mirror_pdf > 0.0f)
+                mirrored.density = mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror) *
+                                   (mirrors_.lights.ratio / (last_pdf * mirror_pdf));
+            mirror_paths_[path] = mirrored;
+        }
         straight_[path] = way;
         if (!(way > 0.0f)) cone.spread += frame_.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
         cones_[path] = cone;
@@ -780,6 +844,143 @@ private:
         const RayName name = ray_name(w, s.path_id, light_segment(depth));
         radiance_[s.path_id] =
             radiance_[s.path_id] + s.radiance * visibility(s.origin, s.direction, s.t_max, s.shutter_t, name);
+    }
+
+    static CurvedTriangle curved_triangle(const CpuMesh& mesh, std::uint32_t primitive, const Triangle& t, const Affine& m) {
+        if (mesh.normals.empty())
+            return {t.v0, t.v1 - t.v0, t.v2 - t.v0, cross(t.v1 - t.v0, t.v2 - t.v0), vec3(0.0f), vec3(0.0f)};
+        const Vec3 n0 = transform_normal(m, mesh.normals[mesh.indices[primitive * 3]]);
+        return {t.v0, t.v1 - t.v0, t.v2 - t.v0, n0, transform_normal(m, mesh.normals[mesh.indices[primitive * 3 + 1]]) - n0,
+                transform_normal(m, mesh.normals[mesh.indices[primitive * 3 + 2]]) - n0};
+    }
+
+    // Density and value of what a surface scatters.
+    ScatterEval scattering(const Material& m, Vec3 wo, Vec3 wi) const {
+        if (has(kFeatureLayers | kFeatureRoughGlass)) return eval_surface(m, wo, wi, 1.0f / m.ior);
+        const BrdfEval e = eval_brdf(m, wo, wi);
+        return {e.f * wi.z, e.pdf};
+    }
+
+    // One light sample of a rough surface by way of all mirrors: every point of them that reflects the light towards the
+    // surface counts, and one is traced, chosen by the light that it would bring if nothing were in the way.
+    void mirror(const WaveParams& w, std::uint32_t depth, const MirrorJob& job) {
+        const std::uint32_t path = job.path_id, dim = kDimMirror + depth * kDimsPerMirror;
+        const Sample2 choice = random(w, path, dim + kDimMirrorChoice), u = random(w, path, dim + kDimMirrorLight);
+        const Sample2 slope = sample_mirror_slope(random(w, path, dim + kDimMirrorSlope));
+        const float t = time_[path];
+        const bool from_lamp = choice.x < mirrors_.lights.lamp_share;
+        LightPoint light{};
+        MirrorQuery query{job.origin, vec3(0.0f), !from_lamp};
+        if (from_lamp) {
+            light = sample_light(u, t);
+            query.light = light.position;
+            if (!(mirrors_.instances[light.item.instance].lamp_radius2 > 0.0f)) return;
+        } else {
+            query.light = sample_sun(sky_, u);
+        }
+        const float sky_share = has(kFeatureEnvironmentMap | kFeatureSun) ? (from_lamp ? sky_.lamp_share : sky_.sun_share) : 1.0f;
+        Material receiver = materials_[job.material];
+        receiver.base_color = job.base_color;
+        receiver.roughness = job.roughness;
+        receiver.metallic = job.metallic;
+        receiver.clearcoat_roughness = job.clearcoat_roughness;
+        const Frame frame = make_frame(job.shading);
+        const Vec3 wo = to_local(frame, job.wo);
+        const float length_ = f_sqrt(slope.x * slope.x + slope.y * slope.y);
+
+        Selection s = begin_selection(choice.y);
+        Vec3 value = vec3(0.0f), place = vec3(0.0f);
+        float target = 0.0f;
+        for (std::uint32_t i = 0; i < mirrors_.lights.node_count;) {
+            const MirrorNode& node = mirrors_.nodes[i];
+            if (!may_reflect(node, query, job.geometric, length_)) {
+                i = node.skip;
+                continue;
+            }
+            ++i;
+            for (std::uint32_t k = node.first; k < node.first + node.count; ++k) {
+                const MirrorTriangle& triangle = mirrors_.triangles[k];
+                if (!faces_light(triangle.shape, query, job.geometric)) continue;
+                const float width = f_max(triangle.width, 0.0f);
+                const MirrorPatch bent = mirror_patch(triangle.shape, slope.x * width, slope.y * width);
+                for (std::uint32_t part = 1; part != 0;) {
+                    MirrorSolution x = next_mirror(bent, query, part);
+                    part = x.node;
+                    if (x.found) x = settle_mirror(bent, query, x);
+                    if (!x.found) continue;
+                    const Vec3 v = mirrored_light(job, receiver, frame, wo, triangle, x, query, light, sky_share);
+                    const float weight = luminance(v);
+                    if (!(weight > 0.0f) || is_inf_bits(weight)) continue;
+                    s = select(s, weight);
+                    if (!s.taken) continue;
+                    value = v;
+                    target = weight;
+                    const CurvedTriangle& c = triangle.shape;
+                    place = offset_origin(c.v0 + c.e1 * x.b1 + c.e2 * x.b2, normalize(cross(c.e1, c.e2)));
+                }
+            }
+        }
+        if (!(target > 0.0f)) return;
+        // Both parts of the way count as one ray, and no pane may be on the first.
+        const RayName name = ray_name(w, path, mirror_segment(depth));
+        const Vec3 way = place - job.origin;
+        const float distance = length(way);
+        extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
+        if (closest(job.origin, way / distance, distance, t, true, name).instance != kNoHit) return;
+        extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
+        Vec3 on = query.light;
+        float end = 1e30f;
+        if (from_lamp) {
+            on = light.position - place;
+            end = length(on);
+            on = on / end;
+        }
+        radiance_[path] =
+            radiance_[path] + value * contribution_weight(s.sum, target) * visibility(place, on, end, t, name);
+    }
+
+    // What a solution brings if nothing is in the way.
+    Vec3 mirrored_light(const MirrorJob& job, const Material& receiver, const Frame& frame, Vec3 wo,
+                        const MirrorTriangle& triangle, const MirrorSolution& x, const MirrorQuery& query,
+                        const LightPoint& light, float share) const {
+        const CurvedTriangle& c = triangle.shape;
+        const Vec3 point = c.v0 + c.e1 * x.b1 + c.e2 * x.b2;
+        Vec3 way = point - job.origin, on = query.light;
+        const float near_end = length(way);
+        way = way / near_end;
+        const Vec3 wi = to_local(frame, way);
+        if (!(wi.z > 0.0f && dot(job.geometric, way) > 0.0f)) return vec3(0.0f);
+        float far_end = 1e30f, light_pdf = share * sun_pdf(sky_);
+        if (!query.far) {
+            on = query.light - point;
+            far_end = length(on);
+            on = on / far_end;
+            if (!small_lamp(mirrors_.instances[light.item.instance], far_end)) return vec3(0.0f);
+            light_pdf = share * area_to_solid_angle(light.item.pick_pdf * 2.0f / light.double_area, far_end * far_end,
+                                                    -dot(light.normal, on));
+            if (!(light_pdf > 0.0f)) return vec3(0.0f);
+        }
+        const ScatterEval first = scattering(receiver, wo, wi);
+        const float density = mirror_density_at(mirror_density(c, x.b1, x.b2, job.origin, on, triangle.width),
+                                                query.far ? 0.0f : 1.0f / far_end);
+        if (!(first.pdf > 0.0f && density > 0.0f)) return vec3(0.0f);
+        const Material& m = materials_[instances_[triangle.instance].material];
+        const Vec3 n = normalize(c.n0 + c.n1 * x.b1 + c.n2 * x.b2);
+        const float odds = mirrors_.lights.ratio * light_pdf * density / first.pdf;
+        ScatterEval second;
+        if (triangle.width < 0.0f) {
+            second.pdf = m.transmission * fresnel_refraction(f_min(-dot(n, way), 1.0f), 1.0f / m.ior).reflectance;
+            second.value = vec3(second.pdf);
+            light_pdf = 0.0f;
+        } else {
+            const Frame f = make_frame(n);
+            second = scattering(m, to_local(f, -way), to_local(f, on));
+        }
+        Vec3 v = job.throughput * first.value * second.value * mirror_weight(odds, first.pdf, light_pdf, second.pdf) *
+                 (query.far ? sky_.sun_radiance : light_emission(light, -on));
+        if (has(kFeatureFog))
+            v = v * (fog_transmittance(fog_, job.origin, way, near_end) * fog_transmittance(fog_, point, on, far_end));
+        return v;
     }
 
     void accumulate(const WaveParams& w, std::uint32_t local_pixel, PixelArray<Vec3>& film) {
@@ -823,6 +1024,8 @@ private:
     std::shared_ptr<const scene::TextureDesc> sky_source_;  // of the table
     scene::SkyTable sky_table_;
     std::vector<EmissionProfile> profiles_;  // by material
+    scene::MirrorScene mirrors_;             // built once it is asked for
+    bool mirrors_built_ = false;
     Bvh tlas_;
 
     FrameParams frame_{};
@@ -834,12 +1037,14 @@ private:
     std::vector<float> bsdf_pdf_;
     std::vector<std::uint32_t> medium_;  // the glass a path is in, by its material, or kNoMedium
     std::vector<float> straight_;        // how far a path has gone straight on through panes, see layers.h
-    std::atomic<std::uint32_t> medium_shadow_rays_{0};
+    std::atomic<std::uint32_t> extra_shadow_rays_{0};
     std::vector<RayCone> cones_;
     std::vector<HitItem> hits_;
     std::vector<SurfaceAov> aov_, aov_film_;  // by path and by pixel; empty unless asked for
     Queue<RayItem> rays_[2];
     Queue<ShadowRayItem> shadows_;
+    std::vector<MirrorPath> mirror_paths_;  // these two only with kFeatureMirrors
+    Queue<MirrorJob> mirror_jobs_;
     std::atomic<std::uint64_t> nan_count_{0}, inf_count_{0}, time_mismatch_{0};
 };
 

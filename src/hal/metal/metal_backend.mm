@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "core/manifold.hpp"
+#include "hal/metal/manifold_types.h"
 #include "hal/metal/metal_context.hpp"
 #include "hal/metal/metal_fast.hpp"
 #include "hal/metal/metal_present.hpp"
@@ -23,6 +25,7 @@ enum Stage { kRaygen, kTrace, kMedium, kShade, kShadow, kAccumulate, kPresent, k
 
 struct Pipelines {
     id<MTLComputePipelineState> raygen, prepare, intersect, medium, shade, shadow, accumulate;
+    id<MTLComputePipelineState> prepare_mirrors, trace_mirrors;  // nil without kFeatureMirrors
     id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
 };
 
@@ -44,7 +47,10 @@ public:
 
     UploadStats upload_snapshot(const scene::Snapshot& snapshot) override {
         @autoreleasepool {
-            return scene_.upload(snapshot);
+            const bool same = scene::only_view_changed(scene_.state(), snapshot);
+            const UploadStats stats = scene_.upload(snapshot);
+            if (!same) forget_mirrors();
+            return stats;
         }
     }
 
@@ -53,7 +59,11 @@ public:
     void prepare(const RenderConfig& config) override {
         @autoreleasepool {
             presenter_.prepare();
-            const std::uint32_t features = scene_.state() ? scene::features(*scene_.state()) : 0;
+            std::uint32_t features = scene_.state() ? scene::features(*scene_.state()) : 0;
+            if (config.manifold_nee && scene_.state()) {
+                sync_mirrors();
+                if (mirrors_.lights.node_count > 0) features |= kFeatureMirrors;
+            }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
             else pipelines_ = compile(scene_.moving(), features, config.aov);
         }
@@ -67,7 +77,13 @@ public:
             sum.budget = context_.memory_budget();
             scene_.estimate(state, demand.deforming_meshes, sum);
             sum.framebuffers = Presenter::estimate(config, demand.images);
-            const std::uint32_t features = scene::features(state);
+            std::uint32_t features = scene::features(state);
+            if (config.manifold_nee) {
+                const scene::DrawList list = scene::build_draw_list(state);
+                const scene::MirrorCounts counts = scene::count_mirrors(state, list);
+                if (counts.triangles > 0) features |= kFeatureMirrors;
+                sum.geometry += mirror_bytes(counts.nodes, counts.triangles, list.instances.size());
+            }
             if (config.mode == RenderMode::kFast) {
                 sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures);
                 return sum;
@@ -138,8 +154,10 @@ private:
         [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
         [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
+        const bool mirrors = (features & kFeatureMirrors) != 0;
         p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), (features & kFeatureFog) ? make(@"medium") : nil,
-             make(@"shade"),  make(@"shadow"),  make(@"accumulate"), aov ? make(@"accumulate_aov") : nil};
+             make(@"shade"),  make(@"shadow"),  make(@"accumulate"), mirrors ? make(@"prepare_mirrors") : nil,
+             mirrors ? make(@"trace_mirrors") : nil, aov ? make(@"accumulate_aov") : nil};
         return p;
     }
 
@@ -154,6 +172,38 @@ private:
         return (features & kFeatureTextures) ? capacity : 1;
     }
 
+    static std::size_t mirror_paths(std::size_t capacity, std::uint32_t features) {
+        return (features & kFeatureMirrors) ? capacity : 0;
+    }
+
+    static std::uint64_t mirror_bytes(std::uint64_t nodes, std::uint64_t triangles, std::uint64_t instances) {
+        if (triangles == 0) return 0;
+        return MetalContext::buffer_size(nodes * sizeof(MirrorNode)) +
+               MetalContext::buffer_size(triangles * sizeof(MirrorTriangle)) +
+               MetalContext::buffer_size(instances * sizeof(MirrorInstance));
+    }
+    void forget_mirrors() {
+        mirrors_ = {};
+        mirror_nodes_ = mirror_triangles_ = mirror_instances_ = nil;
+        mirrors_built_ = false;
+    }
+    // Brings what the scene has of them to the GPU, once for every scene.
+    void sync_mirrors() {
+        if (mirrors_built_) return;
+        const scene::SceneState& state = *scene_.state();
+        const scene::DrawList list = scene::build_draw_list(state);
+        const scene::MirrorCounts counts = scene::count_mirrors(state, list);
+        context_.check_budget(mirror_bytes(counts.nodes, counts.triangles, list.instances.size()), "Metal mirrors");
+        const scene::MirrorScene built = scene::build_mirrors(state, list, scene_.sky);
+        if (built.lights.node_count > 0) {
+            mirror_nodes_ = context_.shared_buffer(built.nodes);
+            mirror_triangles_ = context_.shared_buffer(built.triangles);
+            mirror_instances_ = context_.shared_buffer(built.instances);
+        }
+        mirrors_.lights = built.lights;
+        mirrors_built_ = true;
+    }
+
     static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
 
     // All that allocate() makes but the films. Keep the two alike.
@@ -162,6 +212,8 @@ private:
         for (const std::uint64_t bytes : {sizeof(float), sizeof(Vec3), sizeof(Vec3), sizeof(float), sizeof(RayItem),
                                           sizeof(RayItem), sizeof(HitItem), sizeof(ShadowRayItem)})
             sum += MetalContext::buffer_size(capacity * bytes);
+        if (const std::uint64_t paths = mirror_paths(capacity, features))
+            sum += MetalContext::buffer_size(paths * sizeof(MirrorPath)) + MetalContext::buffer_size(paths * sizeof(MirrorJob));
         return sum + MetalContext::buffer_size(sizeof(QueueState)) +
                MetalContext::buffer_size(media(capacity, features) * sizeof(std::uint32_t)) +
                MetalContext::buffer_size(straight(capacity, features) * sizeof(float)) +
@@ -190,6 +242,15 @@ private:
         grow(straight_, straight(capacity_, features_) * sizeof(float));
         grow(cones_, cones(capacity_, features_) * sizeof(RayCone));
         grow(aov_, aov_entries(capacity_, aov_wanted_) * sizeof(SurfaceAov));
+        if (const std::size_t paths = mirror_paths(capacity_, features_)) {
+            grow(mirror_paths_, paths * sizeof(MirrorPath));
+            grow(mirror_jobs_, paths * sizeof(MirrorJob));
+            mirrors_.nodes = mirror_nodes_.gpuAddress;
+            mirrors_.triangles = mirror_triangles_.gpuAddress;
+            mirrors_.instances = mirror_instances_.gpuAddress;
+            mirrors_.paths = mirror_paths_.gpuAddress;
+            mirrors_.jobs = mirror_jobs_.gpuAddress;
+        }
         const std::size_t aov_bytes = aov_entries(pixels, aov_wanted_) * sizeof(SurfaceAov);
         if (!aov_film_ || aov_film_.length < aov_bytes)
             aov_film_ = context_.buffer(aov_bytes, MTLResourceStorageModeShared);  // the host reads it
@@ -211,8 +272,9 @@ private:
         allocate(waves.front().pixel_count * waves.front().sample_count, config.width * config.height);
         for (Batch& batch : batches_) batch.commands = nil;  // drops leftovers of a render() that threw
 
-        const std::size_t per_batch = profile_ ? 1 : kWavesPerBatch;
-        const std::size_t encoders = profile_ ? 3 + 4 * (std::size_t{config.max_bounces} + 1) : 2;
+        // Searches for mirrors take many times as long, and the system stops command buffers that keep others waiting.
+        const std::size_t per_batch = profile_ || (features_ & kFeatureMirrors) ? 1 : kWavesPerBatch;
+        const std::size_t encoders = profile_ ? 3 + 5 * (std::size_t{config.max_bounces} + 1) : 2;
         for (std::size_t first = 0; first < waves.size(); first += per_batch) {
             Batch& batch = batches_[first / per_batch % std::size(batches_)];
             finish(batch, stats);
@@ -279,7 +341,14 @@ private:
         [e setBuffer:scene_.sky_table offset:0 atIndex:kBufSkyTable];
         [e setBuffer:aov_ offset:0 atIndex:kBufAov];
         [e setBuffer:aov_film_ offset:0 atIndex:kBufAovFilm];
-        // Two counters each for the two queues that shade() fills; medium() has one, and 16 bytes for every thread.
+        if (features_ & kFeatureMirrors) {
+            [e setBytes:&mirrors_ length:sizeof mirrors_ atIndex:kBufMirrors];
+            const id<MTLResource> read[] = {mirror_nodes_, mirror_triangles_, mirror_instances_};
+            const id<MTLResource> written[] = {mirror_paths_, mirror_jobs_};
+            [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
+            [e useResources:written count:std::size(written) usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
+        // Two counters each for the up to three queues that shade() fills; medium() has one, and 16 bytes for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * 16 atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
@@ -318,6 +387,11 @@ private:
             if (p.medium)
                 dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, medium_groups), kMediumGroupSize);
             dispatch_queue(next_stage(batch, kShade), p.shade, offsetof(QueueState, ray_groups));
+            if (!p.trace_mirrors) continue;
+            e = next_stage(batch, kShadow);
+            dispatch(e, p.prepare_mirrors, 1);
+            barrier(e);
+            dispatch_queue(e, p.trace_mirrors, offsetof(QueueState, mirror_groups));
         }
         dispatch(next_stage(batch, kAccumulate), p.accumulate, wave.pixel_count);
         if (p.accumulate_aov) {  // of other buffers, so beside it
@@ -362,6 +436,11 @@ private:
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
     id<MTLBuffer> aov_, aov_film_;  // SurfaceAov by path and by pixel, one entry each unless asked for
+    id<MTLBuffer> mirror_paths_, mirror_jobs_;  // by path, nil until a scene needs them
+    // Of the scene.
+    id<MTLBuffer> mirror_nodes_, mirror_triangles_, mirror_instances_;
+    GpuMirrors mirrors_{};
+    bool mirrors_built_ = false;
     Batch batches_[2];
 
     // Of the frame being encoded.

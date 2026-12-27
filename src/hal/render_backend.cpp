@@ -35,6 +35,8 @@ void validate(const RenderConfig& c) {
     }
     if (c.aov && c.mode != RenderMode::kPathTrace)
         throw std::invalid_argument("albedo and normal images need the path tracing mode");
+    if (c.manifold_nee && c.mode != RenderMode::kPathTrace)
+        throw std::invalid_argument("light samples by way of mirrors need the path tracing mode");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
     if (c.max_wave_rays == 0 || c.max_wave_rays > kMaxWaveRays)
         throw std::invalid_argument("max_wave_rays must be in [1, 1048576]");
