@@ -64,6 +64,9 @@ std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const s
     const std::uint32_t missing = scene::features(state) & ~kFastFeatures;
     for (const auto& [bit, text] : kLeftOut)
         if (missing & bit) list.push_back({text.first, text.second});
+    if (scene::features(state) & kFeatureFog && scene::features(state) & kFeatureSun && state.fog.height_falloff > 0.0f &&
+        !is_black(state.fog.scatter_albedo))
+        list.push_back({"sun_in_fog", "fog dims the sun but does not scatter its light"});
     if (blur) list.push_back({"motion_blur", "every frame is an instant"});
     if (camera.distortion_k1 != 0.0f || camera.distortion_k2 != 0.0f)
         list.push_back({"lens_distortion", "straight lines stay straight"});

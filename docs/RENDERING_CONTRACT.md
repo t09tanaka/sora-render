@@ -325,8 +325,14 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   means no fog, down to the last bit of the image. Fog fills everything but the inside of glass.
 - Any segment of a path, shadow rays included, is dimmed by `T = exp(-integral of the extinction)`, in closed form.
 - The part `scatter_albedo` of what is lost is scattered, once. It comes
-  - from emitters, spots included but not the sun, by the Henyey-Greenstein phase function with the mean cosine `anisotropy_g` (positive: forward), and
-  - from `inscatter_radiance`, the same from all directions, which stands for all other light, such as the sky and light
-    scattered more than once.
+  - from emitters, spots included, and from the sun, by the Henyey-Greenstein phase function with the mean cosine
+    `anisotropy_g` (positive: forward), and
+  - from `inscatter_radiance`, the same from all directions, which stands for all other light, such as the sky, the
+    environment map included, and light scattered more than once.
+- The sun shines through all of the fog above, so it makes shafts of light only if `height_falloff` is above zero. The fast
+  mode dims the sun but does not scatter its light in fog.
+- Along a segment, one point of a lamp is tested for being hidden, chosen among several by the light that it would bring, and
+  the sun from up to four points. Later segments do so by chance, more often the more light they may bring; the light that
+  is found counts for more in turn, so none of this changes the mean of an image.
 - Scattering in the fog counts as an event of section 6, after which the path ends. Light that reaches the fog through
   glass is missing, unless the glass is a pane (3.8).

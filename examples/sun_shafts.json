@@ -1,0 +1,73 @@
+{
+  "camera": {
+    "position": [1.7, 1.55, 5.4],
+    "target": [-0.5, 1.6, -2],
+    "vfov_deg": 46
+  },
+  "environment_map": {
+    "sky": {"zenith": [0.1, 0.18, 0.4], "horizon": [0.7, 0.62, 0.55], "ground": [0.2, 0.17, 0.14], "sun_direction": [-1, 0.72, -0.5], "sun_glow": [1.6, 1.1, 0.6]},
+    "scale": 0.8
+  },
+  "sun": {
+    "direction": [-1, 0.72, -0.5],
+    "angular_diameter_deg": 0.53,
+    "radiance": [260000, 215000, 150000]
+  },
+  "fog": {
+    "density": 0.09,
+    "height_falloff": 0.3,
+    "scatter_albedo": [0.95, 0.93, 0.9],
+    "inscatter_radiance": [0.02, 0.02, 0.022],
+    "anisotropy_g": 0.45
+  },
+  "materials": {
+    "floor": {"base_color": [0.3, 0.2, 0.13], "roughness": 0.45},
+    "plaster": {"base_color": [0.5, 0.47, 0.42], "roughness": 0.95, "specular": 0.3},
+    "wood": {"base_color": [0.12, 0.07, 0.04], "roughness": 0.6},
+    "crate": {"base_color": [0.42, 0.27, 0.14], "roughness": 0.8},
+    "brass": {"base_color": [0.9, 0.65, 0.3], "roughness": 0.55, "metallic": 1}
+  },
+  "meshes": {
+    "box": {"primitive": "box"},
+    "ball": {"primitive": "sphere"}
+  },
+  "instances": [
+    {"mesh": "box", "material": "floor", "transform": {"translate": [0, -0.1, 0], "scale": [8.6, 0.2, 13]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [0, 4.1, 0], "scale": [8.6, 0.2, 13]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [4.15, 2, 0], "scale": [0.3, 4.4, 13]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [0, 2, -5.15], "scale": [8.6, 4.4, 0.3]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [0, 2, 6.35], "scale": [8.6, 4.4, 0.3]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 0.45, 0], "scale": [0.3, 1.1, 13]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 3.75, 0], "scale": [0.3, 0.7, 13]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 2.2, -5.3], "scale": [0.3, 2.6, 2.4]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 2.2, -2.1], "scale": [0.3, 2.6, 0.8]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 2.2, 0.3], "scale": [0.3, 2.6, 0.8]}},
+    {"mesh": "box", "material": "plaster", "transform": {"translate": [-4.15, 2.2, 4.4], "scale": [0.3, 2.6, 4.2]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -3.57], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -3.03], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 1.65, -3.3], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -3.3], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.8, -3.3], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -1.17], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -0.63], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 1.65, -0.9], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, -0.9], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.8, -0.9], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, 1.23], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, 1.77], "scale": [0.08, 2.5, 0.06]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 1.65, 1.5], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.2, 1.5], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "wood", "transform": {"translate": [-4.1, 2.8, 1.5], "scale": [0.08, 0.06, 1.6]}},
+    {"mesh": "box", "material": "crate", "transform": {"translate": [1.6, 0.5, -2.6], "rotate_deg": [0, 24, 0], "scale": 1.0}},
+    {"mesh": "box", "material": "crate", "transform": {"translate": [2.75, 0.4, -1.7], "rotate_deg": [0, -13, 0], "scale": 0.8}},
+    {"mesh": "box", "material": "crate", "transform": {"translate": [1.7, 1.32, -2.6], "rotate_deg": [0, 51, 0], "scale": 0.62}},
+    {"mesh": "ball", "material": "brass", "transform": {"translate": [0.1, 0.38, -1.2], "scale": 0.38}}
+  ],
+  "look": {
+    "tone_map": "film",
+    "film_stock": "vision_250d", "exposure_ev": 0.7,
+    "bloom": 0.1,
+    "halation": 0.08,
+    "vignette": 0.2
+  }
+}

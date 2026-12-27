@@ -504,13 +504,36 @@ private:
         if (depth >= frame_.max_bounces) return;
         const Vec3 scattered = throughput * fog_.scatter_albedo;
         radiance_[path] = radiance_[path] + scattered * fog_.inscatter_radiance * (1.0f - transmittance);
-        if (frame_.light_count == 0) return;
+        const bool lamps = frame_.light_count > 0, sun = has(kFeatureSun);
+        if (!lamps && !sun) return;
 
         const std::uint32_t dim = kDimMedium + depth * kDimsPerSegment;
         const float opacity = fog_opacity(fog_, ray.origin, ray.direction, end);
         const float survival = fog_survival(throughput, opacity, depth);
         if (survival < 1.0f && random(w, path, dim + kDimMediumRoulette).y >= survival) return;
-        radiance_[path] = radiance_[path] + fog_light(w, depth, path, ray, end, opacity) * (scattered / survival);
+        Vec3 light = vec3(0.0f);
+        if (lamps) light = fog_light(w, depth, path, ray, end, opacity);
+        if (sun) light = light + fog_sun(w, depth, path, ray, end, opacity);
+        radiance_[path] = radiance_[path] + light * (scattered / survival);
+    }
+
+    // The same for the sun.
+    Vec3 fog_sun(const WaveParams& w, std::uint32_t depth, std::uint32_t path, const RayItem& ray, float end,
+                 float opacity) {
+        const std::uint32_t dim = kDimMedium + depth * kDimsPerSegment;
+        const std::uint32_t count = fog_sun_samples(depth, frame_.light_count > 0);
+        const Sample2 disc = random(w, path, dim + kDimMediumSun);
+        const float along = random(w, path, dim + kDimMediumRoulette).x;
+        Vec3 sum = vec3(0.0f);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const FogSun s = sample_fog_sun(fog_, sky_, ray.origin, ray.direction, end, opacity,
+                                            (static_cast<float>(k) + along) / static_cast<float>(count), rotate_r2(disc, k));
+            if (is_black(s.radiance)) continue;
+            medium_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
+            sum = sum + s.radiance * visibility(s.point, s.direction, 1e30f, time_[path],
+                                                ray_name(w, path, fog_segment(depth, 1 + k)));
+        }
+        return sum / static_cast<float>(count);
     }
 
     // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a

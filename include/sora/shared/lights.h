@@ -103,6 +103,26 @@ SORA_HD Vec3 sample_sun(SkyLights s, Sample2 u) {
     return normalize(to_world(make_frame(s.sun_direction), vec3(p.x * scale, p.y * scale, 1.0f - 0.5f * chord2)));
 }
 
+// Light of the sun that the fog along a segment scatters towards its start, if nothing hides the sun from `point`. The
+// points are where the fog stops light that comes along the segment, so all that is left to vary is the way to the sun.
+// `opacity` is that of the whole segment. In fog that does not thin out with height, no light of the sun arrives.
+struct FogSun {
+    Vec3 point, direction;
+    Vec3 radiance;  // for fog that absorbs nothing; black if there is no sample
+};
+SORA_HD FogSun sample_fog_sun(Fog f, SkyLights sky, Vec3 origin, Vec3 direction, float t_max, float opacity, float along,
+                              Sample2 disc) {
+    FogSun s;
+    DistanceSample d = sample_fog_transmittance(f, origin, direction, t_max, opacity, along);
+    s.point = origin + direction * d.distance;
+    s.direction = sample_sun(sky, disc);
+    s.radiance = vec3(0.0f);
+    if (d.pdf > 0.0f)
+        s.radiance = sky.sun_radiance * (fog_scattering(f, origin, direction, d.distance, s.point, s.direction, 1e30f) /
+                                         (d.pdf * sun_pdf(sky)));
+    return s;
+}
+
 // --- Spots -----------------------------------------------------------------------------------
 
 SORA_CONSTANT u32 kMaxSpotCurve = 32u;

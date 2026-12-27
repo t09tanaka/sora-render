@@ -366,6 +366,25 @@ static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveP
                       fog_segment(depth, 0u));
 }
 
+// The same for the sun.
+static Vec3 fog_sun(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, SkyLights sky, u32 depth,
+                    RayItem ray, float end, float opacity, float t, thread u32& shadow_rays) {
+    const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment;
+    const u32 count = fog_sun_samples(depth, frame.light_count > 0);
+    const Sample2 disc = path_random(frame, wave, path, dim + kDimMediumSun);
+    const float along = path_random(frame, wave, path, dim + kDimMediumRoulette).x;
+    Vec3 sum = vec3(0.0f);
+    for (u32 k = 0; k < count; ++k) {
+        const FogSun s = sample_fog_sun(fog, sky, ray.origin, ray.direction, end, opacity, (float(k) + along) / float(count),
+                                        rotate_r2(disc, k));
+        if (is_black(s.radiance)) continue;
+        ++shadow_rays;
+        sum = sum + s.radiance * visibility(tlas, world, s.point, s.direction, 1e30f, t, frame.seed, wave_pixel(wave, path),
+                                            wave_sample(wave, path), fog_segment(depth, 1u + k));
+    }
+    return sum / float(count);
+}
+
 // A segment that looks for light in its fog, and what the light that it finds is worth.
 struct FogTask {
     Vec3 weight;
@@ -394,6 +413,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device const LightItem* lights [[buffer(kBufLights)]],
                    device const GpuTexture* textures [[buffer(kBufTextures)]],
                    device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
+                   constant SkyLights& sky [[buffer(kBufSky)]],
                    Tlas tlas [[buffer(kBufTlas)]],
                    threadgroup atomic_uint& task_count [[threadgroup(0)]],
                    threadgroup FogTask* tasks [[threadgroup(1)]],
@@ -415,7 +435,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
             const float survival =
                 fog_survival(throughput, fog_opacity(fog, ray.origin, ray.direction, end), stage.depth);
             const u32 dim = kDimMedium + stage.depth * kDimsPerSegment;
-            if (frame.light_count > 0 &&
+            if ((kSun || frame.light_count > 0) &&
                 (survival >= 1.0f || path_random(frame, wave, path, dim + kDimMediumRoulette).y < survival))
                 tasks[atomic_fetch_add_explicit(&task_count, 1u, memory_order_relaxed)] = {scattered / survival, i};
         }
@@ -427,9 +447,12 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     const FogTask task = tasks[lane];
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
+    const float opacity = fog_opacity(fog, ray.origin, ray.direction, end), t = time[ray.path_id];
     u32 shadow_rays = 0;
-    const Vec3 light = fog_light(tlas, world, frame, wave, fog, stage.depth, ray, end,
-                                 fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id], shadow_rays);
+    Vec3 light = vec3(0.0f);
+    if (!kSun || frame.light_count > 0)
+        light = fog_light(tlas, world, frame, wave, fog, stage.depth, ray, end, opacity, t, shadow_rays);
+    if (kSun) light = light + fog_sun(tlas, world, frame, wave, fog, sky, stage.depth, ray, end, opacity, t, shadow_rays);
     add_radiance(radiance, ray.path_id, light * task.weight);
     if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }

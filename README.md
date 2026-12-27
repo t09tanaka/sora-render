@@ -61,6 +61,9 @@ python3 examples/make_workshop.py out/workshop
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
 # images on Blender's materials need the scene file that the exporter writes beside the .glb: --scene-file scene.scene.json
 
+# shafts of sunlight in a dusty room
+./build/sora-cli --scene-file examples/sun_shafts.json --spp 512 --out out/sun_shafts.png
+
 # the same kind of file in a scene of your own, with a sun, fog, a spot and other materials
 python3 examples/make_night_drive.py out/night_drive.glb
 ./build/sora-cli --strict --scene-file examples/evening_drive.json --frame 24 --shutter-angle 180 --spp 512 \
@@ -215,7 +218,7 @@ The JSON on stdout says what an image lacks and what it takes. `--dry-run` print
 ```
 
 - `dropped_features`: what the scene or the shot asks for and `--mode fast` leaves out, each with a `feature` and a `detail`:
-  `layers`, `rough_glass`, `panes`, `motion_blur`, `lens_distortion`, `depth_of_field`.
+  `layers`, `rough_glass`, `panes`, `sun_in_fog`, `motion_blur`, `lens_distortion`, `depth_of_field`.
 - `memory_estimate`: GPU memory by what it is for (`framebuffer_bytes`, `path_state_bytes`, `fast_state_bytes`,
   `texture_bytes`, `geometry_bytes`, `acceleration_structure_bytes`, `update_bytes`), `total_bytes`, the safety budget in
   `budget_bytes` (`SORA_MAX_GPU_MIB`) and `fits_budget`. It is made of the sizes that are asked for later on and comes within
@@ -394,7 +397,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - The fast mode draws scenes with coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
   thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
 - Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
-  spp. Fog does not scatter the sun; `inscatter_radiance` stands in for it.
+  spp. Fog scatters light of the sun in `--mode pt` only, and only if it thins out with height (`height_falloff`).
 - `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets and occlusion maps, reads no
   `TANGENT` and no `ior` of 0, textures always repeat, and all textures of a material share one `KHR_texture_transform`;
   it says so where it matters. For what becomes of the extensions, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md#extensions).

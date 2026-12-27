@@ -32,11 +32,15 @@ SORA_CONSTANT u32 kDimTextures = 640u;
 SORA_CONSTANT u32 kDimsPerSegment = 4u;
 SORA_CONSTANT u32 kDimMediumLight = 0u;
 SORA_CONSTANT u32 kDimMediumDistance = 1u;  // and which candidate is taken
-SORA_CONSTANT u32 kDimMediumRoulette = 3u;
+SORA_CONSTANT u32 kDimMediumSun = 2u;       // point of its disc
+SORA_CONSTANT u32 kDimMediumRoulette = 3u;  // in y; x is the point on the segment for the sun
 // Light samples in the fog along the ray from the camera, whose noise shows most, and along all others. Of all of them
 // one is traced.
 SORA_HD u32 fog_candidates(u32 depth) { return depth == 0u ? 8u : 4u; }
-// Chance that a segment looks for lamps in its fog at all, by how much light that may bring. Always from the camera.
+// The sun has shadow rays of its own, or the brighter of the two would take them from the other where it is hidden. They
+// are spread over the segment, as shafts of light have edges on it: four from the camera together with that for lamps.
+SORA_HD u32 fog_sun_samples(u32 depth, bool lamps) { return depth > 0u ? 1u : lamps ? 3u : 4u; }
+// Chance that a segment looks for lamps and the sun in its fog at all, by how much light that may bring. Always from the camera.
 SORA_HD float fog_survival(Vec3 throughput, float opacity, u32 depth) {
     return depth == 0u ? 1.0f : f_clamp(3.0f * max_component(throughput) * opacity, 0.05f, 1.0f);
 }

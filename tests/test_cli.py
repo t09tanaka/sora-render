@@ -160,6 +160,8 @@ class Preflight(unittest.TestCase):
         for expected, content, args in (
                 (None, {"materials": lamp, "instances": lit}, ()),  # spots are drawn
                 (None, {"sun": {"direction": [0, 1, 0]}}, ()),  # and so is the sun
+                ("sun_in_fog", {"sun": {"direction": [0, 1, 0]}, "fog": {"density": 0.1, "height_falloff": 0.5}}, ()),
+                (None, {"sun": {"direction": [0, 1, 0]}, "fog": {"density": 0.1}}, ()),  # through which no sun shines
                 ("layers", {"materials": {"lamp": {"clearcoat": 1}}, "instances": lit}, ()),
                 ("rough_glass", {"materials": {"lamp": {"transmission": 1, "transmission_roughness": 0.4}}, "instances": lit}, ()),
                 ("panes", {"materials": {"lamp": {"transmission": 1, "roughness": 0, "thin": 1}}, "instances": lit}, ()),
