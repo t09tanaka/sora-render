@@ -43,6 +43,9 @@ struct GltfData {
     std::vector<std::string> warnings;  // what was left out or filled in
 };
 
+inline constexpr std::uint32_t kMaxShutterSteps = 64;
+inline constexpr float kMaxTurnDeg = 5.0f;
+
 struct GltfScene {
     // Committed at t = 0. evaluate(t) yields set_points, set_transform and set_camera for whatever moves, and
     // set_mesh or set_instance for what the animation may turn inside out.
@@ -50,6 +53,14 @@ struct GltfScene {
     std::shared_ptr<const GltfData> data;
 
     scene::Camera camera_at(float time_sec) const;
+    // Like evaluate(), for a shutter that is open from `open_sec` to `close_sec`: rigid parts move from one pose to the
+    // other, skinned points stand still at the time in the middle. Equal times are evaluate() at that time.
+    // The camera is the one at `open_sec`.
+    scene::SceneDelta evaluate_between(float open_sec, float close_sec) const;
+    // Into how many parts to cut that interval, see render_in_steps(): `skin_steps` if skinned points move in it, and at
+    // least enough for a part to turn nothing by more than kMaxTurnDeg, but never more than kMaxShutterSteps. A matrix
+    // that is interpolated over a larger angle visibly shrinks things on the way.
+    std::uint32_t shutter_steps(float open_sec, float close_sec, std::uint32_t skin_steps) const;
 };
 
 // Throws std::runtime_error for unreadable, malformed or unsupported files.

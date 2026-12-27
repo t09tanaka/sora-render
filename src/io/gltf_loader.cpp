@@ -622,10 +622,32 @@ bool may_mirror(const anim::AnimationChannel& c) {
     return false;
 }
 
-// The changes that bring the scene to `time_sec`.
-scene::SceneDelta pose(const GltfData& data, float time_sec) {
+// The largest angle between the axes of two matrices, in degrees.
+float turn_deg(const Affine& a, const Affine& b) {
+    float angle = 0;
+    for (const auto& [u, v] : {std::pair{a.c0, b.c0}, {a.c1, b.c1}, {a.c2, b.c2}}) {
+        const float sine = length(cross(u, v)), cosine = dot(u, v);  // both times the lengths; zero for an axis of length zero
+        if (sine > 0) angle = std::max(angle, std::atan2(sine, cosine) * 180.0f / kPi);
+    }
+    return angle;
+}
+
+// The motion between two poses of a node. It stands still if a matrix on the way might not be invertible, because the
+// node is mirrored or turned too far for a single part of the shutter interval.
+scene::MotionTransform motion(const Affine& open, const Affine& close) {
+    if (mirrors(open) != mirrors(close) || turn_deg(open, close) > 100.0f) return scene::still(open);
+    return {open, close};
+}
+
+// The changes that bring the scene to the interval from `open_sec` to `close_sec`.
+scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
     scene::SceneDelta delta;
-    const std::vector<Affine> world = anim::evaluate_pose(data.skeleton, time_sec);
+    const bool open_shutter = close_sec > open_sec;
+    const std::vector<Affine> world_open = anim::evaluate_pose(data.skeleton, open_sec);
+    const std::vector<Affine> world_close =
+        open_shutter ? anim::evaluate_pose(data.skeleton, close_sec) : world_open;
+    const std::vector<Affine> world =
+        open_shutter ? anim::evaluate_pose(data.skeleton, 0.5f * (open_sec + close_sec)) : world_open;
     for (const GltfSkinned& s : data.skinned) {
         if (!s.animated) continue;
         anim::SkinnedPoints points = anim::skin_points(s.mesh, s.skin, data.skeleton, world);
@@ -636,11 +658,11 @@ scene::SceneDelta pose(const GltfData& data, float time_sec) {
                                       anim::front_faces(s.indices, points.mirrored)});
     }
     for (const GltfNodeInstance& i : data.moving) {
-        const Affine& m = world[i.node];
-        if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m)], i.material, scene::still(m), true});
-        else delta.set_transform(i.handle, scene::still(m));
+        const scene::MotionTransform m = motion(world_open[i.node], world_close[i.node]);
+        if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m.open)], i.material, m, true});
+        else delta.set_transform(i.handle, m);
     }
-    if (data.camera_animated) delta.set_camera(node_camera(world[*data.camera_node], data.camera.vfov_deg));
+    if (data.camera_animated) delta.set_camera(node_camera(world_open[*data.camera_node], data.camera.vfov_deg));
     return delta;
 }
 
@@ -650,6 +672,32 @@ scene::Camera GltfScene::camera_at(float time_sec) const {
     if (!data->camera_animated) return data->camera;
     const auto world = anim::evaluate_pose(data->skeleton, time_sec);
     return node_camera(world[*data->camera_node], data->camera.vfov_deg);
+}
+
+scene::SceneDelta GltfScene::evaluate_between(float open_sec, float close_sec) const {
+    return pose(*data, open_sec, close_sec);
+}
+
+std::uint32_t GltfScene::shutter_steps(float open_sec, float close_sec, std::uint32_t skin_steps) const {
+    if (!(close_sec > open_sec)) return 1;
+    // Turns add up over short stretches, so that a whole revolution is not taken for standing still.
+    constexpr int kStretches = 16;
+    std::vector<float> turn(data->moving.size(), 0.0f);
+    bool deforms = false;
+    std::vector<Affine> before = anim::evaluate_pose(data->skeleton, open_sec);
+    for (int k = 1; k <= kStretches; ++k) {
+        const float share = static_cast<float>(k) / kStretches;
+        std::vector<Affine> now = anim::evaluate_pose(data->skeleton, f_lerp(open_sec, close_sec, share));
+        for (std::size_t i = 0; i < turn.size(); ++i)
+            turn[i] += turn_deg(before[data->moving[i].node], now[data->moving[i].node]);
+        for (const GltfSkinned& s : data->skinned)
+            deforms = deforms || (s.animated && std::any_of(s.skin.joints.begin(), s.skin.joints.end(),
+                                                            [&](std::uint32_t j) { return !(before[j] == now[j]); }));
+        before = std::move(now);
+    }
+    const float most = turn.empty() ? 0.0f : *std::max_element(turn.begin(), turn.end());
+    const float rigid = std::min(std::ceil(most / kMaxTurnDeg), static_cast<float>(kMaxShutterSteps));
+    return std::clamp(std::max(static_cast<std::uint32_t>(rigid), deforms ? skin_steps : 1u), 1u, kMaxShutterSteps);
 }
 
 GltfScene load_gltf(const std::string& path) {
@@ -832,7 +880,7 @@ GltfScene load_gltf(const std::string& path) {
     initial.set_camera(data->camera);
     session.commit(initial);
     result.data = data;
-    result.program.evaluate = [data = result.data](float t) { return pose(*data, t); };
+    result.program.evaluate = [data = result.data](float t) { return pose(*data, t, t); };
     return result;
 }
 
