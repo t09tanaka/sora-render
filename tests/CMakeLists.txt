@@ -3,7 +3,7 @@ add_library(sora-oracle STATIC oracle/oracle.cpp)
 
 set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning)
 if(APPLE)
-  list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes memory_guard cinema layers scene_file gltf_loader camera_optics film_and_lens cinema_lighting)
+  list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes memory_guard cinema layers scene_file gltf_loader camera_optics film_and_lens cinema_lighting motion_blur)
 elseif(SORA_ENABLE_CUDA)
   list(APPEND sora_tests cuda_backend parity)
 endif()
@@ -35,6 +35,8 @@ if(APPLE)
   target_compile_definitions(test_film_and_lens PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
   add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
     --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
+  add_test(NAME cli_shutter_angle COMMAND sora-cli --scene cornell --frame 3 --shutter-angle 180 --handheld 1
+    --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/shutter_angle.png)
 endif()
 
 add_test(NAME oracle_independence
