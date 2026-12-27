@@ -1,0 +1,12 @@
+{
+  "name": "Anamorphic 50 mm 2x T2.3, Super 35",
+  "comment": "Generic, uncalibrated: not a measurement of any real lens.",
+  "sensor_height_mm": 14.0,
+  "focal_length_mm": 50.0,
+  "f_stop": 2.3,
+  "anamorphic_squeeze": 2.0,
+  "catseye": 0.45,
+  "distortion_k1": -0.04,
+  "distortion_k2": 0.008,
+  "breathing": 0.8
+}

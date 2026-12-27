@@ -115,14 +115,73 @@ SORA_HD Sample2 sample_aperture(Sample2 u, u32 blades) {
 struct LensRay {
     Vec3 origin, direction;
 };
-SORA_HD LensRay thin_lens_ray(CameraBasis c, Lens lens, Vec3 direction, Sample2 u) {
-    const Sample2 a = sample_aperture(u, lens.blades);
+SORA_HD LensRay aperture_ray(CameraBasis c, Lens lens, Vec3 direction, Sample2 a) {
     const Vec3 offset = (normalize(c.right) * a.x + normalize(c.up) * a.y) * lens.radius;
     const Vec3 focus = direction * (lens.focus_distance / dot(direction, c.forward));
     LensRay r;
     r.origin = c.position + offset;
     r.direction = normalize(focus - offset);
     return r;
+}
+SORA_HD LensRay thin_lens_ray(CameraBasis c, Lens lens, Vec3 direction, Sample2 u) {
+    return aperture_ray(c, lens, direction, sample_aperture(u, lens.blades));
+}
+
+// What a cinema lens does beyond the thin lens. All zero is a perfect round lens.
+struct LensOptics {
+    float oval;     // anamorphic squeeze - 1: out-of-focus points are that much taller than wide
+    float catseye;  // 0 to 1: optical vignetting, which cuts the aperture towards the edges of the picture
+    float k1, k2;   // Brown-Conrady radial distortion, radius 1 in the corners; negative k1 is barrel
+};
+static_assert(sizeof(LensOptics) == 16, "LensOptics layout");
+
+// camera_direction() through a distorting lens: a point at radius r of the pinhole image appears at
+// r (1 + k1 r^2 + k2 r^4), and this solves that for r by Newton's method. scene::validate() keeps the two
+// coefficients in the range where it converges.
+SORA_HD Vec3 distorted_direction(CameraBasis c, LensOptics o, float film_x, float film_y, float width, float height) {
+    if (o.k1 == 0.0f && o.k2 == 0.0f) return camera_direction(c, film_x, film_y, width, height);
+    const float u = 2.0f * film_x / width - 1.0f;
+    const float v = 1.0f - 2.0f * film_y / height;
+    const float tx = length(c.right), ty = length(c.up);
+    const float seen = f_sqrt((u * tx * u * tx + v * ty * v * ty) / (tx * tx + ty * ty));
+    float r = seen;
+    for (int i = 0; i < 12; ++i) {
+        const float r2 = r * r;
+        r -= (r * (1.0f + o.k1 * r2 + o.k2 * r2 * r2) - seen) / (1.0f + 3.0f * o.k1 * r2 + 5.0f * o.k2 * r2 * r2);
+    }
+    const float scale = seen > 0.0f ? r / seen : 1.0f;
+    return normalize(c.forward + c.right * (u * scale) + c.up * (v * scale));
+}
+
+// A point of the aperture as this lens passes it, at (qx, qy) of the picture, of length one in the corners. The
+// cat's eye is where the aperture overlaps a second one of its size, shifted by `catseye` of the radius in the
+// corners: the disk is mapped into that overlap, so no sample and no light is lost (see --vignette for falloff).
+SORA_HD Sample2 shape_aperture(LensOptics o, Sample2 a, float qx, float qy) {
+    const float q = f_sqrt(qx * qx + qy * qy);
+    if (o.catseye > 0.0f && q > 0.0f) {
+        const float d = o.catseye * f_min(q, 1.0f);
+        const float ex = qx / q, ey = qy / q;
+        const float along = a.x * ex + a.y * ey, across = a.y * ex - a.x * ey;
+        const float y = across * f_sqrt(1.0f - 0.25f * d * d);
+        const float chord = f_sqrt(f_max(1.0f - across * across, 1e-12f));
+        const float x = f_clamp(along / chord, -1.0f, 1.0f) * (f_sqrt(f_max(1.0f - y * y, 0.0f)) - 0.5f * d);
+        a.x = x * ex - y * ey;
+        a.y = x * ey + y * ex;
+    }
+    if (o.oval != 0.0f) a.x /= 1.0f + o.oval;
+    return a;
+}
+
+SORA_HD LensRay thin_lens_ray(CameraBasis c, Lens lens, LensOptics o, Vec3 direction, Sample2 u) {
+    Sample2 a = sample_aperture(u, lens.blades);
+    if (o.oval != 0.0f || o.catseye != 0.0f) {
+        const float depth = dot(direction, c.forward);
+        const float tx = length(c.right), ty = length(c.up);
+        const float diagonal = f_sqrt(tx * tx + ty * ty);
+        a = shape_aperture(o, a, dot(direction, c.right) / (tx * depth * diagonal),
+                           dot(direction, c.up) / (ty * depth * diagonal));
+    }
+    return aperture_ray(c, lens, direction, a);
 }
 
 }  // namespace sora

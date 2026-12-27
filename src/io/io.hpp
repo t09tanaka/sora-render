@@ -44,6 +44,15 @@ struct Shot {
 // Throws std::runtime_error naming the offending key on unknown keys or wrong types.
 Shot load_shot(const std::string& path);
 
+// A lens profile: the camera's sensor and lens, any of which may be left out. See examples/lenses.
+struct LensProfile {
+    std::optional<float> sensor_height_mm, focal_length_mm, f_stop, focus_distance;
+    std::optional<std::uint32_t> aperture_blades;
+    std::optional<float> anamorphic_squeeze, catseye, distortion_k1, distortion_k2, breathing, handheld;
+};
+// Like load_shot(). "name" and "comment" are free text.
+LensProfile load_lens_profile(const std::string& path);
+
 struct RunInfo {
     std::string backend, scene;
     hal::RenderConfig config;

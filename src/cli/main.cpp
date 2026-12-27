@@ -63,6 +63,13 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --halation <strength>        look: wide red-orange glow of film around highlights, 0 to 1
   --vignette <strength>        look: cos^4 falloff towards the corners, 0 to 1
   --ca <strength>              look: lateral chromatic aberration, 0 to 1
+  --lens-profile <file.json>   sensor and lens, see examples/lenses; flags and the shot file win
+  --anamorphic <squeeze>       1 (default) to 4: oval bokeh, that much taller than wide
+  --catseye <strength>         0 to 1: optical vignetting of the aperture towards the edges
+  --distortion <k1>            radial distortion, radius 1 in the corners; negative is barrel.
+                               --distortion-k2 <k2> is the next term. pt mode only
+  --breathing <strength>       0 to 1: the view narrows as the focus comes closer
+  --handheld <strength>        0 to 4: seeded hand-held pan, tilt and roll, per frame
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
   --f-stop <n>                 the same as an f-number, scene units in metres
@@ -105,6 +112,8 @@ struct Options {
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
     std::optional<std::string> tone_map, film_stock;
+    std::string lens_profile;
+    std::optional<float> anamorphic, catseye, distortion_k1, distortion_k2, breathing, handheld;
     sora::hal::RenderConfig config;
 };
 
@@ -145,6 +154,14 @@ float parse_sensor(std::string_view flag, const char* text) {
     if (name == "super35") return 14.0f;
     if (name == "aps_c") return 15.6f;
     return parse_non_negative(flag, text);
+}
+
+float parse_number(std::string_view flag, const char* text) {
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0' || !(value >= -1e9f && value <= 1e9f))
+        throw UsageError{std::string(flag) + " expects a number, got '" + text + "'"};
+    return value;
 }
 
 bool parse_switch(std::string_view flag, std::string_view text) {
@@ -210,6 +227,13 @@ Options parse(int argc, char** argv) {
         else if (flag == "--focal-length") o.focal_length = parse_non_negative(flag, value);
         else if (flag == "--tone-map") o.tone_map = value;
         else if (flag == "--film-stock") o.film_stock = value;
+        else if (flag == "--lens-profile") o.lens_profile = value;
+        else if (flag == "--anamorphic") o.anamorphic = parse_number(flag, value);
+        else if (flag == "--catseye") o.catseye = parse_number(flag, value);
+        else if (flag == "--distortion") o.distortion_k1 = parse_number(flag, value);
+        else if (flag == "--distortion-k2") o.distortion_k2 = parse_number(flag, value);
+        else if (flag == "--breathing") o.breathing = parse_number(flag, value);
+        else if (flag == "--handheld") o.handheld = parse_number(flag, value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -231,6 +255,8 @@ Options parse(int argc, char** argv) {
         throw UsageError{"--export-scene-json needs --scene or --scene-file"};
     if (o.aperture && o.f_stop) throw UsageError{"--aperture and --f-stop both set the aperture"};
     if (o.f_stop && !(*o.f_stop > 0.0f)) throw UsageError{"--f-stop must be positive"};
+    if (o.handheld && !(*o.handheld >= 0.0f && *o.handheld <= 4.0f))
+        throw UsageError{"--handheld expects a number from 0 to 4"};
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
@@ -314,8 +340,12 @@ int run(Options o) {
     // Other scenes are evaluated once; a glTF animation anew for every frame.
     sora::scene::SceneDelta delta;
     if (!gltf) delta = program.evaluate(shot.time.value_or(0.0f));
-    // Lens and camera of the scene, then the flags, then the shot file.
-    const auto with_shot = [&shot, &o](sora::scene::Camera camera) {
+    const sora::io::LensProfile profile =
+        o.lens_profile.empty() ? sora::io::LensProfile{} : sora::io::load_lens_profile(o.lens_profile);
+    const float handheld = o.handheld.value_or(profile.handheld.value_or(0.0f));
+    if (!(handheld >= 0.0f && handheld <= 4.0f)) throw std::invalid_argument("handheld must be from 0 to 4");
+    // Lens and camera of the scene, then the lens profile, the flags and the shot file.
+    const auto with_shot = [&shot, &o, &profile](sora::scene::Camera camera) {
         const auto lens = [&camera](std::optional<float> aperture, std::optional<float> f_stop,
                                     std::optional<float> focus, std::optional<std::uint32_t> blades) {
             if (aperture) camera.aperture_radius = *aperture, camera.f_stop = 0.0f;
@@ -323,8 +353,24 @@ int run(Options o) {
             if (focus) camera.focus_distance = *focus;
             if (blades) camera.aperture_blades = *blades;
         };
-        if (o.sensor_height) camera.sensor_height_mm = *o.sensor_height;
-        if (o.focal_length) camera.focal_length_mm = *o.focal_length;
+        const auto set = [](float& field, std::optional<float> value) {
+            if (value) field = *value;
+        };
+        set(camera.sensor_height_mm, profile.sensor_height_mm);
+        set(camera.focal_length_mm, profile.focal_length_mm);
+        set(camera.anamorphic_squeeze, profile.anamorphic_squeeze);
+        set(camera.catseye, profile.catseye);
+        set(camera.distortion_k1, profile.distortion_k1);
+        set(camera.distortion_k2, profile.distortion_k2);
+        set(camera.breathing, profile.breathing);
+        lens({}, profile.f_stop, profile.focus_distance, profile.aperture_blades);
+        set(camera.sensor_height_mm, o.sensor_height);
+        set(camera.focal_length_mm, o.focal_length);
+        set(camera.anamorphic_squeeze, o.anamorphic);
+        set(camera.catseye, o.catseye);
+        set(camera.distortion_k1, o.distortion_k1);
+        set(camera.distortion_k2, o.distortion_k2);
+        set(camera.breathing, o.breathing);
         lens(o.aperture, o.f_stop, o.focus_distance, o.aperture_blades);
         lens(shot.aperture, shot.f_stop, shot.focus_distance, shot.aperture_blades);
         if (shot.camera_position) camera.position = *shot.camera_position;
@@ -338,9 +384,11 @@ int run(Options o) {
     if (!o.export_scene.empty()) {
         if (sora::scene::camera_lens(base).radius > 0.0f)
             throw std::invalid_argument("--export-scene-json has no thin lens");
+        if (base.distortion_k1 != 0.0f || base.distortion_k2 != 0.0f)
+            throw std::invalid_argument("--export-scene-json has no lens distortion");
         std::vector<sora::scene::Camera> cameras;
         for (std::uint32_t k = 0; k < sora::scene::kTrackFrames; ++k)
-            cameras.push_back(sora::scene::track_camera(base, k));
+            cameras.push_back(sora::scene::handheld_camera(sora::scene::track_camera(base, k), handheld, k));
         // Export the state at the shot time without disturbing the session that renders.
         auto exported = make_scene();
         const auto snapshot = exported.session.commit(exported.evaluate(shot.time.value_or(0.0f)));
@@ -371,6 +419,8 @@ int run(Options o) {
     if (o.config.mode == sora::hal::RenderMode::kFast &&
         (sora::scene::features(*program.session.current().state) & ~sora::hal::kFastFeatures) != 0)
         std::fprintf(stderr, "sora-cli: the fast mode leaves out normal maps, coats and the like; --mode pt shows them\n");
+    if (o.config.mode == sora::hal::RenderMode::kFast && (base.distortion_k1 != 0.0f || base.distortion_k2 != 0.0f))
+        std::fprintf(stderr, "sora-cli: the fast mode leaves out lens distortion; --mode pt shows it\n");
 
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
@@ -388,9 +438,9 @@ int run(Options o) {
         if (gltf) {
             const float time = shot.time.value_or(static_cast<float>(k / kGltfFps));
             delta = program.evaluate(time);
-            delta.set_camera(with_shot(gltf->camera_at(time)));
+            delta.set_camera(sora::scene::handheld_camera(with_shot(gltf->camera_at(time)), handheld, k));
         } else {
-            delta.set_camera(tracked ? sora::scene::track_camera(base, k) : base);
+            delta.set_camera(sora::scene::handheld_camera(tracked ? sora::scene::track_camera(base, k) : base, handheld, k));
         }
         info.frame_upload = backend->upload_snapshot(program.session.commit(delta));
         backend->render(info.config, output);

@@ -1,0 +1,12 @@
+{
+  "name": "Wide 18 mm T2.8, full frame",
+  "comment": "Generic, uncalibrated: not a measurement of any real lens.",
+  "sensor_height_mm": 24.0,
+  "focal_length_mm": 18.0,
+  "f_stop": 2.8,
+  "aperture_blades": 7,
+  "catseye": 0.5,
+  "distortion_k1": -0.1,
+  "distortion_k2": 0.02,
+  "breathing": 0.3
+}

@@ -1,6 +1,9 @@
 // The sensor gate and the cinema lens of the camera, and the film development of the displayed image.
 #include <cmath>
 
+#include <filesystem>
+#include <fstream>
+
 #include "hal/look.hpp"
 #include "sora/shared/film.h"
 #include "sora/shared/tonemap.h"
@@ -167,13 +170,183 @@ void test_film_on_gpu(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
     CHECK(test::throws([&] { metal.render(config, out); }));
 }
 
+// --- Cinema lens ------------------------------------------------------------------------------------
+
+void test_neutral_lens() {
+    const scene::Camera camera{{1, 2, 3}, {0, 1, -2}, {0, 1, 0}, 35.0f};
+    const CameraBasis basis = scene::camera_basis(camera, 64, 48);
+    const LensOptics optics = scene::camera_optics(camera);
+    CHECK(optics.oval == 0.0f && optics.catseye == 0.0f && optics.k1 == 0.0f && optics.k2 == 0.0f);
+    const Lens lens{0.3f, 4.0f, 0u, 0u};
+    for (float x : {0.5f, 17.25f, 63.5f}) {
+        const Vec3 d = camera_direction(basis, x, 40.5f, 64, 48);
+        CHECK(distorted_direction(basis, optics, x, 40.5f, 64, 48) == d);
+        const LensRay a = thin_lens_ray(basis, lens, d, Sample2{0.2f, 0.9f});
+        const LensRay b = thin_lens_ray(basis, lens, optics, d, Sample2{0.2f, 0.9f});
+        CHECK(a.origin == b.origin && a.direction == b.direction);
+    }
+    CHECK(scene::handheld_camera(camera, 0.0f, 11).target == camera.target);
+    CHECK(scene::handheld_camera(camera, 0.0f, 11).up == camera.up);
+}
+
+void test_aperture_shape() {
+    LensOptics oval{1.0f, 0.0f, 0.0f, 0.0f};  // a squeeze of two
+    LensOptics eye{0.0f, 1.0f, 0.0f, 0.0f};
+    const float ex = 0.6f, ey = 0.8f;  // towards a corner
+    float widest = 0, highest = 0, along = 0, across = 0;
+    for (int i = 0; i <= 100; ++i)
+        for (int j = 0; j <= 100; ++j) {
+            const Sample2 u{std::min(i / 100.0f, 0.99999994f), std::min(j / 100.0f, 0.99999994f)};
+            const Sample2 round = sample_aperture(u, 0u);
+            const Sample2 squeezed = shape_aperture(oval, round, ex, ey);
+            widest = std::max(widest, std::abs(squeezed.x));
+            highest = std::max(highest, std::abs(squeezed.y));
+            const Sample2 middle = shape_aperture(eye, round, 0.0f, 0.0f);
+            CHECK(middle.x == round.x && middle.y == round.y);
+            // In the corner what is left is where two disks overlap.
+            const Sample2 cut = shape_aperture(eye, round, ex, ey);
+            CHECK(std::hypot(cut.x + 0.5f * ex, cut.y + 0.5f * ey) <= 1.00001f);
+            CHECK(std::hypot(cut.x - 0.5f * ex, cut.y - 0.5f * ey) <= 1.00001f);
+            along = std::max(along, std::abs(cut.x * ex + cut.y * ey));
+            across = std::max(across, std::abs(cut.y * ex - cut.x * ey));
+        }
+    CHECK(std::abs(widest - 0.5f) < 1e-4f && std::abs(highest - 1.0f) < 1e-4f);
+    CHECK(std::abs(along - 0.5f) < 1e-3f && std::abs(across - std::sqrt(0.75f)) < 1e-3f);
+}
+
+void test_distortion() {
+    const CameraBasis basis = scene::camera_basis(scene::Camera{}, 160, 90);
+    const float diagonal = std::hypot(length(basis.right), length(basis.up));
+    // Distance from the axis on the plane at depth one, as a part of that of the corners.
+    const auto radius = [&](Vec3 d) {
+        const float depth = dot(d, basis.forward);
+        return std::hypot(dot(d, basis.right) / length(basis.right), dot(d, basis.up) / length(basis.up)) / depth /
+               diagonal;
+    };
+    for (auto [k1, k2] : {std::pair{-0.06f, 0.0f}, {0.1f, 0.02f}, {-0.2f, 0.05f}}) {
+        const LensOptics optics{0.0f, 0.0f, k1, k2};
+        for (float x : {0.0f, 20.0f, 79.0f, 160.0f}) {
+            const float seen = radius(camera_direction(basis, x, 3.0f, 160, 90));
+            const float r = radius(distorted_direction(basis, optics, x, 3.0f, 160, 90));
+            CHECK(std::abs(r * (1.0f + k1 * r * r + k2 * r * r * r * r) - seen) < 1e-5f);
+        }
+    }
+    // Barrel: the corner of the picture shows what lies further out.
+    const LensOptics barrel{0.0f, 0.0f, -0.06f, 0.0f};
+    CHECK(radius(distorted_direction(basis, barrel, 0.0f, 0.0f, 160, 90)) > 1.05f);
+    CHECK(distorted_direction(basis, barrel, 80.0f, 45.0f, 160, 90) == basis.forward);
+}
+
+void test_breathing_and_handheld() {
+    scene::Camera camera;
+    camera.focal_length_mm = 50.0f;
+    camera.f_stop = 2.0f;
+    camera.focus_distance = 1.0f;
+    const float plain = length(scene::camera_basis(camera, 10, 10).up);
+    const float radius = scene::camera_lens(camera).radius;
+    camera.breathing = 1.0f;  // as a lens that focuses by moving as a whole: 1 + f / (d - f)
+    CHECK(std::abs(length(scene::camera_basis(camera, 10, 10).up) - plain * 0.95f) < 1e-6f);
+    CHECK(scene::camera_lens(camera).radius == radius);
+
+    const scene::Camera still;
+    const auto angle = [&](const scene::Camera& c) {
+        return std::acos(std::min(1.0f, dot(normalize(c.target - c.position), normalize(still.target - still.position))));
+    };
+    float largest = 0, step = 0;
+    scene::Camera previous = scene::handheld_camera(still, 1.0f, 0);
+    for (std::uint32_t frame = 1; frame < 240; ++frame) {
+        const scene::Camera shaken = scene::handheld_camera(still, 1.0f, frame);
+        CHECK(shaken.target == scene::handheld_camera(still, 1.0f, frame).target);
+        CHECK(shaken.position == still.position);
+        CHECK(std::abs(length(shaken.target - shaken.position) - 5.0f) < 1e-5f);
+        largest = std::max(largest, angle(shaken));
+        step = std::max(step, length(shaken.target - previous.target));
+        previous = shaken;
+    }
+    CHECK(largest > 0.001f && largest < 1.0f * kPi / 180.0f);
+    CHECK(step > 0.0f && step < 5.0f * 0.25f * kPi / 180.0f);  // smooth at 24 frames per second
+
+    for (auto set : {+[](scene::Camera& c) { c.anamorphic_squeeze = 0.5f; }, +[](scene::Camera& c) { c.catseye = 1.5f; },
+                     +[](scene::Camera& c) { c.distortion_k1 = -0.5f; }, +[](scene::Camera& c) { c.breathing = 2.0f; },
+                     +[](scene::Camera& c) { c.distortion_k2 = NAN; }}) {
+        scene::Camera bad;
+        set(bad);
+        CHECK(test::throws([&] { scene::validate(bad); }));
+    }
+}
+
+void test_lens_on_gpu(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
+    scene::Program program = scene::make_builtin_scene("multilight");
+    const scene::Camera base = program.session.current().state->camera;
+    const auto render = [&](hal::RenderBackend& backend, const scene::Camera& camera, hal::RenderMode mode) {
+        scene::SceneDelta delta;
+        delta.set_camera(camera);
+        backend.upload_snapshot(program.session.commit(delta));
+        hal::RenderConfig config;
+        config.mode = mode;
+        config.width = 96;
+        config.height = 64;
+        config.spp = mode == hal::RenderMode::kFast ? 1 : 32;
+        hal::RenderOutput out;
+        backend.render(config, out);
+        CHECK(out.stats.nan_count + out.stats.inf_count == 0);
+        return out;
+    };
+    scene::Camera open = base;
+    open.f_stop = 0.5f;
+    open.focus_distance = 0.5f * length(base.target - base.position);
+    scene::Camera cinema = open;
+    cinema.anamorphic_squeeze = 2.0f;
+    cinema.catseye = 0.8f;
+    cinema.distortion_k1 = -0.1f;
+    cinema.distortion_k2 = 0.01f;
+    const auto plain = render(metal, open, hal::RenderMode::kPathTrace);
+    const auto gpu = render(metal, cinema, hal::RenderMode::kPathTrace);
+    const auto host = render(cpu, cinema, hal::RenderMode::kPathTrace);
+    CHECK(!(gpu.linear == plain.linear));
+    double difference = 0;
+    for (std::size_t i = 0; i < gpu.linear.size(); ++i) difference += std::abs(gpu.linear[i].y - host.linear[i].y);
+    difference /= static_cast<double>(gpu.linear.size());
+    std::printf("cinema lens on the GPU and the CPU: %.2g apart on average\n", difference);
+    CHECK(difference < 0.01 * plain.stats.mean_luminance);
+
+    // The fast mode is a plain pinhole: it leaves the distortion out.
+    scene::Camera bent = base;
+    bent.distortion_k1 = -0.1f;
+    const auto straight = render(metal, base, hal::RenderMode::kFast);
+    CHECK(render(metal, bent, hal::RenderMode::kFast).linear == straight.linear);
+}
+
+void test_lens_profile() {
+    const std::string path = (std::filesystem::temp_directory_path() / "sora_lens_profile.json").string();
+    std::ofstream(path) << R"({"name": "test", "comment": "uncalibrated", "sensor_height_mm": 14, "focal_length_mm": 50,
+        "f_stop": 2.0, "focus_distance": 3, "aperture_blades": 9, "anamorphic_squeeze": 2, "catseye": 0.4,
+        "distortion_k1": -0.02, "distortion_k2": 0.005, "breathing": 0.5, "handheld": 0.25})";
+    const io::LensProfile p = io::load_lens_profile(path);
+    CHECK(p.sensor_height_mm == 14.0f && p.focal_length_mm == 50.0f && p.f_stop == 2.0f && p.focus_distance == 3.0f);
+    CHECK(p.aperture_blades == 9u && p.anamorphic_squeeze == 2.0f && p.catseye == 0.4f && p.breathing == 0.5f);
+    CHECK(p.distortion_k1 == -0.02f && p.distortion_k2 == 0.005f && p.handheld == 0.25f);
+    std::ofstream(path) << R"({"focal_lenght_mm": 50})";
+    CHECK(test::throws([&] { io::load_lens_profile(path); }));
+    for (const auto& entry : std::filesystem::directory_iterator(std::string(SORA_EXAMPLES) + "/lenses")) {
+        const io::LensProfile shipped = io::load_lens_profile(entry.path().string());
+        CHECK(shipped.focal_length_mm && shipped.sensor_height_mm);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_sensor_gate();
     test_film_curves();
+    test_neutral_lens();
+    test_aperture_shape();
+    test_distortion();
+    test_breathing_and_handheld();
+    test_lens_profile();
     auto metal = hal::make_metal_backend();
     auto cpu = hal::make_cpu_backend();
     test_film_on_gpu(*metal, *cpu);
+    test_lens_on_gpu(*metal, *cpu);
     return test::finish();
 }

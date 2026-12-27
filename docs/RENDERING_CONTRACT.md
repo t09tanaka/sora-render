@@ -157,8 +157,16 @@ the Fresnel reflectance, and by the absorption along the refracted path inside. 
   `F = position + d * focus_distance / dot(d, forward)`. The path starts instead at a uniform point `o` of the
   aperture — the disk of radius `r`, or a regular polygon of 5 to 9 corners on that circle — in the plane of
   `right` and `true_up` through `position`, towards `F`. `focus_distance` is that of the target unless given.
-  An f-number `N` stands for `r = f / (2 N)` with `f = 0.012 / tan(vfov / 2)`: 35 mm film, scene units in
-  metres. The fast mode refuses an aperture.
+  An f-number `N` stands for `r = f / (2 N)`, scene units in metres, with `f` the focal length, or
+  `h / (2000 tan(vfov / 2))` on a sensor `h` mm high; the default `h = 24` is full frame. A focal length `F` mm
+  replaces the field of view by `tan(vfov / 2) = h / (2 F)`. The fast mode refuses an aperture.
+- Breathing `b` divides `tan(vfov / 2)` by `1 + b f / max(focus_distance - f, f)`; `r` stays as above.
+- Distortion `(k1, k2)`, `pt` only: with `t_u = tan(vfov / 2) * width / height`, `t_v = tan(vfov / 2)` and
+  `s = sqrt((u^2 + v^2) / (t_u^2 + t_v^2))` of the pixel, `d` uses `(u, v) * r_u / s`, where `r_u` solves
+  `r (1 + k1 r^2 + k2 r^4) = s`.
+- Anamorphic squeeze `q` divides the `right` part of the point `o` of the aperture by `q`. Cat's eye `c` first
+  maps the disk into its overlap with a second one, the two `c * p` radii apart along the direction of the pixel,
+  `p` being its distance from the centre of the picture as a part of that of the corners.
 
 ## 5. Time
 

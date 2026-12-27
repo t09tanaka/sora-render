@@ -60,6 +60,8 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.total_spp = c.spp;
     f.environment_tex = state.environment_map ? static_cast<std::uint32_t>(state.textures.size()) : kNoTexture;
     f.lens = scene::camera_lens(state.camera);
+    // The fast mode is a plain pinhole, without distortion.
+    if (c.mode == RenderMode::kPathTrace) f.optics = scene::camera_optics(state.camera);
     // Its reprojection and filters rebuild positions from the depth along the ray through a pixel centre.
     if (c.mode == RenderMode::kFast && f.lens.radius > 0.0f)
         throw std::invalid_argument("the fast mode has no depth of field; use the path tracing mode");

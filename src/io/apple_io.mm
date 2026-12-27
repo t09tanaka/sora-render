@@ -181,4 +181,26 @@ Shot load_shot(const std::string& path) {
     }
 }
 
+LensProfile load_lens_profile(const std::string& path) {
+    @autoreleasepool {
+        JsonObject root = JsonObject::load(path, "lens profile JSON");
+        LensProfile p;
+        root.string("name");
+        root.string("comment");
+        p.sensor_height_mm = root.number("sensor_height_mm");
+        p.focal_length_mm = root.number("focal_length_mm");
+        p.f_stop = root.number("f_stop");
+        p.focus_distance = root.number("focus_distance");
+        p.aperture_blades = root.integer("aperture_blades");
+        p.anamorphic_squeeze = root.number("anamorphic_squeeze");
+        p.catseye = root.number("catseye");
+        p.distortion_k1 = root.number("distortion_k1");
+        p.distortion_k2 = root.number("distortion_k2");
+        p.breathing = root.number("breathing");
+        p.handheld = root.number("handheld");
+        root.finish();
+        return p;
+    }
+}
+
 }  // namespace sora::io

@@ -208,10 +208,10 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
     RayItem ray;
     ray.origin = frame.camera.position;
     ray.t_max = 1e30f;
-    ray.direction = camera_direction(frame.camera, x, y, float(frame.width), float(frame.height));
+    ray.direction = distorted_direction(frame.camera, frame.optics, x, y, float(frame.width), float(frame.height));
     if (frame.lens.radius > 0.0f) {
         const LensRay through =
-            thin_lens_ray(frame.camera, frame.lens, ray.direction, path_random(frame, wave, path, kDimLens));
+            thin_lens_ray(frame.camera, frame.lens, frame.optics, ray.direction, path_random(frame, wave, path, kDimLens));
         ray.origin = through.origin;
         ray.direction = through.direction;
     }

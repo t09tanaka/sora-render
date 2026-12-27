@@ -245,10 +245,10 @@ private:
         medium_[path] = kNoMedium;
         straight_[path] = kNoStraightWay;
         Vec3 origin = frame_.camera.position;
-        Vec3 direction = camera_direction(frame_.camera, x, y, static_cast<float>(frame_.width),
-                                          static_cast<float>(frame_.height));
+        Vec3 direction = distorted_direction(frame_.camera, frame_.optics, x, y, static_cast<float>(frame_.width),
+                                             static_cast<float>(frame_.height));
         if (frame_.lens.radius > 0.0f) {
-            const LensRay through = thin_lens_ray(frame_.camera, frame_.lens, direction, random(w, path, kDimLens));
+            const LensRay through = thin_lens_ray(frame_.camera, frame_.lens, frame_.optics, direction, random(w, path, kDimLens));
             origin = through.origin;
             direction = through.direction;
         }

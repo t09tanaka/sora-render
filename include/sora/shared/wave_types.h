@@ -102,8 +102,9 @@ struct FrameParams {
     u32 total_spp;
     u32 environment_tex;  // or kNoTexture
     Lens lens;
+    LensOptics optics;
 };
-static_assert(sizeof(FrameParams) == 112, "FrameParams layout");
+static_assert(sizeof(FrameParams) == 128, "FrameParams layout");
 
 // One batch: `pixel_count * sample_count` paths, path_id = pixel * sample_count + sample.
 struct WaveParams {

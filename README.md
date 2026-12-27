@@ -70,15 +70,19 @@ compiler, pkg-config, libpng and json-c.
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
 | `--max-bounces` | scattering events per path, default 8 |
-| `--out` | AgX tone-mapped image, PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
+| `--out` | tone-mapped image (AgX unless `--tone-map film`), PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
 | `--out-qoi` | the same image as QOI under any name |
 | `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
+| `--tone-map <agx\|film>` | display transform, default `agx`; see [below](#film-and-cinema-lenses) |
+| `--film-stock <name>` | with `--tone-map film`: `neutral` (default), `vision_500t`, `vision_250d`, `bleach_bypass`, `log` |
 | `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
 | `--grain <strength>` | film grain that keeps the mean light, 0 (default) to 1; try 0.1 |
 | `--bloom <strength>`, `--halation <strength>` | glow around highlights, and the wide red-orange glow of film; 0 (default) to 1 |
 | `--bloom-threshold <l>` | luminance from which both take their light, default 1 |
 | `--vignette <strength>`, `--ca <strength>` | cos^4 falloff to the corners, lateral chromatic aberration; 0 (default) to 1 |
-| `--aperture <radius>`, `--f-stop <n>` | thin lens for depth of field, as a radius in scene units or as an f-number (35 mm film, metres); `pt` only |
+| `--aperture <radius>`, `--f-stop <n>` | thin lens for depth of field, as a radius in scene units or as an f-number on the sensor (scene units in metres); `pt` only |
+| `--sensor <gate>`, `--focal-length <mm>` | `full_frame` (24 mm high, default), `super35` (14), `aps_c` (15.6) or a height in mm; the focal length decides the view |
+| `--lens-profile <file.json>`, `--anamorphic`, `--catseye`, `--distortion`, `--distortion-k2`, `--breathing`, `--handheld` | cinema lens and hand-held camera, see [below](#film-and-cinema-lenses) |
 | `--focus-distance <d>` | distance of the sharp plane, default that of the camera target |
 | `--aperture-blades <n>` | shape of the bokeh: 0 (default) round, 5 to 9 a polygon |
 | `--seed` | sampler seed, default 1 |
@@ -94,6 +98,36 @@ compiler, pkg-config, libpng and json-c.
 Bloom, halation, vignetting and chromatic aberration work with Metal and the CPU, not with CUDA, and change only
 the displayed image, as LUT and grain do. The lens changes what is rendered, so it shows in every output; the fast
 mode and `--export-scene-json` do not have it.
+
+### Film and cinema lenses
+
+`--tone-map film` develops the picture instead of AgX: exposure in stops around 18% grey, one S-shaped curve per
+layer with a soft shoulder and a crisp toe, interimage crosstalk that pushes colours apart and keeps greys grey,
+then the LUT and the grain. Black is 10 stops under middle grey, white 10 stops above. The stocks are **uncalibrated
+presets made by eye**, not measurements of any film, and work on Rec. 709 primaries; the names only say which look
+they lean towards. `--film-stock log` leaves the curve to you: it writes ARRI LogC (EI 800) for a `--lut` that takes
+it, without the wide gamut that such LUTs usually expect.
+
+The camera has a sensor gate, so an f-number gives the depth of field of that format, and a lens profile
+([examples/lenses](examples/lenses), also uncalibrated) may set, any key left out: `sensor_height_mm`,
+`focal_length_mm`, `f_stop`, `focus_distance`, `aperture_blades`, `anamorphic_squeeze`, `catseye`,
+`distortion_k1`, `distortion_k2`, `breathing`, `handheld`. Flags win over the profile, a shot file over both.
+
+- `--anamorphic 2` makes out-of-focus points twice as tall as wide. The picture is the desqueezed one: its width
+  of view follows from its aspect ratio, so ask for a wide `--width` to get a scope frame.
+- `--catseye` turns bokeh towards the edges into lemons. It only shapes it; `--vignette` darkens the corners.
+- `--distortion` is Brown-Conrady with radius 1 in the corners, so -0.06 bends the corners by 6%.
+- `--breathing 1` narrows the view by `f / (d - f)` when the lens focuses at `d`, as a simple lens does.
+- `--handheld 1` adds up to half a degree of slow, seeded shake; the same frame always shakes the same way.
+
+Anamorphic bokeh and cat's eye need an aperture, so `pt`. The `fast` mode also leaves distortion out. CUDA builds
+have the film transform and the lens, but have not run them on an NVIDIA GPU.
+
+```sh
+./build/sora-cli --scene cinema_rain --mode pt --spp 64 --sensor super35 --focal-length 35 --f-stop 2 \
+  --focus-distance 6.5 --anamorphic 1.8 --catseye 0.45 --distortion -0.06 --tone-map film --film-stock vision_500t \
+  --bloom 0.15 --halation 0.22 --vignette 0.25 --grain 0.08 --out film.png
+```
 
 LUT and grain never touch `--out-hdr` or any statistic; together they cost 0.2 ms at 1280 x 720 on an M2
 Max. QOI files are about as large as PNG and take about 7 ms to write instead of 45.

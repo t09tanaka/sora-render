@@ -29,14 +29,14 @@ __global__ void raygen(FrameData f, WaveParams w, Paths p, RayItem* rays) {
     const u32 pixel = wave_pixel(w, id);
     const auto frame = f.params;
     const Sample2 film = random_pair(frame, w, id, kDimFilm);
-    const Vec3 d = camera_direction(frame.camera, pixel % frame.width + film.x, pixel / frame.width + film.y,
-                                    frame.width, frame.height);
+    const Vec3 d = distorted_direction(frame.camera, frame.optics, pixel % frame.width + film.x,
+                                       pixel / frame.width + film.y, frame.width, frame.height);
     p.time[id] = random_pair(frame, w, id, kDimTime).x;
     p.throughput[id] = vec3(1);
     p.radiance[id] = vec3(0);
     p.pdf[id] = 0;
     LensRay through{frame.camera.position, d};
-    if (frame.lens.radius > 0.0f) through = thin_lens_ray(frame.camera, frame.lens, d, random_pair(frame, w, id, kDimLens));
+    if (frame.lens.radius > 0.0f) through = thin_lens_ray(frame.camera, frame.lens, frame.optics, d, random_pair(frame, w, id, kDimLens));
     rays[id] = {through.origin, 1e30f, through.direction, id};
 }
 

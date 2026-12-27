@@ -119,9 +119,22 @@ struct Camera {
     // Sensor gate. The default is full frame, 36 x 24 mm; only its height matters.
     float sensor_height_mm = 24.0f;
     float focal_length_mm = 0.0f;  // if positive, decides the field of view instead of vfov_deg
+    // Cinema lens, see LensOptics. The defaults change nothing.
+    float anamorphic_squeeze = 1.0f;  // 1 to 4; the picture is the desqueezed one, its view follows its aspect ratio
+    float catseye = 0.0f;             // 0 to 1
+    float distortion_k1 = 0.0f;       // -0.3 to 0.3
+    float distortion_k2 = 0.0f;       // -0.1 to 0.1
+    float breathing = 0.0f;           // 0 to 1: how much focusing near narrows the view; 1 as a simple lens
 };
-// Tangent of half the vertical field of view, from the focal length if there is one.
+// Tangent of half the vertical field of view of the lens, from the focal length if there is one, and of the picture,
+// which breathing makes narrower.
 float half_height_tan(const Camera& camera);
+float framing_tan(const Camera& camera);
+LensOptics camera_optics(const Camera& camera);
+// The camera in an operator's hand at frame `frame` of 24 per second: pan, tilt and roll by low-frequency noise
+// with a 1/f spectrum, up to half a degree (roll a quarter) at strength 1, from 0 to 4. The same for the same
+// frame; strength 0 returns the camera as it is.
+Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame);
 // Throws std::invalid_argument for a camera that has no image. Every backend gets its camera from camera_basis(), which
 // checks it too.
 void validate(const Camera& camera);

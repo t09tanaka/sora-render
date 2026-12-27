@@ -32,6 +32,7 @@ endforeach()
 # Scene files are read with the system's frameworks, which only exist on Apple platforms.
 if(APPLE)
   target_compile_definitions(test_scene_file PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
+  target_compile_definitions(test_film_and_lens PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
   add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
     --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
 endif()

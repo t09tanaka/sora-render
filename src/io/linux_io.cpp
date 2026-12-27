@@ -29,7 +29,7 @@ void write_png(const std::string& path, std::uint32_t width, std::uint32_t heigh
 namespace {
 
 [[noreturn]] void bad(const std::string& key, const char* expected) {
-    throw std::runtime_error("shot JSON: \"" + key + "\" " + expected);
+    throw std::runtime_error("JSON: \"" + key + "\" " + expected);
 }
 
 double number(const std::string& key, json_object* obj) {
@@ -109,6 +109,41 @@ Shot load_shot(const std::string& path) {
         else bad(key, "is not a known key");
     }
     return shot;
+}
+
+LensProfile load_lens_profile(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("cannot read " + path);
+    const std::string text(std::istreambuf_iterator<char>(file), {});
+    std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(json_tokener_new(), json_tokener_free);
+    if (!parser) throw std::bad_alloc();
+    json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT);
+    std::unique_ptr<json_object, decltype(&json_object_put)> root(
+        json_tokener_parse_ex(parser.get(), text.c_str(), -1), json_object_put);
+    if (json_tokener_get_error(parser.get()) != json_tokener_success ||
+        !json_object_is_type(root.get(), json_type_object) || text.find('\0') != std::string::npos)
+        throw std::runtime_error("lens profile JSON: expected a valid JSON object");
+
+    LensProfile p;
+    json_object_object_foreach(root.get(), name, value) {
+        const std::string key(name);
+        const auto real = [&] { return static_cast<float>(number(key, value)); };
+        if (key == "name" || key == "comment") {
+            if (!json_object_is_type(value, json_type_string)) bad(key, "must be a string");
+        } else if (key == "sensor_height_mm") p.sensor_height_mm = real();
+        else if (key == "focal_length_mm") p.focal_length_mm = real();
+        else if (key == "f_stop") p.f_stop = real();
+        else if (key == "focus_distance") p.focus_distance = real();
+        else if (key == "aperture_blades") p.aperture_blades = integer(key, value);
+        else if (key == "anamorphic_squeeze") p.anamorphic_squeeze = real();
+        else if (key == "catseye") p.catseye = real();
+        else if (key == "distortion_k1") p.distortion_k1 = real();
+        else if (key == "distortion_k2") p.distortion_k2 = real();
+        else if (key == "breathing") p.breathing = real();
+        else if (key == "handheld") p.handheld = real();
+        else bad(key, "is not a known key");
+    }
+    return p;
 }
 
 }  // namespace sora::io

@@ -1,5 +1,7 @@
 #include "core/scene.hpp"
 
+#include "sora/shared/rng.h"
+
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -182,6 +184,59 @@ void validate(const Camera& c) {
         throw std::invalid_argument("the camera's sensor height must be above 0 and at most 1000 mm");
     if (!(c.focal_length_mm >= 0.0f && c.focal_length_mm <= 10000.0f))
         throw std::invalid_argument("the camera's focal length must be from 0 to 10000 mm");
+    const auto within = [](float v, float lo, float hi) { return v >= lo && v <= hi; };
+    if (!within(c.anamorphic_squeeze, 1.0f, 4.0f))
+        throw std::invalid_argument("the camera's anamorphic squeeze must be from 1 to 4");
+    if (!within(c.catseye, 0.0f, 1.0f)) throw std::invalid_argument("the camera's catseye must be from 0 to 1");
+    // Within these the distorted radius grows with the true one up to the corners of the picture and beyond.
+    if (!within(c.distortion_k1, -0.3f, 0.3f) || !within(c.distortion_k2, -0.1f, 0.1f) ||
+        !within(c.distortion_k1 + c.distortion_k2, -0.2f, 0.4f))
+        throw std::invalid_argument(
+            "the camera's distortion needs k1 from -0.3 to 0.3, k2 from -0.1 to 0.1 and k1 + k2 from -0.2 to 0.4");
+    if (!within(c.breathing, 0.0f, 1.0f)) throw std::invalid_argument("the camera's breathing must be from 0 to 1");
+}
+
+LensOptics camera_optics(const Camera& c) {
+    return {c.anamorphic_squeeze - 1.0f, c.catseye, c.distortion_k1, c.distortion_k2};
+}
+
+float framing_tan(const Camera& c) {
+    const float tan_half = half_height_tan(c);
+    if (c.breathing == 0.0f) return tan_half;
+    const float focal = c.sensor_height_mm / 2000.0f / tan_half;  // in metres
+    const float focus = c.focus_distance > 0.0f ? c.focus_distance : length(c.target - c.position);
+    return tan_half / (1.0f + c.breathing * focal / std::max(focus - focal, focal));
+}
+
+Camera handheld_camera(const Camera& camera, float strength, std::uint32_t frame) {
+    if (strength == 0.0f) return camera;
+    // Smooth value noise, five octaves from 0.7 Hz, each half as strong as the one below.
+    const auto noise = [frame](std::uint32_t channel) {
+        float sum = 0.0f, amplitude = 1.0f, frequency = 0.7f / 24.0f;
+        for (std::uint32_t octave = 0; octave < 5; ++octave, amplitude *= 0.5f, frequency *= 2.0f) {
+            const float x = static_cast<float>(frame) * frequency + 0.37f * static_cast<float>(octave + 1);
+            const auto i = static_cast<std::uint32_t>(x);
+            const float t = x - static_cast<float>(i);
+            const float a = unit_float(pcg3d(i, channel, octave).x), b = unit_float(pcg3d(i + 1u, channel, octave).x);
+            sum += amplitude * (2.0f * f_lerp(a, b, t * t * (3.0f - 2.0f * t)) - 1.0f);
+        }
+        return sum / 1.9375f;
+    };
+    const auto turn = [](Vec3 v, Vec3 axis, float angle) {
+        return v * std::cos(angle) + cross(axis, v) * std::sin(angle) + axis * (dot(axis, v) * (1.0f - std::cos(angle)));
+    };
+    const float step = strength * kPi / 360.0f;  // half a degree
+    Vec3 forward = camera.target - camera.position;
+    const Vec3 right = normalize(cross(forward, camera.up));
+    Vec3 up = normalize(cross(right, forward));
+    const float pan = step * noise(0), tilt = step * noise(1), roll = 0.5f * step * noise(2);
+    forward = turn(turn(forward, right, tilt), up, pan);
+    up = turn(turn(up, right, tilt), up, pan);
+    up = turn(up, normalize(forward), roll);
+    Camera shaken = camera;
+    shaken.target = camera.position + forward;
+    shaken.up = up;
+    return shaken;
 }
 
 float half_height_tan(const Camera& c) {
@@ -207,7 +262,7 @@ CameraBasis camera_basis(const Camera& camera, std::uint32_t width, std::uint32_
     const Vec3 forward = normalize(camera.target - camera.position);
     const Vec3 right = normalize(cross(forward, camera.up));
     const Vec3 up = cross(right, forward);
-    const float tan_half = half_height_tan(camera);
+    const float tan_half = framing_tan(camera);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     return {camera.position, forward, right * (tan_half * aspect), up * tan_half};
 }

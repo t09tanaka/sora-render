@@ -1,0 +1,11 @@
+{
+  "name": "Spherical 35 mm T2, Super 35",
+  "comment": "Generic, uncalibrated: not a measurement of any real lens.",
+  "sensor_height_mm": 14.0,
+  "focal_length_mm": 35.0,
+  "f_stop": 2.0,
+  "aperture_blades": 9,
+  "catseye": 0.3,
+  "distortion_k1": -0.02,
+  "breathing": 0.5
+}
