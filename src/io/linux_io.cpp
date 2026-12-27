@@ -1,5 +1,6 @@
 // Linux counterparts of the ImageIO and Foundation entry points.
 #include "io/io.hpp"
+#include "io/scene_file.hpp"
 
 #include <json-c/json.h>
 #include <png.h>
@@ -72,9 +73,10 @@ scene::TextureDesc decode_image(std::span<const std::uint8_t>, bool, const std::
 }
 bool can_decode_images() { return false; }
 
-scene::Program load_scene(const std::string& path) {
+SceneFile load_scene_file(const std::string& path) {
     throw std::runtime_error("cannot read " + path + ": scene files are only supported on macOS");
 }
+scene::Program load_scene(const std::string& path) { return std::move(load_scene_file(path).scene.program); }
 
 Shot load_shot(const std::string& path) {
     std::ifstream file(path);

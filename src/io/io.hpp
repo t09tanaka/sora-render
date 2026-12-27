@@ -36,6 +36,14 @@ void write_hdr(const std::string& path, std::span<const Vec3> linear);
 std::string scene_json(const std::string& scene, const scene::SceneState& state, const hal::RenderConfig& config,
                        const std::vector<scene::Camera>& cameras);
 
+// Display settings, by the names that the flags and "look" in a scene file have. They never change the linear image.
+struct LookSettings {
+    std::optional<std::string> tone_map, film_stock, lut;  // the last one is a path
+    std::optional<float> exposure_ev, grain, bloom, bloom_threshold, halation, vignette, chromatic_aberration;
+};
+// kFilm* of tonemap.h, or nothing for an unknown name.
+std::optional<std::uint32_t> film_stock(const std::string& name);
+
 // A lens profile: the camera's sensor and lens, any of which may be left out. See examples/lenses.
 struct LensProfile {
     std::optional<float> sensor_height_mm, focal_length_mm, f_stop, focus_distance;
@@ -73,6 +81,19 @@ struct RunInfo {
     double total_ms = 0.0;            // this frame's setup + warm-up + upload + render, without file output
     double io_ms = 0.0;               // writing this frame's files, on another thread
 };
-std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats);
+// What is known before anything is rendered: what the image will lack, and whether there is room for it.
+struct Preflight {
+    std::vector<std::string> warnings;  // of the files that were read, and about the estimate
+    std::vector<hal::DroppedFeature> dropped;
+    std::optional<hal::MemoryEstimate> memory;
+    // Names what --strict does not accept: "dropped_features", "memory_budget".
+    std::vector<std::string> problems() const;
+};
+// With `preflight`, the document has its members, too.
+std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats, const Preflight* preflight = nullptr);
+// "warnings", "dropped_features" and "memory_estimate", for an object that something else is in as well.
+std::string preflight_members(const Preflight& preflight);
+// The document of a run that renders nothing. `refused`: because of --strict.
+std::string preflight_json(const RunInfo& info, const Preflight& preflight, bool refused);
 
 }  // namespace sora::io

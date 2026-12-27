@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 #include "core/bevel.hpp"
@@ -10,6 +11,7 @@
 #include "io/io.hpp"
 #include "io/json_object.hpp"
 #include "io/obj.hpp"
+#include "io/scene_file.hpp"
 
 namespace sora::io {
 
@@ -25,21 +27,50 @@ void assign(T& target, const std::optional<T>& value) {
 // Height that white stands for in a bump map, as a share of the width of the image. The format does not say.
 constexpr float kBumpHeight = 0.01f;
 
-class SceneFile {
+class Reader {
 public:
-    explicit SceneFile(const std::string& path) : directory_(std::filesystem::path(path).parent_path()) {}
+    explicit Reader(const std::string& path) : directory_(std::filesystem::path(path).parent_path()) {}
 
-    Program load(JsonObject root) {
-        if (auto camera = root.object("camera")) read_camera(*camera);
-        assign_environment(root);
+    SceneFile load(JsonObject root) {
+        SceneFile file;
+        auto camera = root.object("camera");
+        // First, so that everything else may add to it or change it.
+        std::optional<JsonObject> overrides;
+        if (root.is_string("gltf")) {
+            gltf_ = add_gltf(builder_, resolve(*root.string("gltf")), camera.has_value());
+        } else if (auto o = root.object("gltf")) {
+            const auto path = o->string("path");
+            if (!path) o->fail("path", "is missing");
+            overrides = o->object("material_overrides");
+            o->finish();
+            gltf_ = add_gltf(builder_, resolve(*path), camera.has_value());
+        }
+        file.own_camera = camera.has_value() || !gltf_.data;
+        if (camera) read_camera(*camera);
+        bool lit = assign_environment(root);
         if (auto fog = root.object("fog")) read_fog(*fog);
-        if (auto sun = root.object("sun")) read_sun(*sun);
+        if (auto sun = root.object("sun")) read_sun(*sun), lit = true;
+        if (auto look = root.object("look")) file.look = read_look(*look);
         each(root, "textures", [&](const std::string& name, JsonObject& o) { read_texture(name, o); });
         each(root, "materials", [&](const std::string& name, JsonObject& o) { read_material(name, o); });
+        if (overrides) read_overrides(*overrides);
         each(root, "meshes", [&](const std::string& name, JsonObject& o) { read_mesh(name, o); });
         for (JsonObject& o : root.objects("instances")) read_instance(o);
         root.finish();
-        return builder_.finish();
+        if (!gltf_.data) {
+            file.scene.program = builder_.finish();
+            return file;
+        }
+        file.scene.program = builder_.finish(gltf_animation(gltf_.data));
+        file.scene.data = gltf_.data;
+        file.warnings = gltf_.data->warnings;
+        for (const auto& [name, handle] : materials_)
+            if (!used_materials_.contains(name))
+                file.warnings.push_back("the material \"" + name + "\" changes nothing: no instance has it, and the glTF file "
+                                        "draws nothing with a material of that name");
+        // Whoever says how the scene is lit gets no other light.
+        if (!lit) light_if_dark(file.scene.program.session, file.warnings);
+        return file;
     }
 
 private:
@@ -86,6 +117,11 @@ private:
         assign(c.position, o.triple("position"));
         assign(c.target, o.triple("target"));
         assign(c.up, o.triple("up"));
+        // Half a camera would silently be completed by defaults that have nothing to do with the file.
+        for (const char* key : {"position", "target"})
+            if (gltf_.data && !o.triple(key))
+                o.fail(key, "is missing: beside \"gltf\", \"camera\" stands for the camera of that file altogether. Leave "
+                            "\"camera\" out to keep that one, and set its lens and shutter with a lens profile or flags");
         const auto position_end = o.triple("position_end"), target_end = o.triple("target_end"), up_end = o.triple("up_end");
         if (position_end || target_end || up_end)
             c.end = CameraPose{position_end.value_or(c.position), target_end.value_or(c.target), up_end.value_or(c.up)};
@@ -110,10 +146,12 @@ private:
         builder_.delta.set_camera(c);
     }
 
-    void assign_environment(JsonObject& root) {
-        if (const auto radiance = root.triple("environment")) builder_.delta.set_environment(*radiance);
+    // Does the file say anything about it?
+    bool assign_environment(JsonObject& root) {
+        const auto radiance = root.triple("environment");
+        if (radiance) builder_.delta.set_environment(*radiance);
         auto o = root.object("environment_map");
-        if (!o) return;
+        if (!o) return radiance.has_value();
         const auto image = o->string("image");
         auto sky = o->object("sky");
         if (image.has_value() == sky.has_value()) o->fail("image", "or \"sky\" is needed, and not both");
@@ -141,6 +179,32 @@ private:
         }
         o->finish();
         builder_.delta.set_environment_map(std::move(map));
+        return true;
+    }
+
+    LookSettings read_look(JsonObject& o) {
+        LookSettings l;
+        l.tone_map = o.string("tone_map");
+        if (l.tone_map && *l.tone_map != "agx" && *l.tone_map != "film") o.fail("tone_map", "must be \"agx\" or \"film\"");
+        l.film_stock = o.string("film_stock");
+        if (l.film_stock && l.tone_map != "film") o.fail("film_stock", "needs \"tone_map\": \"film\"");
+        if (l.film_stock && !film_stock(*l.film_stock)) o.fail("film_stock", "is unknown: " + *l.film_stock);
+        if (const auto lut = o.string("lut")) l.lut = resolve(*lut);
+        l.exposure_ev = o.number("exposure_ev");
+        l.bloom_threshold = o.number("bloom_threshold");
+        if (l.bloom_threshold && !(*l.bloom_threshold >= 0.0f)) o.fail("bloom_threshold", "must not be negative");
+        const auto strength = [&](const char* key) {
+            const auto value = o.number(key);
+            if (value && !(*value >= 0.0f && *value <= 1.0f)) o.fail(key, "must be from 0 to 1");
+            return value;
+        };
+        l.grain = strength("grain");
+        l.bloom = strength("bloom");
+        l.halation = strength("halation");
+        l.vignette = strength("vignette");
+        l.chromatic_aberration = strength("chromatic_aberration");
+        o.finish();
+        return l;
     }
 
     void read_fog(JsonObject& o) {
@@ -199,8 +263,46 @@ private:
         textures_[name] = texture(resolve(*image), space == "srgb");
     }
 
+    // A name that the glTF file draws with stands for its material there, which keeps what the scene file does not mention.
     void read_material(const std::string& name, JsonObject& o) {
-        MaterialDesc m = make_material(vec3(0.8f));
+        if (change_gltf_material(name, o)) return;
+        auto [values, spot] = read_material_values(o, make_material(vec3(0.8f)));
+        const auto handle = builder_.material(values);
+        if (spot) builder_.delta.set_spot(handle, *spot);
+        materials_.insert({name, handle});
+    }
+
+    void read_overrides(JsonObject& overrides) {
+        for (const std::string& name : overrides.keys()) {
+            auto o = overrides.object(name);
+            if (!o) overrides.fail(name, "must be an object");
+            if (materials_.contains(name)) overrides.fail(name, "is changed by \"materials\" as well");
+            if (!change_gltf_material(name, *o)) {
+                std::string known;
+                for (const GltfMaterialSlot& m : gltf_.materials)
+                    if (!m.name.empty()) known += (known.empty() ? "" : ", ") + m.name;
+                overrides.fail(name, "names no material that the glTF file draws with; its names are: " +
+                                         (known.empty() ? "none" : known));
+            }
+            o->finish();
+        }
+    }
+
+    // Changes all materials of the glTF file that have this name, if there are any. Its animation knows nothing but their
+    // handles, so this holds in every frame and in every part of the shutter interval.
+    bool change_gltf_material(const std::string& name, JsonObject& o) {
+        for (const GltfMaterialSlot& m : gltf_.materials) {
+            if (name.empty() || m.name != name) continue;
+            const auto [values, spot] = read_material_values(o, m.values);
+            builder_.delta.set_material(m.handle, values);
+            if (spot) builder_.delta.set_spot(m.handle, *spot);
+            materials_.insert({name, m.handle});
+            used_materials_.insert(name);
+        }
+        return materials_.contains(name);
+    }
+
+    std::pair<MaterialDesc, std::optional<SpotDesc>> read_material_values(JsonObject& o, MaterialDesc m) {
         assign(m.base_color, o.scale("base_color"));
         assign(m.roughness, o.number("roughness"));
         assign(m.metallic, o.number("metallic"));
@@ -222,6 +324,10 @@ private:
         assign(m.transmission_roughness, o.number("transmission_roughness"));
         assign(m.thin, o.integer("thin"));
         const auto reference = [&](const std::string& key, std::uint32_t& target) {
+            if (o.null(key)) {  // without the texture that a glTF file has there
+                target = kNoTexture;
+                return;
+            }
             const auto texture_name = o.string(key);
             if (!texture_name) return;
             const auto it = textures_.find(*texture_name);
@@ -235,9 +341,7 @@ private:
         reference("normal_texture", m.normal_tex);
         auto spot = o.object("spot");
         if (spot && is_black(m.emission)) o.fail("spot", "needs an emission");
-        const auto handle = builder_.material(m);
-        if (spot) builder_.delta.set_spot(handle, read_spot(*spot));
-        materials_.insert({name, handle});
+        return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt};
     }
 
     Handle<MaterialDesc> obj_material(const ObjMaterial& source) {
@@ -324,6 +428,7 @@ private:
         if (!mesh_name || mesh == meshes_.end()) o.fail("mesh", "must name a mesh");
         const auto material = materials_.find(material_name.value_or(""));
         if (material_name && material == materials_.end()) o.fail("material", "names no material: " + *material_name);
+        if (material_name) used_materials_.insert(*material_name);
         MotionTransform transform = still(identity());
         if (auto open = o.object("transform")) transform = still(read_transform(*open));
         if (auto close = o.object("transform_close")) transform.close = read_transform(*close);
@@ -339,20 +444,24 @@ private:
 
     std::filesystem::path directory_;
     Builder builder_;
+    GltfPart gltf_;  // without data if the file has no "gltf" key
     std::map<std::pair<std::string, bool>, std::uint32_t> images_;  // by path and whether it is sRGB
     std::map<std::string, std::uint32_t> bumps_;
     std::map<std::string, std::uint32_t> textures_;
     std::map<std::string, Handle<MaterialDesc>> materials_;
+    std::set<std::string> used_materials_;
     std::map<std::string, std::vector<Part>> meshes_;
     std::optional<Handle<MaterialDesc>> default_material_;
 };
 
 }  // namespace
 
-scene::Program load_scene(const std::string& path) {
+SceneFile load_scene_file(const std::string& path) {
     @autoreleasepool {
-        return SceneFile(path).load(JsonObject::load(path, "scene JSON"));
+        return Reader(path).load(JsonObject::load(path, "scene JSON"));
     }
 }
+
+scene::Program load_scene(const std::string& path) { return std::move(load_scene_file(path).scene.program); }
 
 }  // namespace sora::io

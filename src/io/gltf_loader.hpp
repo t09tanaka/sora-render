@@ -5,12 +5,14 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "core/scene.hpp"
+#include "core/scene_builder.hpp"
 #include "core/skinning.hpp"
 
 namespace sora::io {
@@ -72,5 +74,24 @@ struct GltfScene {
 
 // Throws std::runtime_error for unreadable, malformed or unsupported files.
 GltfScene load_gltf(const std::string& path);
+
+// A material that something in the file is drawn with. Names need not be unique, and may be missing.
+struct GltfMaterialSlot {
+    std::string name;
+    scene::Handle<scene::MaterialDesc> handle;
+    scene::MaterialDesc values;
+};
+struct GltfPart {
+    std::shared_ptr<GltfData> data;
+    std::vector<GltfMaterialSlot> materials;
+};
+// Adds what the file draws to a scene that is still being built, without any light of its own accord. The animation only
+// refers to materials by their handles, so whatever `builder` makes of a material later on holds at all times. With
+// `own_camera` the scene has a camera already: that of the file is not read and does not move it.
+GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_camera);
+// Program::evaluate() for such a scene.
+std::function<scene::SceneDelta(float)> gltf_animation(std::shared_ptr<const GltfData> data);
+// Lights a scene without an emissive surface by a uniform environment, and says so.
+void light_if_dark(scene::SceneSession& session, std::vector<std::string>& warnings);
 
 }  // namespace sora::io

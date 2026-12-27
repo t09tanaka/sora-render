@@ -63,6 +63,13 @@ public:
         if (has_nul(value)) fail(key, "must not contain a NUL character");
         return std::string([value UTF8String]);
     }
+    bool is_string(const std::string& key) const { return [values_[@(key.c_str())] isKindOfClass:[NSString class]]; }
+    // Is the value null? If it is, the key counts as read.
+    bool null(const std::string& key) {
+        if (![values_[@(key.c_str())] isKindOfClass:[NSNull class]]) return false;
+        take(key);
+        return true;
+    }
     std::optional<JsonObject> object(const std::string& key) {
         id value = take(key);
         if (!value) return {};

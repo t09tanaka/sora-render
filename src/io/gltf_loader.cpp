@@ -952,7 +952,7 @@ std::uint32_t GltfScene::shutter_steps(float open_sec, float close_sec, std::uin
     return std::min(whole_parts(std::min(most, 1e6)), kMaxShutterSteps);
 }
 
-GltfScene load_gltf(const std::string& path) {
+GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_camera) {
     Document doc = open_document(path);
     const Json& root = doc.root;
     auto data = std::make_shared<GltfData>();
@@ -1003,16 +1003,15 @@ GltfScene load_gltf(const std::string& path) {
         visible.erase(std::unique(visible.begin(), visible.end()), visible.end());
     }
 
-    GltfScene result;
-    scene::SceneSession& session = result.program.session;
-    scene::SceneDelta initial;
+    GltfPart result;
+    scene::SceneSession& session = builder.program.session;
+    scene::SceneDelta& initial = builder.delta;
 
     const auto& material_list = root.list("materials");
     Textures textures(doc, session, initial, data->warnings);
     std::vector<GltfMaterial> material_values;
     for (const Json& m : material_list) material_values.push_back(load_material(m, textures, data->warnings));
     std::map<std::size_t, scene::Handle<scene::MaterialDesc>> material_handles;
-    bool lit = false;
     // `index` material_list.size() stands for the default material of glTF.
     const auto material = [&](std::optional<std::size_t> index) {
         const std::size_t key = index.value_or(material_list.size());
@@ -1022,8 +1021,9 @@ GltfScene load_gltf(const std::string& path) {
         if (inserted) {
             it->second = session.reserve_material();
             initial.set_material(it->second, value);
+            const Json* name = index ? material_list[*index].find("name") : nullptr;
+            result.materials.push_back({name ? name->string : "", it->second, value});
         }
-        lit = lit || !is_black(value.emission);
         return it->second;
     };
 
@@ -1045,7 +1045,7 @@ GltfScene load_gltf(const std::string& path) {
 
     for (const std::size_t n : visible) {
         const Json& node = nodes[n];
-        if (const auto c = reference(node, "camera", cameras.size()); c && !data->camera_node) {
+        if (const auto c = reference(node, "camera", cameras.size()); c && !own_camera && !data->camera_node) {
             const Json* perspective = cameras[*c].find("perspective");
             if (!perspective) {
                 data->warnings.push_back("orthographic cameras are not supported");
@@ -1127,22 +1127,37 @@ GltfScene load_gltf(const std::string& path) {
     }
     if (instances == 0) fail("no triangles in the scene");
 
-    if (!lit) {
-        initial.set_environment(vec3(0.8f));
-        data->warnings.push_back("no emissive surface, lit by a uniform environment instead");
-    }
-    if (!data->camera_node) {
+    if (!own_camera && !data->camera_node) {
         data->camera.vfov_deg = 40.0f;
         data->camera.target = (low + high) * 0.5f;
         const float radius = std::max(0.5f * length(high - low), 1e-3f);
         data->camera.position = data->camera.target + vec3(0, 0, 1.1f * radius / std::sin(20.0f * kPi / 180.0f));
         data->warnings.push_back("no camera, framed around the geometry");
     }
-    initial.set_camera(data->camera);
-    session.commit(initial);
+    if (!own_camera) initial.set_camera(data->camera);
     result.data = data;
-    result.program.evaluate = [data = result.data](float t) { return pose(*data, t, t); };
     return result;
+}
+
+std::function<scene::SceneDelta(float)> gltf_animation(std::shared_ptr<const GltfData> data) {
+    return [data = std::move(data)](float t) { return pose(*data, t, t); };
+}
+
+void light_if_dark(scene::SceneSession& session, std::vector<std::string>& warnings) {
+    const scene::SceneState& state = *session.current().state;
+    for (const auto& slot : state.instances)
+        if (slot.value && !is_black(state.materials[slot.value->material.index].value->emission)) return;
+    session.commit(scene::SceneDelta().set_environment(vec3(0.8f)));
+    warnings.push_back("no emissive surface, lit by a uniform environment instead");
+}
+
+GltfScene load_gltf(const std::string& path) {
+    scene::Builder builder;
+    const GltfPart part = add_gltf(builder, path, false);
+    builder.program.session.commit(builder.delta);
+    light_if_dark(builder.program.session, part.data->warnings);
+    builder.program.evaluate = gltf_animation(part.data);
+    return {std::move(builder.program), part.data};
 }
 
 }  // namespace sora::io
