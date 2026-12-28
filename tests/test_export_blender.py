@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -218,6 +219,26 @@ class Materials(unittest.TestCase):
         self.assertEqual([entry[k] for k in ("base_color", "roughness", "metallic", "normal_strength")],
                          [[1, 1, 1], 1, 1, 0.7])
         self.assertEqual(self.warnings, [])
+
+    def test_an_image_that_cannot_be_read_takes_its_value_along(self):
+        for name in ("color", "bumps"):
+            node = self.image(name)
+            node.image.name_full, node.image.size = name, (0, 0)
+            if name == "color":
+                self.shader.link("Base Color", node)
+            else:
+                bumps = Node("NORMAL_MAP", ("Strength",), space="TANGENT").link("Color", node)
+                bumps.inputs["Strength"].default_value = 0.7
+                self.shader.link("Normal", bumps)
+        rough = self.image("rough")
+        rough.image.name_full, rough.image.size, rough.image.has_data = "rough", (2, 2), True
+        self.shader.link("Roughness", Node("SEPARATE_COLOR").link(0, rough), "Green")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(exporter, "drawn_materials", return_value={"paint": self.material}), \
+                mock.patch.object(exporter, "write_image", return_value="linear"):
+            _, materials = exporter.export_textures(None, Path(directory) / "images", self.warnings)
+        self.assertEqual(materials, {"paint": {"roughness": 1, "roughness_tex": "rough"}})
+        self.assertEqual(self.warnings, [f"paint: the image {name} cannot be read" for name in ("color", "bumps")])
 
     def test_alpha_counts_only_if_it_is_connected(self):
         color = self.image()

@@ -364,7 +364,7 @@ def export_textures(bpy, folder, warnings):
                     textures[stem] = {"image": f"{folder.name}/{stem}.png", "color_space": space}
             if names[identity] is None:
                 entry.pop(key)
-                entry.pop(key.removesuffix("_tex"), None)
+                entry.pop("normal_strength" if key == "normal_texture" else key.removesuffix("_tex"), None)
             else:
                 entry[key] = names[identity]
         if any(key.endswith(("_tex", "_texture")) for key in entry):
