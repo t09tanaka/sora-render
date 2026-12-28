@@ -268,7 +268,8 @@ to local processes and to other machines; `--chunk-size` sets another length. Ea
 it has delivered one. A chunk that fails is tried again, on another node if there is one. Only a node that cannot be reached or does not run `sora-cli` is given up, after two
 failures in a row; chunks that fail by themselves, such as those with invalid samples (exit code 3), cost no node.
 Nodes need the same build of `sora-cli` and an SSH login without a password. The frames come back through that
-connection and get the names that a single process would give them. Two processes on one GPU (`--local 2`) save a
+connection and get the names that a single process would give them. `--out-hdr`, `--out-exr`, `--out-albedo` and
+`--out-normal` work as `--out` does, in front of the `--`. Two processes on one GPU (`--local 2`) save a
 little, because one renders while the other starts or ends. Naming an SSH node twice saves more, because one sends
 its frames while the other renders. A frame of 1280 x 720 is about 0.6 MB as QOI: a network that carries less than
 80 MB/s takes longer for it than the GPU.

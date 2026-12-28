@@ -49,8 +49,11 @@ CHUNK_SIZES = 64, 256  # the least and the most that chunk_size() returns
 WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--diagnostics-json", "--export-scene-json", "--dry-run", "--shot-json", "--lut",
+                    "--out-exr", "--out-albedo", "--out-normal", "--diagnostics-json", "--export-scene-json", "--dry-run", "--shot-json", "--lut",
                     "--lens-profile"}
+# Those that name a file with an image for every frame, and what it is called on the node.
+IMAGES = {"--out": "image", "--out-hdr": "linear", "--out-exr": "beauty", "--out-albedo": "albedo",
+          "--out-normal": "normal"}
 SWITCHES = {"--strict"}  # the options of sora-cli that take no value
 SCENE_OPTIONS = "--gltf", "--scene-file"  # these name a file, too
 # Where the time of a node goes. other_ms: launching sora-cli, its last files, and the way back.
@@ -163,8 +166,7 @@ def numbered(path, frame):
 def render_chunk(args, node, chunk):
     """Renders a chunk on a node, puts its frames in their place and returns where the time went."""
     started = time.monotonic()
-    outputs = {option: (f"{name}{path.suffix}", path)
-               for option, name, path in (("--out", "image", args.out), ("--out-hdr", "linear", args.out_hdr)) if path}
+    outputs = {option: (f"{IMAGES[option]}{path.suffix}", path) for option, path in args.images.items()}
     inputs = {option: (f"{name}{path.suffix}", path)
               for option, name, path in (("--shot-json", "shot", args.shot_json), ("--lut", "look", args.lut),
                                          ("--lens-profile", "lens", args.lens_profile)) if path}
@@ -449,6 +451,10 @@ def parse_args(argv=None):
     parser.add_argument("--frame-range", type=frame_range, required=True, metavar="START:COUNT")
     parser.add_argument("--out", type=Path, help="tone-mapped frames, .png or .qoi")
     parser.add_argument("--out-hdr", type=Path, help="linear frames, .bin")
+    parser.add_argument("--out-exr", type=Path, help="linear frames, .exr; with --aov on behind the --, also the layers "
+                                                     "of the first surface")
+    parser.add_argument("--out-albedo", type=Path, help="albedo of the first surface, .bin or .exr")
+    parser.add_argument("--out-normal", type=Path, help="normal of the first surface, .bin or .exr")
     parser.add_argument("--local", type=not_negative, help="processes on this machine; default: 1, or 0 with --ssh")
     parser.add_argument("--ssh", type=SshNode, action="append", default=[], metavar="HOST[:PATH]",
                         help="a node and its sora-cli; repeat it for more nodes, or for two processes on one")
@@ -474,8 +480,9 @@ def parse_args(argv=None):
         options = {option: value[0] if value else None for option, *value in options_of(args.cli_args)}
     except ValueError as error:
         parser.error(f"behind the --, {error}")
-    if not args.out and not args.out_hdr:
-        parser.error("pass --out and / or --out-hdr")
+    args.images = {option: path for option in IMAGES if (path := getattr(args, option[2:].replace("-", "_")))}
+    if not args.images:
+        parser.error(f"pass at least one of {', '.join(IMAGES)}")
     for path in filter(None, (args.shot_json, args.lut, args.lens_profile, args.baseline)):
         if not path.is_file():
             parser.error(f"{path} does not exist")
@@ -498,7 +505,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     baseline = load_baseline(args) if args.baseline else None
-    for path in filter(None, (args.out, args.out_hdr)):
+    for path in args.images.values():
         path.parent.mkdir(parents=True, exist_ok=True)
     chunks, records = split(args.frame_range, args.chunk), []
 

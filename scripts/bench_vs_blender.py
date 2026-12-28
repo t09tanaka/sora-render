@@ -54,7 +54,7 @@ DEFAULT_SPP = {"pt": 64, "fast": 1}
 # Options of sora-cli that the harness sets itself, and those that change the image on purpose.
 RESERVED_OPTIONS = {"--scene", "--backend", "--mode", "--width", "--height", "--spp", "--max-bounces", "--seed",
                     "--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--export-scene-json", "--diagnostics-json", "--shot-json", "--lut", "--grain",
+                    "--out-exr", "--out-albedo", "--out-normal", "--export-scene-json", "--diagnostics-json", "--shot-json", "--lut", "--grain",
                     "--bloom", "--bloom-threshold", "--halation", "--vignette", "--ca", "--aperture", "--f-stop",
                     "--focus-distance", "--aperture-blades", "--shutter-angle", "--shutter-steps", "--sensor",
                     "--focal-length", "--lens-profile", "--anamorphic", "--catseye", "--distortion", "--distortion-k2",
