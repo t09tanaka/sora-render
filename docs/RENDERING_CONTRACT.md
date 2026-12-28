@@ -344,7 +344,8 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
 
 ## 9. Fog
 
-- The extinction at height `y` is `density * exp(-height_falloff * (y - base_height))` per unit of length. `density = 0`
+- The extinction at height `y` is `density * exp(-height_falloff * (y - base_height))` per unit of length, with an exponent
+  of at most 60: from there on down it is the same everywhere. `density = 0`
   means no fog, down to the last bit of the image. Fog fills everything but the inside of glass.
 - Any segment of a path, shadow rays included, is dimmed by `T = exp(-integral of the extinction)`, in closed form.
 - The part `scatter_albedo` of what is lost is scattered, once. It comes

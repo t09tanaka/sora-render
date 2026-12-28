@@ -23,20 +23,27 @@ SORA_HD bool operator==(Fog a, Fog b) {
            a.base_height == b.base_height && a.anisotropy_g == b.anisotropy_g;
 }
 
-// Goes to zero far above the ground. Far below it, where nothing passes anyway, it stops growing.
+// Goes to zero far above the ground. Far below it, it stops growing, and is the same everywhere from there on down. All of
+// the functions below know about that.
+SORA_CONSTANT float kFogLimit = 60.0f;  // of the exponent
 SORA_HD float fog_density(Fog f, float y) {
-    return f.density * f_exp(f_min(f.height_falloff * (f.base_height - y), 60.0f));
+    return f.density * f_exp(f_min(f.height_falloff * (f.base_height - y), kFogLimit));
 }
 
 // Integral of the density along a segment, in closed form. That is taken from the lower end, where the fog is densest, so
 // that nothing grows on the way: density(low) * (1 - exp(-x)) / rate with x = rate * distance. Rays without an end are
 // nothing special.
 SORA_HD float fog_depth(Fog f, Vec3 origin, Vec3 direction, float distance) {
-    float rate = f_abs(f.height_falloff * direction.y), x = rate * distance;
+    float rate = f_abs(f.height_falloff * direction.y);
     float low = direction.y < 0.0f ? origin.y + direction.y * distance : origin.y;
+    // The part at the lower end where the density no longer changes.
+    float beyond = f.height_falloff * (f.base_height - low) - kFogLimit, density = fog_density(f, low), even = 0.0f;
+    if (beyond > 0.0f) even = beyond < rate * distance ? beyond / rate : distance;
+    float rest = f_max(distance - even, 0.0f), x = rate * rest;  // rounding must not make it negative
+    even = f_min(even, 1e30f / f_max(density, 1.0f));  // nothing passes, but the depth has to remain a number
     // How long the segment would be if the fog were as dense everywhere.
-    float reach = x < 1e-2f ? distance * (1.0f - x * (0.5f - x * (1.0f / 6.0f))) : (1.0f - f_exp(-x)) / rate;
-    return fog_density(f, low) * reach;
+    float reach = x < 1e-2f ? rest * (1.0f - x * (0.5f - x * (1.0f / 6.0f))) : (1.0f - f_exp(-x)) / rate;
+    return density * (even + reach);
 }
 
 // Part of the light that passes a segment.
@@ -106,17 +113,26 @@ SORA_HD DistanceSample sample_fog_transmittance(Fog f, Vec3 origin, Vec3 directi
     DistanceSample r;
     r.distance = t_max;
     r.pdf = 0.0f;
-    float distance;
-    if (above < 60.0f) {
-        // The distance in fog that is as dense everywhere as at the origin, and what the change of density makes of it.
-        float even = f_min(depth / fog_density(f, origin.y), 1e30f);
-        distance = even * log_ratio(f_min(rate * even, 0.99999994f));
-    } else if (rate < 0.0f) {
-        // From so far above that the density there is no number any more.
-        distance = f_max((f_log(depth * -rate / f.density) + above) / -rate, 0.0f);
+    if (!(opacity > 0.0f)) return r;  // so there is a density at the end where the fog is densest
+    // The distance in fog that is as dense everywhere as at the origin, and what the change of density makes of it. Where
+    // that is little, or the segment short, the two are the same, and samples are spread evenly over very thin fog.
+    float here = fog_density(f, origin.y), even = f_min(depth / here, 1e38f), distance;
+    if (rate < 0.0f) {
+        // From far above, the density at the origin is too small for that distance to be a number.
+        distance = depth * -rate < 1e10f * here ? even * log_ratio(rate * even)
+                                                : (f_log(depth * -rate) - f_log(f.density) + above) / -rate;
+        // Beyond the height where the density stops growing, what is left of the depth takes its share of an even one.
+        float limit = f_max((kFogLimit + above) / -rate, 0.0f);
+        if (distance > limit) {
+            float most = f.density * f_exp(kFogLimit);
+            distance = limit + f_max(depth - (most - here) / -rate, 0.0f) / most;
+        }
     } else {
-        return r;  // nor does it become one: less than 1e-12 of the light is stopped
+        // Upwards, the density only begins to fall at that height.
+        float limit = rate > 0.0f ? f_max((-kFogLimit - above) / rate, 0.0f) : 0.0f, rest = even - limit;
+        distance = rest > 0.0f ? limit + rest * log_ratio(f_min(rate * rest, 0.99999994f)) : even;
     }
+    distance = f_max(distance, 0.0f);
     r.distance = f_min(distance, t_max);
     r.pdf = fog_stop_pdf(f, origin, direction, r.distance, opacity);
     return r;

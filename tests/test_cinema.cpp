@@ -168,6 +168,75 @@ void test_refraction() {
     }
 }
 
+// Fog so far up that hardly anything is there, and so far down that its density has stopped growing: density, depth and the
+// inverse of the depth describe the same fog, held against double precision.
+void test_fog_extremes() {
+    std::printf("fog far above and far below\n");
+    struct Case {
+        const char* name;
+        float density, falloff, base, y, dy, end;
+    };
+    const Case cases[] = {
+        {"down from where a float ends", 1e-6f, 1, 0, 59, -1, 1e30f},
+        {"down from just as high, slanted", 1e-3f, 0.5f, 0, 119, -0.4f, 1e30f},
+        {"down from far above", 1e-6f, 1, 0, 200, -1, 1e30f},
+        {"up from far above", 1e3f, 1, 0, 65, 1, 1e30f},
+        {"level, far above", 1e3f, 1, 0, 62, 0, 50},
+        {"up, hardly thinner", 1e-9f, 1e-4f, 0, 1, 0.5f, 100},
+        {"below", 1e-28f, 1, 66, 0, -1, 10},
+        {"below, level", 1e-28f, 1, 66, 0, 0, 40},
+        {"below, upwards", 1e-28f, 1, 66, -30, 1, 20},
+        {"into it", 1e-27f, 0.5f, 130, 20, -1, 60},
+        {"into it, without an end", 1e-28f, 1, 66, 8, -0.6f, 1e30f},
+        {"out of it", 1e-27f, 0.5f, 130, -5, 0.8f, 200},
+        {"out of it, without an end", 1e-28f, 1, 66, 0, 1, 1e30f},
+    };
+    for (const Case& c : cases) {
+        Fog fog{};
+        fog.density = c.density;
+        fog.height_falloff = c.falloff;
+        fog.base_height = c.base;
+        const Vec3 o{0, c.y, 0}, d{std::sqrt(1 - c.dy * c.dy), c.dy, 0};
+        const double rate = double{c.falloff} * double{c.dy}, start = double{c.falloff} * (double{c.base} - double{c.y});
+        const auto density = [&](double t) { return double{c.density} * std::exp(std::min(start - rate * t, 60.0)); };
+        // Of the part where it changes, from its denser end.
+        const auto change = [&](double from, double to) {
+            return rate == 0 ? density(from) * (to - from)
+                             : std::max(density(from), density(to)) * -std::expm1(-std::abs(rate) * (to - from)) / std::abs(rate);
+        };
+        const auto depth = [&](double t) {
+            const double bend = rate == 0 ? (start > 60 ? t : 0) : std::clamp((start - 60) / rate, 0.0, t);
+            if (rate == 0) return density(0) * t;
+            return rate > 0 ? density(0) * bend + change(bend, t) : change(0, bend) + density(t) * (t - bend);
+        };
+        const double end = double{c.end}, opacity = -std::expm1(-depth(end));
+        const float found = fog_opacity(fog, o, d, c.end);
+        near(std::string(c.name) + ": opacity", static_cast<double>(found) / opacity, 1, 1e-3);
+        double apart = 0, wrong = 0, sum = 0, last = 0, last_pdf = static_cast<double>(fog_stop_pdf(fog, o, d, 0.0f, found));
+        constexpr int kSteps = 4000;
+        int missing = 0;
+        for (int i = 0; i < kSteps; ++i) {
+            const float u = (static_cast<float>(i) + 0.5f) / kSteps;
+            const DistanceSample s = sample_fog_transmittance(fog, o, d, c.end, found, u);
+            if (!(s.pdf > 0.0f && std::isfinite(s.pdf))) {
+                ++missing;
+                continue;
+            }
+            const double t = static_cast<double>(s.distance), pdf = static_cast<double>(s.pdf);
+            apart = std::max(apart, std::abs(-std::expm1(-depth(t)) / opacity - double{u}));
+            wrong = std::max(wrong, std::abs(pdf * opacity / (density(t) * std::exp(-depth(t))) - 1));
+            sum += 0.5 * (pdf + last_pdf) * (t - last);
+            last = t;
+            last_pdf = pdf;
+        }
+        CHECK(missing == 0);
+        near(std::string(c.name) + ": share before the sample", apart, 0, 1e-3);
+        near(std::string(c.name) + ": density of the samples", wrong, 0, 1e-3);
+        // From nothing on, which takes long far above, up to the last sample: all but half a step.
+        near(std::string(c.name) + ": integral of the density", sum, 1 - 0.5 / kSteps, 2e-2);
+    }
+}
+
 // Points in the fog by the closed-form inverse of what it stops, for any direction, height and length, u = 1 included,
 // which rounding on a GPU may lead to.
 void test_fog_distances() {
@@ -177,7 +246,7 @@ void test_fog_distances() {
         for (float falloff : {0.0f, 1e-4f, 0.12f, 5.0f})
             for (float dy : {-1.0f, -0.3f, -1e-4f, 0.0f, 1e-4f, 0.3f, 1.0f})
                 for (float y : {-1.0f, 0.5f, 20.0f, 1000.0f})
-                    for (float end : {0.01f, 7.0f, 900.0f, 1e30f}) {
+                    for (float end : {0.01f, 7.0f, 900.0f, 3.7e29f, 1e30f}) {
                         Fog fog{};
                         fog.density = density;
                         fog.height_falloff = falloff;
@@ -186,6 +255,8 @@ void test_fog_distances() {
                         const Vec3 o{0, y, 0}, d{std::sqrt(1 - dy * dy), dy, 0};
                         const float opacity = fog_opacity(fog, o, d, end);
                         CHECK(opacity >= 0.0f && opacity <= 1.0f);
+                        const float all = fog_depth(fog, o, d, end);
+                        CHECK(all >= 0.0f && std::isfinite(all));
                         for (float u : {0.0f, 1e-6f, 0.25f, 0.5f, 0.75f, 0.99999994f, 1.0f}) {
                             const DistanceSample s = sample_fog_transmittance(fog, o, d, end, opacity, u);
                             CHECK(s.distance >= 0.0f && s.distance <= end);
@@ -938,24 +1009,19 @@ void test_zero_normals() {
 
 }  // namespace
 
-int main() {
+// Every part, or only those that are named. They do not depend on each other.
+int main(int argc, char** argv) {
     metal = hal::make_metal_backend();
     cpu = hal::make_cpu_backend();
-    test_texture_lookup();
-    test_refraction();
-    test_fog_arithmetic();
-    test_fog_distances();
-    test_texture_render();
-    test_enclosure();
-    test_cutouts();
-    test_glass();
-    test_environment();
-    test_fog();
-    test_everything();
-    test_fast_against_reference();
-    test_fast_sequences();
-    test_rejections();
-    test_cameras();
-    test_zero_normals();
+    const std::pair<std::string, void (*)()> parts[] = {
+        {"lookup", test_texture_lookup}, {"refraction", test_refraction}, {"arithmetic", test_fog_arithmetic},
+        {"distances", test_fog_distances}, {"extremes", test_fog_extremes}, {"textures", test_texture_render},
+        {"enclosure", test_enclosure}, {"cutouts", test_cutouts}, {"glass", test_glass}, {"environment", test_environment},
+        {"fog", test_fog}, {"everything", test_everything}, {"fast", test_fast_against_reference},
+        {"sequences", test_fast_sequences}, {"rejections", test_rejections}, {"cameras", test_cameras},
+        {"normals", test_zero_normals},
+    };
+    for (const auto& [name, run] : parts)
+        if (argc == 1 || std::find(argv + 1, argv + argc, name) != argv + argc) run();
     return test::finish();
 }
