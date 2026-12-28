@@ -18,6 +18,10 @@ struct SceneFile {
     bool own_camera = true;
     LookSettings look;
     std::vector<std::string> warnings;  // of the glTF file, and about materials that change nothing
+    // What "instances" say about themselves: their "name", and the slots of those with "subject": true. The names of
+    // what a glTF file draws are in scene.data.
+    std::vector<scene::InstanceName> names;
+    std::vector<std::uint32_t> subjects;
 };
 // Throws as load_scene() does.
 SceneFile load_scene_file(const std::string& path);

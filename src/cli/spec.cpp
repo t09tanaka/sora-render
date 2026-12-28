@@ -43,7 +43,8 @@ materials: base_color, roughness, metallic, specular, ior, emission, transmissio
   base_color_tex, roughness_tex (green), metallic_tex (blue), emission_tex, normal_texture (green up), normal_strength
 meshes: exactly one of "primitive":"quad"|"box"|"sphere", "obj":"m.obj", "positions"+"indices"(+normals, uvs);
   optional size, bevel_width
-instances: [{"mesh":name,"material":name,"transform":{"scale","rotate_deg","translate"}|{"columns"},"transform_close"}]
+instances: [{"mesh":name,"material":name,"transform":{"scale","rotate_deg","translate"}|{"columns"},"transform_close",
+  "name":"hero","subject":true}]  name/subject pick what --check-framing and --contact-sheet look at (spec qa)
 quad lies in xz, front +y; box and sphere: box edge 1, sphere radius 1, at the origin
 )";
 
@@ -83,9 +84,11 @@ constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":fa
 --check-framing [--safe L,B,R,T (0.05,0.05,0.95,0.95)] [--min-fill 0.15]
   JSON "framing": {"ok","frames":[{frame,ok,bbox:[min_x,min_y,max_x,max_y],fill,clipped_edges,behind_camera,
   near_clipped}]}; 0,0 is the bottom left. --strict exits 4 if a frame fails. Occlusion is not looked at.
-  subject: visible instances that are not lamps and not scenery (flat meshes, what surrounds the camera, thin slabs
-  that reach behind it); what is wholly behind counts only if nothing is in front; if none remain, flat ones too.
-  Every other solid object counts, so shots of a whole environment fail: use it where the subject must be in frame
+  subject: --subject <name>[,<name>] (repeatable): instances with that "name", or glTF node or mesh name (exact; a
+  name that nothing has is a usage error). Else those with "subject": true. Else a guess: visible instances that are
+  not lamps and not scenery (flat meshes, what surrounds the camera, thin slabs that reach behind it); what is wholly
+  behind counts only if nothing is in front; if none remain, flat ones too. The guess takes every other solid object,
+  so name the subject in shots of a whole environment (and lower --min-fill if it is small)
 --contact-sheet p.png: FRONT LEFT BACK TOP / ISO 45 CAMERA (3x2, --width/--height per cell, default 400x225); views are
   fitted to the subject, and flat walls between a view and the subject are left out of it
 --preview: 400x225, fast mode, or pt at 16 spp if the fast mode would leave something out

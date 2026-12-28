@@ -1329,6 +1329,9 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 }
             }
             initial.set_instance(instance, {handle, material_handle, scene::still(transform), true});
+            for (const Json* named : {&node, &meshes[*m]})
+                if (const Json* name = named->find("name"); name && !name->string.empty())
+                    data->names.push_back({instance.index, name->string});
             ++instances;
         }
     }

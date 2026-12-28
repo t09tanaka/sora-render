@@ -100,6 +100,15 @@ bool emits(const SceneState& s, const Instance& i) { return !is_black(s.material
 
 const Mesh& mesh_of(const SceneState& s, const Instance& i) { return *s.meshes[i.mesh.index].value->data; }
 
+std::vector<std::uint32_t> subject_of(const SceneState& state, const Camera& camera,
+                                      std::span<const std::uint32_t> chosen) {
+    if (chosen.empty()) return subject_instances(state, camera);
+    std::vector<std::uint32_t> visible;
+    for (std::uint32_t k : chosen)
+        if (state.instances[k].value && state.instances[k].value->visible) visible.push_back(k);
+    return visible;
+}
+
 }  // namespace
 
 std::vector<LintIssue> lint(const SceneState& state) {
@@ -187,7 +196,8 @@ std::vector<std::uint32_t> subject_instances(const SceneState& state, const Came
     return !solid.empty() ? solid : !behind.empty() ? behind : !sheets.empty() ? sheets : all;
 }
 
-Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_t height, const FrameRules& rules) {
+Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_t height, const FrameRules& rules,
+                      std::span<const std::uint32_t> chosen) {
     const Camera camera = camera_at(state.camera, state.camera.shutter_open);
     const CameraBasis basis = camera_basis(camera, width, height);
     const auto w = static_cast<float>(width), h = static_cast<float>(height);
@@ -200,7 +210,7 @@ Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_
         const float x = at.x / w, y = 1.0f - at.y / h;
         box = {std::min(box[0], x), std::min(box[1], y), std::max(box[2], x), std::max(box[3], y)};
     };
-    for (std::uint32_t k : subject_instances(state, camera)) {
+    for (std::uint32_t k : subject_of(state, camera, chosen)) {
         const Instance& i = *state.instances[k].value;
         const Mesh& mesh = mesh_of(state, i);
         for (std::size_t t = 0; t < mesh.indices.size(); t += 3) {
@@ -232,8 +242,8 @@ Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_
     return f;
 }
 
-std::array<View, 6> review_views(const SceneState& state, float aspect) {
-    const std::vector<std::uint32_t> subject = subject_instances(state, state.camera);
+std::array<View, 6> review_views(const SceneState& state, float aspect, std::span<const std::uint32_t> chosen) {
+    const std::vector<std::uint32_t> subject = subject_of(state, state.camera, chosen);
     Bounds box = bounds_of(state, subject);
     if (box.empty()) box = {{-1, -1, -1}, {1, 1, 1}};
     const Vec3 centre = (box.lo + box.hi) * 0.5f;

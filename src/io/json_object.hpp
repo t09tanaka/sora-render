@@ -63,6 +63,12 @@ public:
         if (has_nul(value)) fail(key, "must not contain a NUL character");
         return std::string([value UTF8String]);
     }
+    std::optional<bool> boolean(const std::string& key) {
+        id value = take(key);
+        if (!value) return {};
+        if (CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) fail(key, "must be true or false");
+        return [value boolValue];
+    }
     bool is_string(const std::string& key) const { return [values_[@(key.c_str())] isKindOfClass:[NSString class]]; }
     // Is the value null? If it is, the key counts as read.
     bool null(const std::string& key) {

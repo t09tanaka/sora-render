@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "core/review.hpp"
 #include "core/scene.hpp"
 #include "core/scene_builder.hpp"
 #include "core/skinning.hpp"
@@ -48,6 +49,7 @@ struct GltfData {
     scene::SunDesc sun;                     // the directional light, if there is one
     std::optional<std::uint32_t> sun_node;  // that turns it; empty if nothing does
     std::vector<std::string> warnings;  // what was left out or filled in
+    std::vector<scene::InstanceName> names;  // of the node and of the mesh of what the file draws
 };
 
 inline constexpr std::uint32_t kMaxShutterSteps = 64;

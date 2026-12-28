@@ -406,6 +406,79 @@ class Director(unittest.TestCase):
             self.cli("--scene", "cornell", "--check-framing", "--safe", bad, code=2)
         self.cli("--scene", "cornell", "--safe", "0,0,1,1", code=2)
 
+    def street(self, hero=None, wall=None):
+        """A ball in the middle and a building that reaches out of the picture."""
+        return self.scene(meshes={"ball": {"primitive": "sphere"}, "block": {"primitive": "box"}}, instances=[
+            {"mesh": "ball", "transform": {"scale": 1.5}, **(hero or {})},
+            {"mesh": "block", "transform": {"translate": [6, 0, -2], "scale": [4, 8, 4]}, **(wall or {})}])
+
+    def framing(self, *args):
+        return self.check(*args, "--check-framing")["framing"]
+
+    @needs_scene_files
+    def test_framing_of_a_chosen_subject(self):
+        guess = self.framing(*self.street())
+        self.assertFalse(guess["ok"])  # the building counts as well
+        self.assertEqual(self.framing(*self.street(hero={"name": "hero"}, wall={"subject": False})), guess)
+        named = self.framing(*self.street(hero={"name": "hero"}), "--subject", "hero")
+        self.assertTrue(named["ok"])
+        self.assertEqual(self.framing(*self.street(hero={"subject": True})), named)
+        # The flag wins over what the file marks.
+        marked = self.street(hero={"name": "hero"}, wall={"name": "wall", "subject": True})
+        self.assertFalse(self.framing(*marked)["ok"])
+        self.assertEqual(self.framing(*marked, "--subject", "hero"), named)
+        both = self.framing(*marked, "--subject", "hero,wall")
+        self.assertEqual(both, self.framing(*marked, "--subject", "hero", "--subject", "wall"))
+        self.assertEqual(both, guess)
+        self.cli(*self.street(hero={"name": "hero"}), "--check-framing", "--subject", "hero", "--strict", "--dry-run",
+                 *EVERYTHING)
+
+    @needs_scene_files
+    def test_contact_sheet_of_a_chosen_subject(self):
+        out = self.dir / "sheet.png"
+        sheets = []
+        for chosen in ((), ("--subject", "hero")):
+            self.cli(*self.street(hero={"name": "hero"}), "--contact-sheet", out, "--width", "64", "--height", "36",
+                     "--spp", "1", *chosen)
+            sheets.append(out.read_bytes())
+        self.assertNotEqual(*sheets)  # fitted to the ball, not to the building as well
+
+    @needs_scene_files
+    def test_subject_errors(self):
+        scene = self.street(hero={"name": "hero"})
+        stderr = self.cli(*scene, "--check-framing", "--subject", "hero,Hero", "--dry-run", code=2).stderr
+        self.assertIn("'Hero'", stderr)
+        self.assertIn("there are: hero", stderr)
+        stderr = self.cli("--scene", "cornell", "--check-framing", "--subject", "hero", "--dry-run", code=2).stderr
+        self.assertIn("names none", stderr)
+        self.cli(*scene, "--subject", "hero", "--dry-run", code=2)  # nothing would look at it
+        for bad in ("", "hero,", ",hero"):
+            self.cli(*scene, "--check-framing", "--subject", bad, "--dry-run", code=2)
+        for bad in ({"subject": 1}, {"name": ""}, {"name": 3}):
+            self.cli(*self.street(hero=bad), "--dry-run", code=1)
+
+    @needs_scene_files
+    def test_subject_by_gltf_names(self):
+        data = struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0)
+        (self.dir / "two.gltf").write_text(json.dumps({
+            "asset": {"version": "2.0"}, "scenes": [{"nodes": [0, 1]}],
+            "buffers": [{"byteLength": len(data), "uri": "data:;base64," + base64.b64encode(data).decode()}],
+            "bufferViews": [{"buffer": 0, "byteLength": len(data)}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "meshes": [{"name": "HeroMesh", "primitives": [{"attributes": {"POSITION": 0}}]},
+                       {"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"name": "Hero", "mesh": 0}, {"name": "Far", "mesh": 1, "translation": [9, 0, 0]}]}))
+        camera = {"position": [0, 0, 4], "target": [0, 0, 0]}
+        both = self.scene(gltf="two.gltf", camera=camera, meshes={}, instances=[])
+        self.assertFalse(self.framing(*both)["ok"])
+        by_node = self.framing(*both, "--subject", "Hero")
+        self.assertTrue(by_node["ok"])
+        self.assertEqual(self.framing(*both, "--subject", "HeroMesh"), by_node)
+        # A glTF file on its own frames itself, so only that the names are known there.
+        gltf = "--gltf", self.dir / "two.gltf", "--check-framing", "--dry-run", *EVERYTHING
+        self.cli(*gltf, "--subject", "Hero")
+        self.cli(*gltf, "--subject", "Nobody", code=2)
+
     @needs_scene_files
     def test_lint_of_what_cannot_be_loaded(self):
         scene = self.scene(textures={"gone": {"image": "gone.png"}}, materials={"m": {"base_color_tex": "gone"}})
