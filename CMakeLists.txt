@@ -107,6 +107,7 @@ add_library(sora STATIC
   src/core/baked_texture.cpp
   src/core/bevel.cpp
   src/core/builtin_scenes.cpp
+  src/core/review.cpp
   src/core/cinema_rain.cpp
   src/core/skinning.cpp
   src/hal/render_backend.cpp
@@ -118,6 +119,7 @@ add_library(sora STATIC
   src/io/scene_export.cpp
   src/io/gltf_loader.cpp
   src/io/qoi.cpp
+  src/io/contact_sheet.cpp
   src/io/exr_writer.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp
