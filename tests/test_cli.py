@@ -327,6 +327,10 @@ class Images(unittest.TestCase):
         run = self.run_cli("--denoise", "oidn", "--out", str(out))
         if run.returncode == 0:
             self.assertTrue(out.is_file())
+            report = json.loads(run.stdout)
+            self.assertGreater(report["denoise_ms"], 0)
+            self.assertGreaterEqual(report["render_ms"], report["trace_ms"] + report["denoise_ms"] + report["post_ms"])
+            self.assertGreaterEqual(report["fixed_ms"], report["denoise_ms"] + report["post_ms"])
         else:
             self.assertEqual(run.returncode, 1)
             self.assertIn("SORA_ENABLE_OIDN", run.stderr)

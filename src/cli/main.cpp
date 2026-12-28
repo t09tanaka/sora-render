@@ -639,9 +639,12 @@ int run(Options o) {
         if (o.oidn) {  // the displayed image again, from the denoised linear one
             const auto denoise_start = Clock::now();
             sora::hal::denoise_oidn(output);
+            output.stats.denoise_ms = ms_since(denoise_start);
+            const auto post_start = Clock::now();
             const auto& state = *program.session.current().state;
             sora::hal::develop(info.config, sora::hal::make_frame_params(info.config, state, 0).camera, output);
-            output.stats.denoise_ms = ms_since(denoise_start);
+            output.stats.post_ms += ms_since(post_start);
+            output.stats.render_ms += ms_since(denoise_start);  // which has all parts in it, as in the fast mode
         }
         const double elapsed_ms = ms_since(frame_start);
         if (info.config.hidden) {
