@@ -88,7 +88,7 @@ constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":fa
   name that nothing has is a usage error). Else those with "subject": true. Else a guess: visible instances that are
   not lamps and not scenery (flat meshes, what surrounds the camera, thin slabs that reach behind it); what is wholly
   behind counts only if nothing is in front; if none remain, flat ones too. The guess takes every other solid object,
-  so name the subject in shots of a whole environment
+  so name the subject in shots of a whole environment (and lower --min-fill if it is small)
 --contact-sheet p.png: FRONT LEFT BACK TOP / ISO 45 CAMERA (3x2, --width/--height per cell, default 400x225); views are
   fitted to the subject, and flat walls between a view and the subject are left out of it
 --preview: 400x225, fast mode, or pt at 16 spp if the fast mode would leave something out

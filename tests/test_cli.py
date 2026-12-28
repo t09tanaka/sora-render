@@ -434,6 +434,16 @@ class Director(unittest.TestCase):
                  *EVERYTHING)
 
     @needs_scene_files
+    def test_contact_sheet_of_a_chosen_subject(self):
+        out = self.dir / "sheet.png"
+        sheets = []
+        for chosen in ((), ("--subject", "hero")):
+            self.cli(*self.street(hero={"name": "hero"}), "--contact-sheet", out, "--width", "64", "--height", "36",
+                     "--spp", "1", *chosen)
+            sheets.append(out.read_bytes())
+        self.assertNotEqual(*sheets)  # fitted to the ball, not to the building as well
+
+    @needs_scene_files
     def test_subject_errors(self):
         scene = self.street(hero={"name": "hero"})
         stderr = self.cli(*scene, "--check-framing", "--subject", "hero,Hero", "--dry-run", code=2).stderr

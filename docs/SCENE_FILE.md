@@ -83,6 +83,8 @@ What the subject is, for the framing check and for the views of the sheet, is de
 3. Without either, a guess: the instances that are neither lamps nor scenery (flat meshes, what surrounds the camera,
    thin slabs that reach behind it). Name the subject in shots of a whole environment.
 
+A subject that is small in the picture by design, as in a wide shot, needs a lower `--min-fill` than the default 0.15.
+
 ```json
 "instances": [{"mesh": "body", "name": "hero", "subject": true}, {"mesh": "house"}]
 ```
