@@ -61,6 +61,22 @@ Where a colour is expected, a single number stands for three equal ones, except 
 
 Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
 
+## Checking a scene
+
+```sh
+sora-cli --scene-file scene.json --dry-run --strict --lint --check-framing
+sora-cli --scene-file scene.json --contact-sheet sheet.png
+```
+
+`--lint` adds `"lint": {"ok": true}` to the JSON, or the issues that it found, each with the slot of the mesh.
+`--strict` refuses (exit code 4) a scene with vertices that are no numbers, with a file that is missing, or whose
+meshes all have no area; everything else is a warning. `--check-framing` adds where the subject is in each frame:
+a box in shares of the picture with 0,0 at the bottom left. The subject are the instances that are neither lamps
+nor scenery (flat meshes, what surrounds the camera, thin slabs that reach behind it). `--preview` renders one
+quick image and `--contact-sheet` six views; `sora-cli spec qa` lists all the rules and codes.
+
+Ready-made assets come with `scripts/polyhaven.py fetch`, which prints the keys to paste into a scene file.
+
 ## A glTF file in a scene
 
 ```json

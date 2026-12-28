@@ -3,7 +3,7 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.7.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
+**Status: v0.8.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
 normal maps, bevelled edges, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
 lights, spots with cones, curves and gobos, environment maps, a sun, fog with shafts of sunlight, caustics of small lights, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
@@ -18,7 +18,7 @@ two integrators:
   and says so; it refuses an aperture.
 
 A CUDA backend for Linux has both integrators for opaque, untextured scenes in clear air. It is experimental:
-see [Known limits](#known-limits-in-v07).
+see [Known limits](#known-limits-in-v08).
 
 ## Build and test
 
@@ -248,6 +248,33 @@ By default all of this is only said, on stderr as well. `--strict` stops with ex
 reasons in `problems`. Other `warnings`, such as glTF extensions that the loader does not know, do not stop it. Scenes that
 another backend refuses altogether still fail with exit code 1.
 
+### Working with an agent
+
+An agent that writes scenes gets what it needs without reading this file:
+
+```sh
+./build/sora-cli spec          # flags, the scene file and recipes, in about 500 tokens
+./build/sora-cli spec qa       # one topic in detail: scene, camera, film, lighting, motion or qa
+
+# one quick image, 400 x 225; --mode pt on its own if the fast mode would leave something out
+./build/sora-cli --scene-file scene.json --preview --out out/preview.png
+# front, left, back, top, 45 degrees and the camera, fitted to the subject, in one image
+./build/sora-cli --scene-file scene.json --contact-sheet out/sheet.png
+# what is wrong with the meshes, and where the subject is in each frame; exit 4 if it is not good enough
+./build/sora-cli --scene-file scene.json --dry-run --strict --lint --check-framing --frames 48
+
+# flashes, frozen runs and blank frames in a finished sequence or video
+python3 scripts/temporal_qa.py out/seq --strict
+# CC0 HDRIs, models and textures of Poly Haven, with the snippet of scene.json that uses them
+python3 scripts/polyhaven.py search rock --type models
+python3 scripts/polyhaven.py fetch <asset_id> --res 1k --out assets
+```
+
+`--lint` and `--check-framing` add `lint` and `framing` to the JSON, and nothing else to it. `spec qa` says what
+they look at. The framing check does not know what hides what, and takes floors, walls and other scenery
+not for the subject. In the sheet, flat walls between a view and the subject are left out; lamps are not, so a
+ceiling light can block the view from above.
+
 ### Long sequences and several machines
 
 ```sh
@@ -407,7 +434,7 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.7
+### Known limits in v0.8
 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
