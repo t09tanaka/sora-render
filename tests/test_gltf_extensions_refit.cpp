@@ -106,8 +106,6 @@ void materials() {
 }
 
 void texture_transforms() {
-    io::write_png((directory / "image.png").string(), 2, 2,
-                  std::vector<std::uint8_t>{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255});
     const std::string images = "\"images\":[{\"uri\":\"image.png\"}],\"textures\":[{\"source\":0}],";
     const auto info = [](const std::string& transform) {
         return "{\"index\":0,\"texCoord\":5,\"extensions\":{\"KHR_texture_transform\":{\"texCoord\":0" + transform + "}}}";
@@ -633,11 +631,14 @@ void refused_updates_change_nothing() {
 int main(int argc, char** argv) {
     directory = std::filesystem::temp_directory_path() / ("sora_extensions_" + std::to_string(getpid()));
     std::filesystem::create_directories(directory);
+    io::write_png((directory / "image.png").string(), 2, 2,
+                  std::vector<std::uint8_t>{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255});
+    // The memory comes first: what the driver takes for itself grows by up to 16 MiB with what a process has drawn.
     const std::pair<std::string, void (*)()> parts[] = {
+        {"turning", skins_that_may_turn},
         {"materials", materials}, {"transforms", texture_transforms}, {"lights", punctual_lights}, {"moving", moving_lights},
         {"backends", backends_agree_on_extensions}, {"gamut", wide_gamut}, {"proxies", proxies}, {"same", refits_draw_the_same},
         {"faster", refits_are_faster}, {"intervals", intervals_begin_in_the_middle}, {"refused", refused_updates_change_nothing},
-        {"turning", skins_that_may_turn},
     };
     for (const auto& [name, run] : parts)
         if (argc == 1 || std::find(argv + 1, argv + argc, name) != argv + argc) run();
