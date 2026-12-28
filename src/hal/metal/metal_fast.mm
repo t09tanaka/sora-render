@@ -125,6 +125,14 @@ private:
     std::vector<std::pair<Stage, Kernel>> log_;
 };
 
+// Does the normal map of an instance bend its normals as before? The light of the frame before is held against the normals that
+// its pixels keep, so a change of those would pass unseen. Other changes of a material show in the new samples.
+bool same_normals(const scene::SceneState& a, const scene::Instance& x, const scene::SceneState& b, const scene::Instance& y) {
+    const Material &m = *a.materials[x.material.index].value, &n = *b.materials[y.material.index].value;
+    if (m.normal_tex == kNoTexture || n.normal_tex == kNoTexture) return m.normal_tex == n.normal_tex;
+    return a.textures[m.normal_tex].value->data == b.textures[n.normal_tex].value->data && m.normal_strength == n.normal_strength;
+}
+
 // Where each instance of the draw list was in the state `before`, which may be null.
 std::vector<PreviousTransform> previous_transforms(const scene::SceneState* before, const scene::SceneState& now) {
     const auto drawn = [](const scene::SceneState& state, std::size_t slot) -> const scene::Instance* {
@@ -143,7 +151,7 @@ std::vector<PreviousTransform> previous_transforms(const scene::SceneState* befo
         if (in) {
             PreviousTransform p{in->transform.open, in->transform.close, kNoHit};
             if (old && before->instances[slot].generation == now.instances[slot].generation &&
-                points(*before, *old) == points(now, *in))
+                points(*before, *old) == points(now, *in) && same_normals(*before, *old, now, *in))
                 p = {old->transform.open, old->transform.close, old_index};
             result.push_back(p);
         }

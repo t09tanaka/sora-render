@@ -74,7 +74,7 @@ SORA_CONSTANT u32 kHasPrevious = 16u;
 // Object-to-world transform of an instance one frame ago.
 struct PreviousTransform {
     Affine open, close;
-    u32 instance;  // its index in the previous frame, kNoHit if it is new or was deformed
+    u32 instance;  // its index in the previous frame, kNoHit if it is new, was deformed or has another normal map
 };
 struct LightMotion {
     Vec3 v0, edge1, edge2;  // change over the shutter interval

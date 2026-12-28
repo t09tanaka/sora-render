@@ -126,12 +126,14 @@ void test_example() {
 // A floor of waves under a low sun, or under a small lamp, seen from above.
 struct Waves {
     SceneSession session;
+    Handle<Mesh> quad;
     Handle<MaterialDesc> floor, lamp;
+    Handle<Instance> ground;
     MaterialDesc bumpy;
 
-    Waves(bool mapped, bool sun, bool lit_by_lamp) {
+    Waves(bool mapped, bool sun, bool lit_by_lamp, float height = 3.0f) {
         SceneDelta delta;
-        const auto quad = session.reserve_mesh();
+        quad = session.reserve_mesh();
         Mesh mesh = make_quad();
         mesh.uvs = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
         delta.set_mesh(quad, mesh);
@@ -141,12 +143,13 @@ struct Waves {
                 heights.linear[(y * 64 + x) * 4] = 0.5f + 0.5f * std::sin(static_cast<float>(x) * kPi / 8) *
                                                               std::sin(static_cast<float>(y) * kPi / 8);
         const auto map = session.reserve_texture();
-        delta.set_texture(map, normals_from_height(heights, 3.0f));
+        delta.set_texture(map, normals_from_height(heights, height));
         floor = session.reserve_material();
         bumpy = make_material({0.6f, 0.55f, 0.5f}, 0.6f, 0.0f);
         if (mapped) bumpy.normal_tex = map.index;
         delta.set_material(floor, bumpy);
-        delta.set_instance(session.reserve_instance(), {quad, floor, still(scaling({3, 1, 3}))});
+        ground = session.reserve_instance();
+        delta.set_instance(ground, {quad, floor, still(scaling({3, 1, 3}))});
         lamp = session.reserve_material();
         delta.set_material(lamp, make_emitter(lit_by_lamp ? vec3(60.0f) : vec3(0.0f)));
         if (lit_by_lamp)
@@ -277,14 +280,125 @@ void test_changes() {
     }
 }
 
+// The mean difference of the pixels from a clean image, relative to its mean.
+double distance(const test::Image& a, const test::Image& truth) {
+    double sum = 0, level = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        sum += std::abs(a[i] - truth[i]);
+        level += truth[i];
+    }
+    return sum / level;
+}
+
+// Waves whose hills become valleys turn no normal by much, and no part of the image gets brighter or darker. Even so, the
+// shading of before must not stay: the image has to be as good as with a new surface in the place of the old one. The mean of
+// many sequences has little noise, but all of what stays.
+void test_changes_of_the_surface() {
+    std::printf("surfaces that change within a sequence\n");
+    constexpr int kSequences = 12;
+    for (const std::string what : {"another normal map", "less strength", "another roughness", "polished", "turned to metal", "nothing"}) {
+        const Waves other(true, true, false, -0.6f);
+        test::Image kept, replaced, anew, truth;
+        for (int i = 0; i < kSequences; ++i) {
+            Waves waves(true, true, false, 0.6f);
+            auto fast = hal::make_metal_backend(), fresh = hal::make_metal_backend();
+            const auto run = [&](hal::RenderBackend& backend, std::uint32_t k, bool continues, hal::RenderOutput& out) {
+                auto config = settings(hal::RenderMode::kFast, 1);
+                config.seed = 1300 + 100 * static_cast<std::uint32_t>(i) + k;
+                config.continues = continues;
+                backend.render(config, out);
+            };
+            hal::RenderOutput out;
+            auto swap = hal::make_metal_backend();
+            for (hal::RenderBackend* backend : {fast.get(), swap.get()}) {
+                backend->upload_snapshot(waves.session.current());
+                for (std::uint32_t k = 0; k < 24; ++k) run(*backend, k, k > 0, out);
+            }
+            SceneDelta delta;
+            MaterialDesc changed = waves.bumpy;
+            if (what == "another normal map") {
+                const auto map = waves.session.reserve_texture();
+                delta.set_texture(map, *other.session.current().state->textures[0].value->data);
+                changed.normal_tex = map.index;
+            } else if (what == "less strength") {
+                changed.normal_strength = 0.2f;
+            } else if (what == "another roughness") {
+                changed.roughness = 0.35f;
+            } else if (what == "polished") {
+                changed.roughness = 0.1f;
+            } else if (what == "turned to metal") {
+                changed.metallic = 1.0f;
+            }
+            delta.set_material(waves.floor, changed);
+            const Snapshot after = waves.session.commit(std::exchange(delta, {}));
+            fast->upload_snapshot(after);
+            fresh->upload_snapshot(after);
+            delta.remove_instance(waves.ground);
+            delta.set_instance(waves.session.reserve_instance(), {waves.quad, waves.floor, still(scaling({3, 1, 3}))});
+            swap->upload_snapshot(waves.session.commit(delta));
+            run(*fast, 24, true, out);
+            run(*fast, 25, true, out);
+            add(kept, out, kSequences);
+            run(*swap, 24, true, out);
+            run(*swap, 25, true, out);
+            add(replaced, out, kSequences);
+            run(*fresh, 25, false, out);
+            add(anew, out, kSequences);
+            if (i > 0) continue;
+            auto pt = hal::make_metal_backend();
+            pt->upload_snapshot(after);
+            truth = reference(*pt);
+        }
+        const double off = distance(kept, truth), limit = distance(replaced, truth);
+        std::printf("  %-20s off by %.4f in the second frame, %.4f on a new surface, %.4f in a new sequence\n", what.c_str(), off,
+                    limit, distance(anew, truth));
+        CHECK(off < 1.1 * limit);
+    }
+}
+
+// Another number of samples per pixel is no change of the light. Something out of sight that keeps changing has the history held
+// against the new samples; in a scene at rest it is not.
+void test_changes_of_the_samples() {
+    std::printf("another number of samples per pixel\n");
+    for (const auto& [before, now] : {std::pair{4u, 1u}, {2u, 1u}, {1u, 2u}, {4u, 2u}}) {
+        double off[2] = {};
+        for (const bool restless : {false, true})
+            for (std::uint32_t seed = 0; seed < 4; ++seed) {
+                Waves waves(true, true, false);
+                auto fast = hal::make_metal_backend(), pt = hal::make_metal_backend();
+                pt->upload_snapshot(waves.session.current());
+                const test::Image truth = reference(*pt);
+                test::Image image;
+                for (std::uint32_t k = 0; k < 14; ++k) {
+                    fast->upload_snapshot(waves.session.current());
+                    auto config = settings(hal::RenderMode::kFast, k < 12 ? before : now);
+                    config.seed = 1700 + 100 * seed + k;
+                    config.continues = k > 0;
+                    hal::RenderOutput out;
+                    fast->render(config, out);
+                    image = test::to_image(out);
+                    if (!restless) continue;
+                    SceneDelta delta;
+                    delta.set_material(waves.lamp, make_material(vec3(0.1f + 0.01f * static_cast<float>(k)), 1.0f));
+                    waves.session.commit(delta);
+                }
+                off[restless] += distance(image, truth) / 4;
+            }
+        std::printf("  from %u to %u: off by %.4f, at rest by %.4f\n", before, now, off[1], off[0]);
+        CHECK(off[1] < 1.1 * off[0]);
+    }
+}
+
 }  // namespace
 
-int main() {
-    test_example();
-    test_normal_maps();
-    test_sun_in_view();
-    test_spot_in_fog();
-    test_motion_and_fog();
-    test_changes();
+// Every part, or only those that are named.
+int main(int argc, char** argv) {
+    const std::pair<std::string, void (*)()> parts[] = {
+        {"example", test_example}, {"normals", test_normal_maps}, {"disc", test_sun_in_view}, {"spot", test_spot_in_fog},
+        {"motion", test_motion_and_fog}, {"changes", test_changes}, {"surface", test_changes_of_the_surface},
+        {"samples", test_changes_of_the_samples},
+    };
+    for (const auto& [name, run] : parts)
+        if (argc == 1 || std::find(argv + 1, argv + argc, name) != argv + argc) run();
     return test::finish();
 }

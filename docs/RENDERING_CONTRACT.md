@@ -337,6 +337,7 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   - History is cut where they differ significantly (5 standard deviations in one tile, 4 in 5 x 5).
   - The light samples of the previous frame are evaluated a second time, shadow rays included. Any
     difference is due to the change, and shortens the history to where lag and noise together are least.
+  - A surface whose normal map or its strength has changed starts without one.
 - **Settings.** A change of `max_bounces` or of `--denoise` starts a new sequence.
 - **Samples.** `spp`, at most 1024, is a lower limit. Noisy pixels get up to 8 more, the first frame of a sequence
   64 in total and surfaces that have just come into view 4. A hidden frame (`--warmup`) starts a sequence

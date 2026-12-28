@@ -204,7 +204,9 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
     }
     // The first slot of that pixel held the light of the sun as well.
     if (kSun) {
-        const SunLight sun = sun_light(f, x, screen_sample(f, before, unpack_sample(number), kDimSun));
+        // As screen_sample() did there, with the number of samples of that frame.
+        const Sample2 on_sun = sample_2d_chain(f.seed, before.x, before.y, unpack_sample(number), f.previous_layers, kDimSun);
+        const SunLight sun = sun_light(f, x, on_sun);
         if (sun.valid && visible(f, r, tlas, x.origin, sun.direction, kSunDistance, t,
                                  hole_key(q, number, kSunSegment))) {
             const Vec3 passed =
