@@ -84,7 +84,8 @@ constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":fa
   JSON "framing": {"ok","frames":[{frame,ok,bbox:[min_x,min_y,max_x,max_y],fill,clipped_edges,behind_camera,
   near_clipped}]}; 0,0 is the bottom left. --strict exits 4 if a frame fails. Occlusion is not looked at.
   subject: visible instances that are not lamps and not scenery (flat meshes, what surrounds the camera, thin slabs
-  that reach behind it); what is wholly behind counts only if nothing is in front; if none remain, flat ones too
+  that reach behind it); what is wholly behind counts only if nothing is in front; if none remain, flat ones too.
+  Every other solid object counts, so shots of a whole environment fail: use it where the subject must be in frame
 --contact-sheet p.png: FRONT LEFT BACK TOP / ISO 45 CAMERA (3x2, --width/--height per cell, default 400x225); views are
   fitted to the subject, and flat walls between a view and the subject are left out of it
 --preview: 400x225, fast mode, or pt at 16 spp if the fast mode would leave something out

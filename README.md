@@ -263,7 +263,7 @@ An agent that writes scenes gets what it needs without reading this file:
 # what is wrong with the meshes, and where the subject is in each frame; exit 4 if it is not good enough
 ./build/sora-cli --scene-file scene.json --dry-run --strict --lint --check-framing --frames 48
 
-# flashes, frozen runs and blank frames in a finished sequence or video
+# flashes, frozen runs and blank frames in a finished sequence or video; video needs ffmpeg and ffprobe
 python3 scripts/temporal_qa.py out/seq --strict
 # CC0 HDRIs, models and textures of Poly Haven, with the snippet of scene.json that uses them
 python3 scripts/polyhaven.py search rock --type models
@@ -466,6 +466,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   runs did. Light that something suddenly blocks in the middle of such motion fades over a few frames.
 - On the benchmark scene, denoised frames score the same with `--restir off`: adaptive sampling and
   the denoiser do the work there. Without the denoiser, reuse is worth 0.7 dB at 1 spp.
+- `--check-framing` takes every solid object in front of the camera for the subject, props at the edge of the picture
+  included. Shots of an environment, such as `cinema_rain` or `evening_drive`, therefore fail it, and `--strict` then
+  refuses them: use it for shots that are to hold their subject as a whole.
 - `distributed_render.py` has been tested with one other machine so far, not with a larger cluster. `sora-cli`
   starts anew for every chunk, which costs about 40 ms.
 
