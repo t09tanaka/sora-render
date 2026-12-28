@@ -3,9 +3,9 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.6.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
+**Status: v0.7.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
 normal maps, bevelled edges, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
-lights, spots with cones, curves and gobos, environment maps, a sun, fog, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
+lights, spots with cones, curves and gobos, environment maps, a sun, fog with shafts of sunlight, caustics of small lights, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
 
 - `--mode pt`, the default: a wavefront path tracer that converges to the exact image, validated against two CPU renderers.
@@ -13,11 +13,12 @@ two integrators:
   pixel, about 1.1 including the adaptive ones, it passes all quality gates of the
   [benchmark](#benchmark-against-blender-cycles), whose limits come from Blender Cycles at 64 spp
   with OIDN. A frame of 1280 x 720 takes about 8 ms on an M2 Max. Textures,
-  cutouts, smooth glass, environment maps and fog cost more. It leaves out normal maps, layered materials,
-  the sun and the shape of spots, and refuses an aperture.
+  cutouts, smooth glass, environment maps, fog, normal maps, the sun and shaped spots cost more. It leaves out layered
+  materials, rough glass, light through thin panes, sunlight scattered in fog, motion blur of the camera and lens distortion,
+  and says so; it refuses an aperture.
 
 A CUDA backend for Linux has both integrators for opaque, untextured scenes in clear air. It is experimental:
-see [Known limits](#known-limits-in-v06).
+see [Known limits](#known-limits-in-v07).
 
 ## Build and test
 
@@ -406,7 +407,7 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.6
+### Known limits in v0.7
 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels
@@ -414,8 +415,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   refuses textures, cutouts, glass, environment maps, fog, layered materials, a sun and spots.
 - The fast mode draws scenes with coats, sheen, anisotropy, `multiscatter`, subsurface light, rough glass or
   thin panes without them, see section 8 of the [contract](docs/RENDERING_CONTRACT.md).
-- Sunlight that reaches a matte surface by way of a shiny one is found by chance only and shows as bright specks at low
-  spp. Fog scatters light of the sun in `--mode pt` only, and only if it thins out with height (`height_falloff`).
+- Light of the sun or a small lamp that reaches a matte surface by way of a shiny one is found by chance only, and shows as
+  bright specks at low spp, unless `--manifold-nee on` looks for it, in `--mode pt` with Metal or on the CPU. That finds
+  one reflection, not what glass refracts, and takes longer. Fog scatters light of the sun in `--mode pt` only, and only if it thins out with height (`height_falloff`).
 - `--scene-file` and image textures work on macOS only. The glTF loader ignores morph targets and occlusion maps, reads no
   `TANGENT` and no `ior` of 0, textures always repeat, and all textures of a material share one `KHR_texture_transform`;
   it says so where it matters. For what becomes of the extensions, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md#extensions).
