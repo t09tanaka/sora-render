@@ -29,6 +29,8 @@ import distributed_render as distributed  # noqa: E402
 from distributed_render import Chunk  # noqa: E402
 
 CLI = Path(os.environ.get("SORA_CLI") or ROOT / "build" / "sora-cli").resolve()
+MACOS = sys.platform == "darwin"  # elsewhere the default backend is cuda, which can do less, and scene files are not read
+EVERYTHING = () if MACOS else ("--backend", "cpu")  # a backend that has all that --mode pt can do
 
 # Writes text files that say which frame they are and what they were rendered with. `faults` next to it holds
 # {first frame: [exit code or "short", ...]}, one entry for every time that chunk is to go wrong.
@@ -578,7 +580,7 @@ class RealCli(unittest.TestCase):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(self.dir)
-        for option, name in (("--scene-file", "s.json"), ("--gltf", "g.gltf")):
+        for option, name in (("--scene-file", "s.json"), ("--gltf", "g.gltf"))[0 if MACOS else 1:]:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as log:
                 code = distributed.main(["--cli", str(CLI), "--frame-range", "0:2", "--out", f"{name}.png", "--", option,
                                          name, "--width", "32", "--height", "18", "--spp", "1"])
@@ -596,10 +598,11 @@ class RealCli(unittest.TestCase):
         for lens, problem in (({"sensor_height_mm": 14, "focal_length_mm": 50}, "another scene"),
                               ({"f_stop": 2}, "no thin lens"), ({"distortion_k1": -0.1}, "no lens distortion")):
             (self.dir / "lens.json").write_text(json.dumps(lens))
-            summary = self.distributed("lens", *run, "--lens-profile", str(self.dir / "lens.json"), cli_args=("--spp", "1"))
+            summary = self.distributed("lens", *run, "--lens-profile", str(self.dir / "lens.json"),
+                                       cli_args=(*EVERYTHING, "--spp", "1"))
             self.assertIsNone(summary["S_c"])
             self.assertIn(problem, " ".join(summary["S_c_problems"]))
-        summary = self.distributed("blur", *run, cli_args=("--spp", "1", "--shutter-angle", "180"))
+        summary = self.distributed("blur", *run, cli_args=(*EVERYTHING, "--spp", "1", "--shutter-angle", "180"))
         self.assertIn("no motion blur", " ".join(summary["S_c_problems"]))
 
     def test_chunks_of_the_fast_mode_warm_up(self):

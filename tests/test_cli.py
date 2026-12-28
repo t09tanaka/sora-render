@@ -5,11 +5,15 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 CLI = Path(os.environ.get("SORA_CLI", Path(__file__).resolve().parent.parent / "build" / "sora-cli"))
+MACOS = sys.platform == "darwin"  # elsewhere the default backend is cuda, which can do less
+EVERYTHING = () if MACOS else ("--backend", "cpu")  # a backend that has all that --mode pt can do
+needs_scene_files = unittest.skipUnless(MACOS, "scene files are only read on macOS")
 
 
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
@@ -24,7 +28,7 @@ class Shutter(unittest.TestCase):
     def render(self, *args):
         """The linear image, as floats."""
         out = self.dir / "image.bin"
-        run = subprocess.run([CLI, *self.size, *args, "--out-hdr", out], capture_output=True, text=True)
+        run = subprocess.run([CLI, *EVERYTHING, *self.size, *args, "--out-hdr", out], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         return struct.unpack(f"<{48 * 27 * 3}f", out.read_bytes())
 
@@ -82,6 +86,7 @@ class Shutter(unittest.TestCase):
             "instances": [{"mesh": "box", "material": "dark"}]}))
         return "--scene-file", str(path)
 
+    @needs_scene_files
     def test_an_instant_within_the_frame(self):
         """A shutter that opens and closes at the same time shows where the camera is then, not where it was before."""
         end = {"position_end": [2, 0, 6], "target_end": [2, 0, 0]}
@@ -91,6 +96,7 @@ class Shutter(unittest.TestCase):
         self.assertLess(self.apart(self.render(*self.scene_file({**end, "shutter_open": 0.5, "shutter_close": 0.5})), halfway), 1e-5)
         self.assertTrue(self.render(*self.scene_file(end)) == start)
 
+    @needs_scene_files
     def test_exports_follow_the_shutter_that_was_asked_for(self):
         moving = self.scene_file({"position_end": [2, 0, 6], "target_end": [2, 0, 0], "shutter_angle": 180})
         out = self.dir / "export.json"
@@ -135,6 +141,7 @@ class Preflight(unittest.TestCase):
     def features(self, report):
         return {d["feature"] for d in report["dropped_features"]}
 
+    @needs_scene_files
     def test_strict_stops_what_the_fast_mode_leaves_out(self):
         image, report = self.dir / "image.png", self.dir / "report.json"
         coated = self.scene(materials={"coat": {"clearcoat": 1}}, instances=[{"mesh": "box", "material": "coat"}])
@@ -153,6 +160,7 @@ class Preflight(unittest.TestCase):
         for args in ((*coated, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
             self.assertEqual(self.run_cli("--strict", *args)[0]["dropped_features"], [])
 
+    @needs_scene_files
     def test_every_feature_has_its_name(self):
         lamp = {"lamp": {"emission": 1, "spot": {"beam_angle_deg": 30}}}
         lit = [{"mesh": "box", "material": "lamp"}]
@@ -175,6 +183,7 @@ class Preflight(unittest.TestCase):
                 report, _ = self.run_cli("--strict", *self.scene(**content), "--mode", "fast", *args, code=4 if expected else 0)
                 self.assertEqual(self.features(report), {expected} if expected else set())
 
+    @unittest.skipUnless(MACOS, "only the metal backend estimates its memory")
     def test_memory_is_known_before_it_is_taken(self):
         report, _ = self.run_cli("--dry-run", "--scene", "cornell")
         self.assertEqual((report["status"], report["problems"], report["warnings"]), ("dry_run", [], []))
@@ -193,6 +202,7 @@ class Preflight(unittest.TestCase):
         self.assertLess(abs(rendered["memory_estimate"]["total_bytes"] / rendered["frames"][1]["peak_gpu_bytes"] - 1), 0.2)
         self.assertIsNone(self.run_cli("--dry-run", "--scene", "cornell", "--backend", "cpu")[0]["memory_estimate"])
 
+    @needs_scene_files
     def test_the_look_of_a_scene_file(self):
         def pixels(*args):
             self.run_cli(*args, "--out-qoi", self.dir / "image.qoi")
@@ -242,6 +252,7 @@ class Preflight(unittest.TestCase):
         self.assertEqual((report["nan_count"], report["inf_count"]), (0, 0))
         return struct.unpack(f"<{48 * 27 * 3}f", out.read_bytes())
 
+    @needs_scene_files
     def test_a_gltf_file_in_a_scene_file(self):
         name = self.plate()
         look = {"environment": [0.25, 0.25, 0.25], "meshes": {}, "instances": []}
@@ -285,7 +296,7 @@ class Images(unittest.TestCase):
         names = "beauty.exr", "albedo.bin", "normal.exr"
         flags = "--out-exr", "--out-albedo", "--out-normal"
         args = [x for flag, name in zip(flags, names) for x in (flag, str(self.dir / name))]
-        run = self.run_cli(*args, "--aov", "on", "--frames", "2")
+        run = self.run_cli(*EVERYTHING, *args, "--aov", "on", "--frames", "2")
         self.assertEqual(run.returncode, 0, run.stderr)
         for frame in ("0000", "0001"):
             beauty = (self.dir / f"beauty_{frame}.exr").read_bytes()
