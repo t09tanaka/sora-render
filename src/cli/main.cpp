@@ -1,7 +1,9 @@
 // sora-cli: headless front end. Exit codes: 0 success, 1 runtime failure, 2 usage error,
 // 3 rendered but the result contains NaN / Inf samples or inconsistent ray times, 4 refused by --strict before
 // rendering.
+// `sora-cli spec [topic]` describes all of it briefly, for programs that drive this one.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -17,9 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include "cli/spec.hpp"
 #include "core/builtin_scenes.hpp"
+#include "core/review.hpp"
 #include "hal/denoise.hpp"
 #include "hal/render_backend.hpp"
+#include "io/contact_sheet.hpp"
 #include "io/frame_writer.hpp"
 #include "io/gltf_loader.hpp"
 #include "io/io.hpp"
@@ -40,6 +45,7 @@ constexpr auto kDefaultBackend = "cpu";
 constexpr double kGltfFps = 24.0;
 
 constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file <file.json> | --gltf <file>) [options]
+       sora-cli spec [scene|camera|film|lighting|motion|qa]   a short description for agents
   --scene <furnace|cornell|multilight|moving_shadow|cinema_rain>
   --scene-file <file.json>     a scene of your own instead, see docs/SCENE_FILE.md; may contain a glTF file
   --gltf <file.glb|file.gltf>  scene, camera and animation of a glTF 2.0 file; frame k shows the
@@ -116,6 +122,17 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                the scene has, or if it needs more GPU memory than SORA_MAX_GPU_MIB allows
   --dry-run                    render nothing; report what would be left out and an estimate of the
                                GPU memory, as JSON
+  --preview                    one quick image: 400 px wide, fast mode, or pt at 16 spp if the fast mode
+                               would leave something out. Flags given win
+  --contact-sheet <file.png>   front, left, back, top, 45 degrees and the camera in one image; --width and
+                               --height are those of one view, default 400 x 225
+  --lint                       report defects of the meshes and textures in the JSON; with --strict,
+                               exit 4 for fatal ones
+  --check-framing              report where the subject is on the screen; with --strict, exit 4 if it
+                               leaves the safe area or is too small
+  --safe <l,b,r,t>             safe area of --check-framing, 0,0 is the bottom left,
+                               default: 0.05,0.05,0.95,0.95
+  --min-fill <ratio>           share of the picture that the subject has to cover, default: 0.15
   --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time,
                                shutter_angle, shutter_steps; wins over the flags
 )";
@@ -136,6 +153,10 @@ struct Options {
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
+    bool preview = false, lint = false, check_framing = false;
+    bool auto_mode = false;  // of a preview: fast, unless the scene turns out to need pt
+    std::string contact_sheet;
+    std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
     std::optional<bool> restir, denoise, texture_filter, manifold_nee;
     std::optional<float> aperture, f_stop, focus_distance;
@@ -194,6 +215,19 @@ float parse_number(std::string_view flag, const char* text) {
     return value;
 }
 
+std::array<float, 4> parse_safe(std::string_view flag, const std::string& text) {
+    std::array<float, 4> v{};
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto comma = text.find(',', start);
+        if ((comma == std::string::npos) != (i == 3)) throw UsageError{std::string(flag) + " expects L,B,R,T, got '" + text + "'"};
+        v[i] = parse_strength(flag, text.substr(start, comma - start).c_str());
+        start = comma + 1;
+    }
+    if (!(v[0] < v[2] && v[1] < v[3])) throw UsageError{std::string(flag) + " expects L < R and B < T"};
+    return v;
+}
+
 bool parse_switch(std::string_view flag, std::string_view text) {
     if (text == "on") return true;
     if (text == "off") return false;
@@ -242,6 +276,8 @@ sora::hal::RenderMode parse_mode(std::string_view text) {
 
 Options parse(int argc, char** argv) {
     Options o;
+    bool width_given = false, height_given = false, mode_given = false;
+    const auto rules = [&o]() -> sora::scene::FrameRules& { return o.rules ? *o.rules : o.rules.emplace(); };
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
@@ -252,14 +288,21 @@ Options parse(int argc, char** argv) {
             (flag == "--strict" ? o.strict : o.dry_run) = true;
             continue;
         }
+        if (flag == "--preview" || flag == "--lint" || flag == "--check-framing") {
+            (flag == "--preview" ? o.preview : flag == "--lint" ? o.lint : o.check_framing) = true;
+            continue;
+        }
         if (i + 1 >= argc) throw UsageError{"missing value or unknown option: " + std::string(flag)};
         const char* value = argv[++i];
         if (flag == "--scene") o.scene = value;
         else if (flag == "--scene-file") o.scene_file = value;
         else if (flag == "--gltf") o.gltf = value;
         else if (flag == "--backend") o.backend = value;
-        else if (flag == "--width") o.config.width = parse_count(flag, value);
-        else if (flag == "--height") o.config.height = parse_count(flag, value);
+        else if (flag == "--width") o.config.width = parse_count(flag, value), width_given = true;
+        else if (flag == "--height") o.config.height = parse_count(flag, value), height_given = true;
+        else if (flag == "--contact-sheet") o.contact_sheet = value;
+        else if (flag == "--safe") rules().safe = parse_safe(flag, value);
+        else if (flag == "--min-fill") rules().min_fill = parse_strength(flag, value);
         else if (flag == "--spp") o.spp = parse_count(flag, value);
         else if (flag == "--max-bounces") o.config.max_bounces = parse_count(flag, value);
         else if (flag == "--out") o.out = value;
@@ -305,7 +348,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--frame-range") o.range = parse_range(flag, value);
         else if (flag == "--warmup") o.warmup = parse_count(flag, value);
         else if (flag == "--export-scene-json") o.export_scene = value;
-        else if (flag == "--mode") o.config.mode = parse_mode(value);
+        else if (flag == "--mode") o.config.mode = parse_mode(value), mode_given = true;
         else if (flag == "--restir") o.restir = parse_switch(flag, value);
         else if (flag == "--denoise") {
             const std::string_view text = value;
@@ -321,6 +364,25 @@ Options parse(int argc, char** argv) {
         throw UsageError{"exactly one of --scene, --scene-file and --gltf is required"};
     if (!o.gltf.empty() && !o.export_scene.empty())
         throw UsageError{"--export-scene-json needs --scene or --scene-file"};
+    if (o.rules && !o.check_framing) throw UsageError{"--safe and --min-fill need --check-framing"};
+    const bool quick = o.preview || !o.contact_sheet.empty();
+    if (!o.contact_sheet.empty() &&
+        !(o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
+          o.out_normal.empty() && o.export_scene.empty()))
+        throw UsageError{"--contact-sheet writes its own image; ask for others in a run of their own"};
+    if (quick) {
+        // 16:9, whichever side is given.
+        if (!width_given) o.config.width = height_given ? (o.config.height * 16 + 4) / 9 : 400;
+        if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
+        const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
+                              o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || o.manifold_nee ||
+                              o.texture_filter;
+        const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
+        if (!mode_given && (needs_fast || !needs_pt)) {
+            o.config.mode = sora::hal::RenderMode::kFast;
+            o.auto_mode = !needs_fast;
+        }
+    }
     if (o.aperture && o.f_stop) throw UsageError{"--aperture and --f-stop both set the aperture"};
     if (o.f_stop && !(*o.f_stop > 0.0f)) throw UsageError{"--f-stop must be positive"};
     if (o.handheld && !(*o.handheld >= 0.0f && *o.handheld <= 4.0f))
@@ -338,7 +400,7 @@ Options parse(int argc, char** argv) {
         throw UsageError{"--aov, --out-albedo, --out-normal and --denoise oidn need --mode pt"};
     if (o.denoise_none && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--denoise none is for --mode pt; the fast mode takes on or off"};
-    o.config.spp = o.spp.value_or(o.config.mode == sora::hal::RenderMode::kFast ? 1 : o.config.spp);
+    o.config.spp = o.spp.value_or(o.config.mode != sora::hal::RenderMode::kFast ? o.config.spp : quick ? 4u : 1u);
     if (o.manifold_nee && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--manifold-nee needs --mode pt"};
     o.config.manifold_nee = o.manifold_nee.value_or(false);
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
@@ -351,6 +413,7 @@ Options parse(int argc, char** argv) {
     if (o.frames) o.range = FrameRange{0, *o.frames};
     if (o.range && o.range->count == 0) throw UsageError{"a sequence needs at least one frame"};
     if (o.range && o.range->count > UINT32_MAX - o.range->first) throw UsageError{"frame numbers must fit in 32 bits"};
+    if (!o.contact_sheet.empty() && o.range && o.range->count > 1) throw UsageError{"--contact-sheet shows one frame"};
     if (o.warmup > 0 && o.config.mode != sora::hal::RenderMode::kFast) throw UsageError{"--warmup needs --mode fast"};
     return o;
 }
@@ -414,15 +477,25 @@ int run(Options o) {
     // The scene file, or one that stands for whatever else was asked for.
     sora::io::SceneFile scene;
     if (o.scene_file.empty()) set_look(o.config, o.look, {});  // needs no scene to be checked
-    if (!o.gltf.empty()) {
-        scene.scene = sora::io::load_gltf(o.gltf);
-        scene.own_camera = false;
-        scene.warnings = scene.scene.data->warnings;
-    } else if (!o.scene_file.empty()) {
-        scene = sora::io::load_scene_file(o.scene_file);
-        set_look(o.config, o.look, scene.look);
-    } else {
-        scene.scene.program = sora::scene::make_builtin_scene(o.scene);
+    try {
+        if (!o.gltf.empty()) {
+            scene.scene = sora::io::load_gltf(o.gltf);
+            scene.own_camera = false;
+            scene.warnings = scene.scene.data->warnings;
+        } else if (!o.scene_file.empty()) {
+            scene = sora::io::load_scene_file(o.scene_file);
+            set_look(o.config, o.look, scene.look);
+        } else {
+            scene.scene.program = sora::scene::make_builtin_scene(o.scene);
+        }
+    } catch (const std::exception& e) {
+        // Broken meshes and missing files do not make it into a scene; --lint still says what is wrong.
+        if (!o.lint) throw;
+        const std::string json = sora::io::load_failure_json(e.what(), o.strict);
+        if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
+        std::fputs(json.c_str(), stdout);
+        std::fprintf(stderr, "sora-cli: %s\n", e.what());
+        return o.strict ? 4 : 1;
     }
     if (shot.exposure_ev) o.config.exposure_ev = *shot.exposure_ev;
     sora::hal::validate(o.config);
@@ -485,7 +558,7 @@ int run(Options o) {
     const std::uint32_t shutter_steps = shot.shutter_steps.value_or(o.shutter_steps.value_or(8));
     if (shutter_steps == 0 || shutter_steps > sora::io::kMaxShutterSteps)
         throw std::invalid_argument("shutter_steps must be from 1 to 64");
-    const sora::scene::Camera base = with_shot(program.session.current().state->camera);
+    sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
     // The camera during frame k: from its pose at that frame to the one at the next.
     const auto camera_in_frame = [&base, handheld](std::uint32_t k, bool tracked) {
@@ -499,6 +572,24 @@ int run(Options o) {
         camera.end.reset();
         if (camera.shutter_close > 0.0f) camera.end = sora::scene::pose_of(at(k + 1));
         return camera;
+    };
+
+    const auto time_of = [&](std::uint32_t k) { return shot.time.value_or(static_cast<float>(k / kGltfFps)); };
+    constexpr auto kFrameSeconds = static_cast<float>(1.0 / kGltfFps);
+    // A file knows where its camera is at any time, so it is asked for the very interval, not for whole frames.
+    const auto file_camera = [&](std::uint32_t k, float open_sec, float close_sec) {
+        const sora::scene::Camera own = gltf->camera_between(open_sec, close_sec);
+        const auto at = [&](const sora::scene::CameraPose& pose, float sec) {
+            sora::scene::Camera c = own;
+            c.end.reset();
+            c.position = pose.position, c.target = pose.target, c.up = pose.up;
+            return sora::scene::handheld_camera(with_shot(c), handheld, k, (sec - time_of(k)) / kFrameSeconds);
+        };
+        sora::scene::Camera part = at(sora::scene::pose_of(own), open_sec);
+        part.end = sora::scene::pose_of(at(own.end.value_or(sora::scene::pose_of(own)), close_sec));
+        part.shutter_open = 0.0f;
+        part.shutter_close = close_sec > open_sec ? 1.0f : 0.0f;
+        return part;
     };
 
     if (!o.export_scene.empty()) {
@@ -539,22 +630,44 @@ int run(Options o) {
 
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
-    const auto time_of = [&](std::uint32_t k) { return shot.time.value_or(static_cast<float>(k / kGltfFps)); };
-    constexpr auto kFrameSeconds = static_cast<float>(1.0 / kGltfFps);
 
     sora::io::Preflight preflight;
     preflight.warnings = scene.warnings;
-    {
-        // The first frame, on a copy: with all of its shutter interval, things move that stand still as the file is loaded.
-        sora::scene::SceneSession probe = program.session;
+    // The first frame, on a copy: with all of its shutter interval, things move that stand still as the file is loaded.
+    const auto first_state = [&](sora::scene::SceneSession& probe) -> const sora::scene::SceneState& {
         const float opens = time_of(begin) + base.shutter_open * kFrameSeconds,
                     closes = time_of(begin) + base.shutter_close * kFrameSeconds;
-        const sora::scene::SceneState& state = *probe.commit(gltf ? gltf->evaluate_between(opens, closes) : delta).state;
+        return *probe.commit(gltf ? gltf->evaluate_between(opens, closes) : delta).state;
+    };
+    // Puts a copy of the session into frame k as it is when the shutter opens, with the camera that sees it.
+    const auto pose = [&](sora::scene::SceneSession& probe, std::uint32_t k) {
+        const float opens = time_of(k) + base.shutter_open * kFrameSeconds;
+        sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, opens) : delta;
+        posed.set_camera(scene.own_camera ? camera_in_frame(k, (o.frame || o.range) && !gltf) : file_camera(k, opens, opens));
+        probe.commit(posed);
+    };
+    const auto dropped_now = [&] {
+        sora::scene::SceneSession probe = program.session;
+        const sora::scene::SceneState& state = first_state(probe);
         const sora::scene::Camera& own = program.session.current().state->camera;
         const auto angle = shot.shutter_angle ? shot.shutter_angle : o.shutter_angle;
         const bool open = angle ? *angle > 0.0f : own.shutter_close > own.shutter_open;
         const bool moves = own.end || (gltf ? !gltf->data->skeleton.channels.empty() : o.frame || o.range) || handheld > 0.0f;
-        preflight.dropped = sora::hal::dropped_features(o.config, state, base, open && moves);
+        return sora::hal::dropped_features(o.config, state, base, open && moves);
+    };
+    preflight.dropped = dropped_now();
+    if (o.auto_mode && !preflight.dropped.empty()) {
+        std::fprintf(stderr, "sora-cli: preview with --mode pt, as the fast mode would leave out %s\n",
+                     preflight.dropped.front().feature.c_str());
+        o.config.mode = sora::hal::RenderMode::kPathTrace;
+        o.config.spp = shot.spp.value_or(o.spp.value_or(16));
+        base = with_shot(program.session.current().state->camera);  // with its shutter, which the fast mode closes
+        preflight.dropped = dropped_now();
+    }
+    {
+        sora::scene::SceneSession probe = program.session;
+        const sora::scene::SceneState& state = first_state(probe);
+        if (o.lint) preflight.lint = sora::scene::lint(state);
         sora::hal::MemoryDemand demand;
         if (gltf) demand = sora::io::memory_demand(*gltf);
         demand.images = std::min(range.count, sora::io::FrameWriter::kImages);
@@ -565,6 +678,15 @@ int run(Options o) {
                 std::to_string(preflight.memory->budget >> 20) + " MiB of the safety budget (SORA_MAX_GPU_MIB)");
         if (!preflight.memory && info.backend != "cpu")
             preflight.warnings.push_back("there is no estimate of the GPU memory for this backend");
+    }
+    if (o.check_framing) {
+        sora::scene::SceneSession probe = program.session;
+        preflight.framing.emplace();
+        for (std::uint32_t k = range.first; k < range.first + range.count; ++k) {
+            pose(probe, k);
+            preflight.framing->push_back({k, sora::scene::check_framing(*probe.current().state, o.config.width, o.config.height,
+                                                                        o.rules.value_or(sora::scene::FrameRules{}))});
+        }
     }
     for (const sora::hal::DroppedFeature& d : preflight.dropped)
         std::fprintf(stderr, "sora-cli: the fast mode leaves out %s: %s; --mode pt has it\n", d.feature.c_str(), d.detail.c_str());
@@ -578,6 +700,37 @@ int run(Options o) {
         std::fputs(json.c_str(), stdout);
         if (refused) std::fprintf(stderr, "sora-cli: refused by --strict, see the diagnostics\n");
         return refused ? 4 : 0;
+    }
+
+    if (!o.contact_sheet.empty()) {
+        constexpr std::uint32_t kColumns = 3;
+        sora::scene::SceneSession posed = program.session;
+        pose(posed, range.first);
+        const sora::scene::SceneState& world = *posed.current().state;
+        const auto views = sora::scene::review_views(
+            world, static_cast<float>(o.config.width) / static_cast<float>(o.config.height));
+        auto sheet = sora::io::make_sheet(o.config.width, o.config.height, kColumns, 2);
+        std::uint64_t bad = 0;
+        sora::hal::RenderConfig config = o.config;
+        config.seed += o.frame || o.range ? range.first : 0;
+        for (std::uint32_t i = 0; i < views.size(); ++i) {
+            sora::scene::SceneSession session = posed;
+            sora::scene::SceneDelta view;
+            view.set_camera(views[i].camera);
+            for (std::uint32_t slot : views[i].hidden) view.set_visible({slot, world.instances[slot].generation}, false);
+            backend->upload_snapshot(session.commit(view));
+            sora::hal::RenderOutput output;
+            backend->render(config, output);
+            bad += invalid_samples(output.stats);
+            sora::io::place(sheet, config.width, config.height, i % kColumns, i / kColumns,
+                            {output.rgba8.data(), output.rgba8.size()}, views[i].label);
+        }
+        sora::io::write_png(o.contact_sheet, sheet.width, sheet.height, sheet.rgba8);
+        info.config = config;
+        const std::string json = sora::io::preflight_json(info, preflight, false, "contact_sheet");
+        if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
+        std::fputs(json.c_str(), stdout);
+        return bad > 0 ? 3 : 0;
     }
 
     const auto upload_start = Clock::now();
@@ -604,21 +757,6 @@ int run(Options o) {
         // Whoever puts a glTF file into a scene file with a camera has aimed it at what moves there. The camera track, made
         // for scenes in which nothing does, would only shake it.
         const sora::scene::Camera camera = camera_in_frame(k, tracked && !gltf);
-        // A file knows where its camera is at any time, so it is asked for the very interval, not for whole frames.
-        const auto file_camera = [&](float open_sec, float close_sec) {
-            const sora::scene::Camera own = gltf->camera_between(open_sec, close_sec);
-            const auto at = [&](const sora::scene::CameraPose& pose, float sec) {
-                sora::scene::Camera c = own;
-                c.end.reset();
-                c.position = pose.position, c.target = pose.target, c.up = pose.up;
-                return sora::scene::handheld_camera(with_shot(c), handheld, k, (sec - time) / kFrameSeconds);
-            };
-            sora::scene::Camera part = at(sora::scene::pose_of(own), open_sec);
-            part.end = sora::scene::pose_of(at(own.end.value_or(sora::scene::pose_of(own)), close_sec));
-            part.shutter_open = 0.0f;
-            part.shutter_close = close_sec > open_sec ? 1.0f : 0.0f;
-            return part;
-        };
         const auto seconds = [&](float share) {
             return time + sora::f_lerp(base.shutter_open, base.shutter_close, share) * kFrameSeconds;
         };
@@ -630,7 +768,7 @@ int run(Options o) {
             [&](float from, float to) {
                 if (gltf) delta = gltf->evaluate_between(seconds(from), seconds(to));
                 delta.set_camera(scene.own_camera ? sora::scene::shutter_part(camera, from, to)
-                                                  : file_camera(seconds(from), seconds(to)));
+                                                  : file_camera(k, seconds(from), seconds(to)));
                 return std::exchange(delta, {});
             },
             output, deforms ? sora::hal::PartOrder::kMiddleFirst : sora::hal::PartOrder::kByTime);
@@ -694,6 +832,12 @@ int run(Options o) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "spec") {
+            const auto text = argc <= 3 ? sora::cli::spec_text(argc > 2 ? argv[2] : "") : std::nullopt;
+            if (!text) throw UsageError{"spec takes one topic of scene, camera, film, lighting, motion and qa"};
+            std::fwrite(text->data(), 1, text->size(), stdout);
+            return 0;
+        }
         return run(parse(argc, argv));
     } catch (const UsageError& e) {
         std::fprintf(stderr, "sora-cli: %s\n%s", e.message.c_str(), kUsage);

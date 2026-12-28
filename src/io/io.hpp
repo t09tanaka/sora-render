@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "core/review.hpp"
 #include "core/scene.hpp"
 #include "hal/render_backend.hpp"
 
@@ -81,19 +82,30 @@ struct RunInfo {
     double total_ms = 0.0;            // this frame's setup + warm-up + upload + render, without file output
     double io_ms = 0.0;               // writing this frame's files, on another thread
 };
-// What is known before anything is rendered: what the image will lack, and whether there is room for it.
+struct FrameFraming {
+    std::uint32_t frame = 0;
+    scene::Framing framing;
+};
+// What is known before anything is rendered: what the image will lack, whether there is room for it, and, if asked
+// for, what is wrong with the scene and where its subject is.
 struct Preflight {
     std::vector<std::string> warnings;  // of the files that were read, and about the estimate
     std::vector<hal::DroppedFeature> dropped;
     std::optional<hal::MemoryEstimate> memory;
-    // Names what --strict does not accept: "dropped_features", "memory_budget".
+    std::optional<std::vector<scene::LintIssue>> lint;
+    std::optional<std::vector<FrameFraming>> framing;
+    // Names what --strict does not accept: "dropped_features", "memory_budget", "lint" (fatal issues only),
+    // "framing".
     std::vector<std::string> problems() const;
 };
 // With `preflight`, the document has its members, too.
 std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats, const Preflight* preflight = nullptr);
 // "warnings", "dropped_features" and "memory_estimate", for an object that something else is in as well.
 std::string preflight_members(const Preflight& preflight);
+// The document of a run whose scene could not even be loaded, with what --lint makes of the reason.
+std::string load_failure_json(const std::string& reason, bool refused);
 // The document of a run that renders nothing. `refused`: because of --strict.
-std::string preflight_json(const RunInfo& info, const Preflight& preflight, bool refused);
+// `status` instead of "dry_run" for a run that renders something else than the frames that were asked for.
+std::string preflight_json(const RunInfo& info, const Preflight& preflight, bool refused, const char* status = "dry_run");
 
 }  // namespace sora::io

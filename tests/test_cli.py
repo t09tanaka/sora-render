@@ -337,5 +337,123 @@ class Images(unittest.TestCase):
             self.assertFalse(out.exists())
 
 
+@unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
+class Director(unittest.TestCase):
+    """The commands of an agent: spec, --preview, --contact-sheet, --lint and --check-framing."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def cli(self, *args, code=0):
+        run = subprocess.run([CLI, *map(str, args)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def check(self, *args, code=0):
+        """The diagnostics of a run that renders nothing."""
+        return json.loads(self.cli(*args, *EVERYTHING, "--dry-run", code=code).stdout)
+
+    def scene(self, **change):
+        scene = {"camera": {"position": [0, 0, 6], "target": [0, 0, 0]}, "environment": [1, 1, 1],
+                 "meshes": {"ball": {"primitive": "sphere"}}, "instances": [{"mesh": "ball"}]}
+        path = self.dir / "scene.json"
+        path.write_text(json.dumps({**scene, **change}))
+        return "--scene-file", path
+
+    def png_size(self, path):
+        data = path.read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        return struct.unpack(">II", data[16:24])
+
+    def test_spec(self):
+        overview = self.cli("spec").stdout
+        self.assertLess(len(overview), 2400)  # about 500 tokens of code and short words
+        for topic in ("scene", "camera", "film", "lighting", "motion", "qa"):
+            self.assertIn(topic, overview)
+            self.assertTrue(self.cli("spec", topic).stdout)
+        self.cli("spec", "nothing", code=2)
+        self.cli("spec", "scene", "camera", code=2)
+
+    @needs_scene_files
+    def test_spec_example_renders(self):
+        """What spec shows as a scene file is one."""
+        text = self.cli("spec").stdout
+        example = text[text.index('{"camera"'):text.index("recipes:")]
+        path = self.dir / "example.json"
+        path.write_text(example)
+        report = self.check("--scene-file", path, "--lint", "--check-framing")
+        self.assertEqual(report["lint"], {"ok": True})
+
+    def test_lint_and_framing_are_only_there_if_asked_for(self):
+        report = self.check("--scene", "cornell")
+        self.assertNotIn("lint", report)
+        self.assertNotIn("framing", report)
+        report = self.check("--scene", "cornell", "--lint", "--check-framing", "--strict")
+        self.assertEqual(report["lint"], {"ok": True})
+        self.assertTrue(report["framing"]["ok"])
+
+    def test_framing_of_every_frame(self):
+        report = self.check("--scene", "cornell", "--check-framing", "--frames", "3")
+        self.assertEqual([f["frame"] for f in report["framing"]["frames"]], [0, 1, 2])
+        report = self.check("--scene", "cornell", "--check-framing", "--safe", "0.45,0.45,0.55,0.55", "--strict", code=4)
+        self.assertEqual(report["problems"], ["framing"])
+        self.assertIn("left", report["framing"]["frames"][0]["clipped_edges"])
+        self.check("--scene", "cornell", "--check-framing", "--min-fill", "0.9", "--strict", code=4)
+        self.check("--scene", "cornell", "--check-framing", "--min-fill", "0.9")  # only says so without --strict
+        for bad in ("0.5,0,0.4,1", "0,0,1", "0,0,1,1,1", "0,0,2,1"):
+            self.cli("--scene", "cornell", "--check-framing", "--safe", bad, code=2)
+        self.cli("--scene", "cornell", "--safe", "0,0,1,1", code=2)
+
+    @needs_scene_files
+    def test_lint_of_what_cannot_be_loaded(self):
+        scene = self.scene(textures={"gone": {"image": "gone.png"}}, materials={"m": {"base_color_tex": "gone"}})
+        for strict, code, status in ((("--strict",), 4, "refused"), ((), 1, "failed")):
+            report = json.loads(self.cli(*scene, "--lint", "--dry-run", *strict, code=code).stdout)
+            self.assertEqual(report["status"], status)
+            self.assertEqual(report["lint"]["issues"][0]["code"], "missing_file")
+        self.cli(*scene, "--dry-run", code=1)
+
+    @needs_scene_files
+    def test_lint_fatal_and_warning(self):
+        flat = {"positions": [[0, 0, 0], [1, 0, 0], [2, 0, 0]], "indices": [0, 1, 2]}
+        report = self.check(*self.scene(meshes={"ball": flat}), "--lint", "--strict", code=4)
+        self.assertEqual(report["problems"], ["lint"])
+        self.assertIn("nothing_but_degenerate_meshes", [i["code"] for i in report["lint"]["issues"]])
+        tiny = [{"mesh": "ball", "transform": {"scale": 1e-6}}]
+        report = self.check(*self.scene(instances=tiny), "--lint", "--strict")  # warnings are no refusal
+        self.assertEqual(report["lint"]["issues"][0]["code"], "extreme_scale")
+
+    @unittest.skipUnless(MACOS, "the quick modes need a GPU")
+    def test_preview(self):
+        out = self.dir / "preview.png"
+        report = json.loads(self.cli("--scene", "cornell", "--preview", "--out", out).stdout)
+        self.assertEqual((report["mode"], report["width"], report["height"]), ("fast", 400, 225))
+        self.assertEqual(self.png_size(out), (400, 225))
+        # What the fast mode would leave out makes it take the other one; flags win.
+        run = self.cli("--scene", "cornell", "--preview", "--f-stop", "2", "--width", "160", "--out", out)
+        report = json.loads(run.stdout)
+        self.assertEqual((report["mode"], report["spp"], report["height"]), ("pt", 16, 90))
+        self.assertIn("depth_of_field", run.stderr)
+        report = json.loads(self.cli("--scene", "cornell", "--preview", "--shutter-angle", "180", "--frame", "1",
+                                     "--width", "64", "--out", out).stdout)
+        self.assertEqual(report["mode"], "pt")
+        report = json.loads(self.cli("--scene", "cornell", "--preview", "--mode", "pt", "--spp", "2", "--out", out).stdout)
+        self.assertEqual((report["mode"], report["spp"]), ("pt", 2))
+
+    @unittest.skipUnless(MACOS, "the quick modes need a GPU")
+    def test_contact_sheet(self):
+        out = self.dir / "sheet.png"
+        report = json.loads(self.cli("--scene", "cornell", "--contact-sheet", out, "--width", "96", "--lint").stdout)
+        self.assertEqual((report["status"], report["mode"], report["lint"]), ("contact_sheet", "fast", {"ok": True}))
+        self.assertEqual(self.png_size(out), (3 * 96, 2 * 54))
+        report = json.loads(self.cli("--scene", "cornell", "--contact-sheet", out, "--width", "96", "--f-stop", "2",
+                                     "--spp", "2", "--frame", "3").stdout)
+        self.assertEqual(report["mode"], "pt")
+        self.cli("--scene", "cornell", "--contact-sheet", out, "--out", out, code=2)
+        self.cli("--scene", "cornell", "--contact-sheet", out, "--frames", "2", code=2)
+
+
 if __name__ == "__main__":
     unittest.main()

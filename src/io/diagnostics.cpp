@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -80,11 +81,47 @@ std::string list(const std::vector<T>& items, F text) {
     return "[" + out + "]";
 }
 
+std::string lint_json(const std::vector<scene::LintIssue>& issues) {
+    if (issues.empty()) return "{\"ok\": true}";
+    constexpr std::size_t kMost = 20;
+    std::vector<scene::LintIssue> shown = issues;
+    std::stable_partition(shown.begin(), shown.end(), [](const scene::LintIssue& i) { return i.fatal; });
+    shown.resize(std::min(shown.size(), kMost));
+    std::string text = "{\"ok\": false, \"issues\": " + list(shown, [](const scene::LintIssue& i) {
+        return "{\"code\": " + quoted(i.code) + ", \"fatal\": " + (i.fatal ? "true" : "false") +
+               ", \"mesh\": " + std::to_string(i.mesh) + ", \"count\": " + std::to_string(i.count) + "}";
+    });
+    if (issues.size() > shown.size()) text += ", \"more\": " + std::to_string(issues.size() - shown.size());
+    return text + "}";
+}
+
+std::string framing_json(const std::vector<FrameFraming>& frames) {
+    const bool ok = std::all_of(frames.begin(), frames.end(), [](const FrameFraming& f) { return f.framing.ok; });
+    return std::string("{\"ok\": ") + (ok ? "true" : "false") + ", \"frames\": " + list(frames, [](const FrameFraming& f) {
+        const scene::Framing& g = f.framing;
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text.precision(4);
+        text << "{\"frame\": " << f.frame << ", \"ok\": " << (g.ok ? "true" : "false") << ", \"bbox\": [" << g.bbox[0]
+             << ", " << g.bbox[1] << ", " << g.bbox[2] << ", " << g.bbox[3] << "], \"fill\": " << g.fill
+             << ", \"clipped_edges\": [";
+        const char* separator = "";
+        for (const auto& [clipped, name] : {std::pair{g.left, "left"}, std::pair{g.bottom, "bottom"},
+                                            std::pair{g.right, "right"}, std::pair{g.top, "top"}})
+            if (clipped) text << separator << "\"" << name << "\"", separator = ", ";
+        text << "], \"behind_camera\": " << (g.behind ? "true" : "false")
+             << ", \"near_clipped\": " << (g.near_clipped ? "true" : "false") << "}";
+        return text.str();
+    }) + "}";
+}
+
 void add_preflight(JsonObject& root, const Preflight& p) {
     root.add("warnings", list(p.warnings, quoted));
     root.add("dropped_features", list(p.dropped, [](const hal::DroppedFeature& d) {
         return "{\"feature\": " + quoted(d.feature) + ", \"detail\": " + quoted(d.detail) + "}";
     }));
+    if (p.lint) root.add("lint", lint_json(*p.lint));
+    if (p.framing) root.add("framing", framing_json(*p.framing));
     if (!p.memory) {
         root.add("memory_estimate", "null");
         return;
@@ -119,7 +156,22 @@ std::vector<std::string> Preflight::problems() const {
     std::vector<std::string> names;
     if (!dropped.empty()) names.push_back("dropped_features");
     if (memory && !memory->fits()) names.push_back("memory_budget");
+    if (lint && std::any_of(lint->begin(), lint->end(), [](const scene::LintIssue& i) { return i.fatal; }))
+        names.push_back("lint");
+    if (framing && std::any_of(framing->begin(), framing->end(), [](const FrameFraming& f) { return !f.framing.ok; }))
+        names.push_back("framing");
     return names;
+}
+
+std::string load_failure_json(const std::string& reason, bool refused) {
+    const auto has = [&](const char* what) { return reason.find(what) != std::string::npos; };
+    const char* code = has("non-finite") ? "nonfinite_vertices" : has("cannot read") ? "missing_file" : "load_failed";
+    JsonObject root(0);
+    root.add_string("status", refused ? "refused" : "failed")
+        .add("problems", "[\"lint\"]")
+        .add("lint", std::string("{\"ok\": false, \"issues\": [{\"code\": \"") + code +
+                         "\", \"fatal\": true, \"detail\": " + quoted(reason) + "}]}");
+    return root.str() + "\n";
 }
 
 std::string preflight_members(const Preflight& preflight) {
@@ -129,9 +181,9 @@ std::string preflight_members(const Preflight& preflight) {
     return text.substr(2, text.size() - 4);  // without the braces and the line breaks next to them
 }
 
-std::string preflight_json(const RunInfo& info, const Preflight& preflight, bool refused) {
+std::string preflight_json(const RunInfo& info, const Preflight& preflight, bool refused, const char* status) {
     JsonObject root(0);
-    root.add_string("status", refused ? "refused" : "dry_run")
+    root.add_string("status", refused ? "refused" : status)
         .add("problems", list(preflight.problems(), quoted))
         .add_string("backend", info.backend)
         .add_string("scene", info.scene)

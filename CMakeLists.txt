@@ -175,7 +175,7 @@ if(SORA_ENABLE_OIDN)
   endif()
 endif()
 
-add_executable(sora-cli src/cli/main.cpp)
+add_executable(sora-cli src/cli/main.cpp src/cli/spec.cpp)
 target_link_libraries(sora-cli PRIVATE sora)
 
 include(CTest)
