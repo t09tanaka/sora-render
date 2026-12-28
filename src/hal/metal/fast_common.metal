@@ -618,7 +618,7 @@ static Vec3 fog_light(constant FastParams& f, constant FastBindings& r, Tlas tla
         const Vec3 v = emission * (fog_scattering(fog, origin, direction, d.distance, p, way / distance, distance) *
                                    facing / distance2);
         const float weight = luminance(v);
-        s = select(s, weight / (l.pick_pdf * d.pdf * float(count)));
+        s = select_finite(s, weight / (l.pick_pdf * d.pdf * float(count)));
         if (s.taken) {
             value = v;
             target = weight;

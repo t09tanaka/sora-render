@@ -76,6 +76,10 @@ void weighted_selection() {
     for (int k = 0; k < 6; ++k) CHECK(std::abs(static_cast<double>(counts[k]) / kSteps - weights[k] / 8.5) < 1e-3);
     CHECK(!select(begin_selection(0.5f), NAN).taken);
     CHECK(contribution_weight(3.0f, 0.0f) == 0.0f);
+    // An infinite weight leaves everything as it was.
+    const Selection one = select(begin_selection(0.5f), 2.0f), still = select_finite(one, INFINITY);
+    CHECK(one.taken && !still.taken && still.sum == 2.0f && still.u == one.u);
+    CHECK(select_finite(one, 3.0f).sum == 5.0f && !select_finite(one, NAN).taken);
 }
 
 // Records keep what is put into them.

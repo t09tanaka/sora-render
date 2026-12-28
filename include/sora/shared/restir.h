@@ -227,6 +227,12 @@ SORA_HD Selection select(Selection s, float weight) {
     s.u = f_clamp(s.taken ? s.u / p : (s.u - p) / (1.0f - p), 0.0f, 0.99999994f);
     return s;
 }
+// The same for quotients that may be infinite, because a density is too small for a float. One of them would spoil the sum and
+// with it the sample that is selected already.
+SORA_HD Selection select_finite(Selection s, float weight) {
+    s.taken = false;
+    return is_inf_bits(weight) ? s : select(s, weight);
+}
 SORA_HD float contribution_weight(float weight_sum, float selected_target) {
     return selected_target > 0.0f ? weight_sum / selected_target : 0.0f;
 }
