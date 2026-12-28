@@ -328,6 +328,53 @@ void test_unbiased() {
                   test::replicate_backend(*metal, settings(24, 4096, 4, false), 32, 91000));
 }
 
+// A patch of the floor that gets all of its light from a flat mirror on the left. A board hides the light itself. What is on
+// the way counts the same for every kind of sample.
+enum class OnTheWay { kNothing, kPane, kVeil };
+Snapshot detour(const MaterialDesc& mirror, bool sun, OnTheWay what) {
+    const Vec3 to_light = normalize(vec3(0.78f, 0.62f, 0));  // from the mirror, at a height of 1.6
+    Stage stage;
+    stage.add(make_quad(), matte(0.7f), scaling({1, 1, 1}));
+    stage.add(make_box(), mirror, translation({-2.5f, 1.6f, 0}) * scaling({1, 3, 3}));
+    stage.add({{{1, -1, 3}, {1, 3.3f, 3}, {1, 3.3f, -3}, {1, -1, -3}}, {}, {0, 1, 2, 0, 2, 3}}, matte(0), identity());
+    if (what == OnTheWay::kPane) {  // from the mirror to the light
+        MaterialDesc glass = make_glass(1.5f);
+        glass.thin = 1;
+        stage.add(make_box(), glass, translation({-0.6f, 2.45f, 0}) * scaling({2, 0.02f, 3}));
+    } else if (what == OnTheWay::kVeil) {  // a single triangle, half there, that light has to pass twice
+        MaterialDesc half = matte(0);
+        half.opacity = 0.5f;
+        stage.add({{{-1, -6, 0}, {-1, 6, 8}, {-1, 6, -8}}, {}, {0, 1, 2}}, half, identity());
+    }
+    if (sun) {
+        SunDesc s = sun_of(3.5f, 3.0f);
+        s.direction = to_light;
+        stage.delta.set_sun(s);
+    } else {
+        stage.add(make_sphere(1), make_emitter(vec3(1000.0f)), translation(vec3(-2, 1.6f, 0) + to_light * 4.5f) * scaling(vec3(0.1f)));
+    }
+    stage.delta.set_camera({{0, 1.2f, 1.2f}, {0, 0, 0}, {0, 1, 0}, 10.0f});
+    return stage.commit();
+}
+void test_what_is_on_the_way() {
+    std::printf("panes and holes on the way\n");
+    // Scattered rays spend bounces on panes, light samples do not, so there have to be enough.
+    std::uint32_t seed = 200000;
+    for (const bool glass : {false, true})
+        for (const bool sun : {true, false})
+            for (const OnTheWay what : {OnTheWay::kNothing, OnTheWay::kPane, OnTheWay::kVeil}) {
+                const Snapshot snapshot = detour(glass ? make_glass(1.5f, vec3(40)) : metal_of(0.1f), sun, what);
+                const std::string name = std::string(glass ? "  smooth glass, " : "  metal, ") + (sun ? "sun" : "lamp") +
+                                         (what == OnTheWay::kPane ? ", a pane" : what == OnTheWay::kVeil ? ", a veil" : "");
+                metal->upload_snapshot(snapshot);
+                cpu->upload_snapshot(snapshot);
+                const auto plain = test::replicate_backend(*metal, settings(24, glass ? 32768 : 8192, 6, false), 16, seed);
+                test::compare(name, 24, 24, test::replicate_backend(*metal, settings(24, 1024, 6, true), 16, seed + 100), plain);
+                test::compare(name + ", cpu", 24, 24, test::replicate_backend(*cpu, settings(24, 64, 6, true), 16, seed + 200), plain);
+                seed += 1000;
+            }
+}
+
 struct Noise {
     double mean = 0, mse = 0, peak = 0, ms = 0;  // peak: largest pixel over the mean of the image
 };
@@ -484,6 +531,21 @@ void test_nothing_to_do() {
     CHECK(render(*metal, shiny, small).stats.waves > 1);
 }
 
+// What reflects well enough, by the narrowest of the lobes that a material really has.
+void test_widths() {
+    std::printf("widths\n");
+    MaterialDesc glass = make_glass(1.5f);
+    CHECK(mirror_width(glass) == kSmoothMirror);
+    glass.transmission_roughness = 0.15f;
+    CHECK(mirror_width(glass) == ggx_alpha(0.15f));
+    glass.transmission_roughness = 0.5f;  // where nothing is opaque, its smooth surface and its coat do not count
+    CHECK(glass.roughness == 0.0f && glass.specular == 1.0f && mirror_width(glass) == 0.0f);
+    glass.clearcoat = 1;
+    CHECK(mirror_width(glass) == 0.0f);
+    glass.transmission = 0.5f;
+    CHECK(mirror_width(glass) == ggx_alpha(0.0f));
+}
+
 void test_refusals_and_memory() {
     std::printf("refusals and memory\n");
     hal::RenderConfig fast = settings(32, 1, 4, true);
@@ -526,7 +588,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char*, void (*)()> parts[] = {
         {"search", test_search},   {"tree", test_tree}, {"density", test_density},   {"nothing", test_nothing_to_do}, {"parity", test_parity},
-        {"noise", test_noise},     {"unbiased", test_unbiased}, {"memory", test_refusals_and_memory},
+        {"noise", test_noise},     {"unbiased", test_unbiased}, {"way", test_what_is_on_the_way}, {"widths", test_widths}, {"memory", test_refusals_and_memory},
     };
     for (const auto& [name, run] : parts)
         if (only.empty() || only == name) run();

@@ -367,7 +367,7 @@ static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveP
                        (fog_scattering(fog, ray.origin, ray.direction, d.distance, point, wi, length_) /
                         (light_pdf * d.pdf * float(count)));
         const float weight = luminance(v);
-        s = select(s, weight);
+        s = select_finite(s, weight);
         if (!s.taken) continue;
         value = v;
         target = weight;
@@ -701,8 +701,10 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
             sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
         wi = s.wi;
         pdf = kDeltaPdf;
-        if (kMirrors && mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi))
+        if (kMirrors && mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi)) {
             mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
+            way = 0.0f;  // light samples by way of this mirror go on through panes
+        }
         if (s.refracted) {
             throughput = throughput * material.base_color;
             next_origin = origin_behind;

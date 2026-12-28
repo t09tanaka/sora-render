@@ -586,7 +586,7 @@ private:
                            (fog_scattering(fog_, ray.origin, ray.direction, d.distance, point, wi, length_) /
                             (light_pdf * d.pdf * static_cast<float>(count)));
             const float weight = luminance(v);
-            s = select(s, weight);
+            s = select_finite(s, weight);
             if (!s.taken) continue;
             value = v;
             target = weight;
@@ -784,8 +784,10 @@ private:
                 sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
             wi = s.wi;
             pdf = kDeltaPdf;
-            if (mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi))
+            if (mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi)) {
                 mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
+                way = 0.0f;  // light samples by way of this mirror go on through panes
+            }
             if (s.refracted) {
                 throughput = throughput * material.base_color;
                 next_origin = origin_behind;
@@ -921,12 +923,12 @@ private:
             }
         }
         if (!(target > 0.0f)) return;
-        // Both parts of the way count as one ray, and no pane may be on the first.
-        const RayName name = ray_name(w, path, mirror_segment(depth));
+        // No pane may be on the way to the mirror.
         const Vec3 way = place - job.origin;
         const float distance = length(way);
         extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
-        if (closest(job.origin, way / distance, distance, t, true, name).instance != kNoHit) return;
+        if (closest(job.origin, way / distance, distance, t, true, ray_name(w, path, to_mirror_segment(depth))).instance != kNoHit)
+            return;
         extra_shadow_rays_.fetch_add(1, std::memory_order_relaxed);
         Vec3 on = query.light;
         float end = 1e30f;
@@ -936,7 +938,8 @@ private:
             on = on / end;
         }
         radiance_[path] =
-            radiance_[path] + value * contribution_weight(s.sum, target) * visibility(place, on, end, t, name);
+            radiance_[path] + value * contribution_weight(s.sum, target) *
+                                  visibility(place, on, end, t, ray_name(w, path, from_mirror_segment(depth)));
     }
 
     // What a solution brings if nothing is in the way.

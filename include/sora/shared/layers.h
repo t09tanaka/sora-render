@@ -349,7 +349,7 @@ SORA_HD Vec3 end_crossing(PaneCrossing c) { return c.entered < 0.0f ? c.transmit
 
 // Lamps seen through panes are found by light samples as well as by scattered rays, whose weights need the density with
 // which the ray left the last surface that scattered it, and its length since then. The latter is negative if light
-// samples could not have taken the same way: from the camera, from inside glass, or after a mirror.
+// samples could not have taken the same way: from the camera, from inside glass, or after a mirror that they do not go by.
 SORA_CONSTANT float kNoStraightWay = -1.0f;
 
 }  // namespace sora

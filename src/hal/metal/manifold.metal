@@ -180,10 +180,11 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (!(target > 0.0f)) return;
 
     // The way to the mirror, on which no pane may be, and the one from there to the light.
-    const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path), segment = mirror_segment(stage.depth);
+    const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path);
     const Vec3 way = place - receiver.origin;
     const float distance = length(way);
-    const HitItem hit = trace(tlas, world, receiver.origin, way / distance, distance, t, true, frame.seed, pixel, sample, segment);
+    const HitItem hit = trace(tlas, world, receiver.origin, way / distance, distance, t, true, frame.seed, pixel, sample,
+                              to_mirror_segment(stage.depth));
     u32 rays = 1;
     if (hit.instance == kNoHit) {
         ++rays;
@@ -194,7 +195,8 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
             to_light = length(on);
             on = on / to_light;
         }
-        const Vec3 visible = visibility(tlas, world, place, on, to_light, t, frame.seed, pixel, sample, segment);
+        const Vec3 visible = visibility(tlas, world, place, on, to_light, t, frame.seed, pixel, sample,
+                                        from_mirror_segment(stage.depth));
         if (!is_black(visible)) add_radiance(radiance, path, value * contribution_weight(s.sum, target) * visible);
     }
     atomic_fetch_add_explicit(&stats[1], rays, memory_order_relaxed);

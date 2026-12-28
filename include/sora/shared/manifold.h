@@ -87,7 +87,10 @@ SORA_CONSTANT u32 kDimMirrorChance = 3u;
 // Share of the surfaces that look for mirrors. One search costs as much as several paths but finds nearly all there is, so
 // it is worth more to have more paths. The rest counts for as much as if it had searched, with a density that much lower.
 SORA_CONSTANT float kMirrorChance = 0.25f;
-SORA_HD u32 mirror_segment(u32 depth) { return depth * 8u + 7u; }
+// Rays for the decisions at holes: the way to the mirror, and the one from there to the light. As for scattered rays, a hole
+// that lets the first pass says nothing about the second. All numbers below are taken: 8 for each of 65 depths.
+SORA_HD u32 to_mirror_segment(u32 depth) { return depth * 8u + 7u; }
+SORA_HD u32 from_mirror_segment(u32 depth) { return 1024u + depth; }
 
 // --- Who takes part --------------------------------------------------------------------------
 
@@ -104,9 +107,12 @@ SORA_HD float mirror_width(Material m) {
         m.normal_tex != kNoTexture || m.opacity < 1.0f || m.alpha_cutoff > 0.0f || m.thin != 0u || m.anisotropy > 0.0f)
         return 0.0f;
     if (m.transmission > 0.0f && !rough_glass(m)) return kSmoothMirror;
-    float width = m.clearcoat > 0.0f ? ggx_alpha(m.clearcoat_roughness) : 1.0f;
-    if (m.transmission > 0.0f) width = f_min(width, ggx_alpha(m.transmission_roughness));
-    if (m.metallic > 0.0f || m.specular > 0.0f) width = f_min(width, ggx_alpha(m.roughness));
+    float width = 1.0f;
+    if (m.transmission > 0.0f) width = ggx_alpha(m.transmission_roughness);
+    if (m.transmission < 1.0f) {  // there is an opaque part, with lobes of its own
+        if (m.clearcoat > 0.0f) width = f_min(width, ggx_alpha(m.clearcoat_roughness));
+        if (m.metallic > 0.0f || m.specular > 0.0f) width = f_min(width, ggx_alpha(m.roughness));
+    }
     return width <= kLargestMirrorWidth ? width : 0.0f;
 }
 // Is it rough enough that aiming beats what it scatters by itself? `m` with its textures.
