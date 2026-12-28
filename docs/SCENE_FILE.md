@@ -96,7 +96,8 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
 - `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.
 - `KHR_materials_transmission` becomes `transmission`, with the roughness of the surface as `transmission_roughness` and, as
   the extension means thin sheets, `"thin": 1`, or 0 if `KHR_materials_volume` gives it a thickness. The mesh has to be
-  closed: a window made of a single plate is not.
+  closed: a window made of a single plate is not. A `metallicRoughnessTexture` does not change glass: it has the roughness of
+  the factor, and lets light through as if there were no metal in it.
 - `KHR_materials_sheen` becomes `sheen`, which is white and has one shape. Its strength is chosen so that it reflects as much
   light as that of the file with its brightness and roughness, at most 1.
 - `KHR_texture_transform` moves the texture coordinates of the mesh. All textures of a material share the one of its first.

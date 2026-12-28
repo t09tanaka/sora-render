@@ -82,6 +82,17 @@ void materials() {
     CHECK(material(glass + ",\"KHR_materials_volume\":{\"thicknessFactor\":0.1}", pbr("0", "0")).thin == 0);
     CHECK(warns(load({.materials = "{" + pbr("0", "0") + "\"extensions\":{" + glass + "}}"}), "open"));  // a single plate
 
+    // The factor of metals is one unless the file says otherwise, and an image says where there is metal at all.
+    io::write_png((directory / "glass.png").string(), 1, 1, std::vector<std::uint8_t>{0, 0, 0, 255});
+    for (const char* factor : {"", "\"metallicFactor\":1,", "\"metallicFactor\":0.5,"}) {
+        const auto textured = load({.materials = std::string("{\"pbrMetallicRoughness\":{") + factor + "\"roughnessFactor\":0,"
+                                                 "\"metallicRoughnessTexture\":{\"index\":0}},\"extensions\":{" + glass + "}}",
+                                    .root = "\"images\":[{\"uri\":\"glass.png\"}],\"textures\":[{\"source\":0}],"});
+        const Material& window = *textured.program.session.current().state->materials[0].value;
+        CHECK(window.transmission == 0.9f && window.transmission_roughness == 0 && window.thin == 1);
+        CHECK(warns(textured, "metallicRoughnessTexture does not reach glass"));
+    }
+
     const auto sheen = [](const char* color, const char* roughness) {
         return material(std::string("\"KHR_materials_sheen\":{\"sheenColorFactor\":") + color + ",\"sheenRoughnessFactor\":" + roughness + "}").sheen;
     };

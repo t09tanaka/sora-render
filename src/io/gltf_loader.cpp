@@ -662,16 +662,18 @@ void load_layers(const Json& m, scene::MaterialDesc& out, std::vector<std::strin
     }
 
     const Json& glass = extension(m, "KHR_materials_transmission");
-    // Metals let nothing through.
-    if (const float share = unit(number_or(glass, "transmissionFactor", 0.0)) * (1.0f - out.metallic); share > 0.0f) {
+    const Json* pbr = m.find("pbrMetallicRoughness");
+    const bool mapped = pbr && pbr->find("metallicRoughnessTexture");
+    // Metals let nothing through. With an image, the factor only says how much metal there may be: it is one by default, also
+    // for windows, and glass is what the file asks for here.
+    if (const float share = unit(number_or(glass, "transmissionFactor", 0.0)) * (mapped ? 1.0f : 1.0f - out.metallic); share > 0.0f) {
         out.transmission = share;
         out.transmission_roughness = out.roughness;
         // The surface of a thin sheet, unless another extension gives it an inside.
         out.thin = number_or(extension(m, "KHR_materials_volume"), "thicknessFactor", 0.0) > 0.0 ? 0u : 1u;
         without(glass, {"transmissionTexture"});
-        const Json* pbr = m.find("pbrMetallicRoughness");
-        if (pbr && pbr->find("metallicRoughnessTexture"))
-            warn_once(warnings, "metallicRoughnessTexture does not reach glass, which has the roughness of the factor");
+        if (mapped)
+            warn_once(warnings, "metallicRoughnessTexture does not reach glass, which has the roughness of the factor and no metal in it");
     }
 
     const Json& cloth = extension(m, "KHR_materials_sheen");
