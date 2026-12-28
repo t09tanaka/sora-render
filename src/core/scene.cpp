@@ -452,6 +452,14 @@ SceneDelta& SceneDelta::set_environment_map(TextureDesc map) {
     ops_.push_back(SetEnvironmentMap{std::make_shared<const TextureDesc>(std::move(map))});
     return *this;
 }
+SceneDelta& SceneDelta::share_texture(Handle<TextureDesc> h, std::shared_ptr<const TextureDesc> texture) {
+    ops_.push_back(SetTexture{h, std::move(texture)});
+    return *this;
+}
+SceneDelta& SceneDelta::share_environment_map(std::shared_ptr<const TextureDesc> map) {
+    ops_.push_back(SetEnvironmentMap{std::move(map)});
+    return *this;
+}
 SceneDelta& SceneDelta::remove_environment_map() {
     ops_.push_back(SetEnvironmentMap{});
     return *this;

@@ -27,6 +27,11 @@ struct Builder {
         delta.set_texture(h, std::move(t));
         return h.index;
     }
+    std::uint32_t share_texture(std::shared_ptr<const TextureDesc> t) {
+        auto h = program.session.reserve_texture();
+        delta.share_texture(h, std::move(t));
+        return h.index;
+    }
     Handle<Instance> instance(Handle<Mesh> mesh, Handle<MaterialDesc> material, MotionTransform transform) {
         auto h = program.session.reserve_instance();
         delta.set_instance(h, {mesh, material, transform, true});

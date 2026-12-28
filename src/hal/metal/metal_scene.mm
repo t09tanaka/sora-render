@@ -1,3 +1,4 @@
+#include "core/asset_cache.hpp"
 #include "hal/metal/metal_scene.hpp"
 
 #include <algorithm>
@@ -292,7 +293,8 @@ void MetalScene::sync_textures(const std::vector<scene::TextureView>& views, Upl
         const auto old = std::find_if(textures_.begin(), textures_.end(), [&](const Texture& t) { return t.source == view; });
         Texture& t = next.emplace_back(old != textures_.end() ? *old : Texture{view, nil, nil, {}});
         if (view.image && !t.image) {
-            const scene::BakedTexture baked = scene::bake(view);
+            const std::shared_ptr<const scene::BakedTexture> shared = scene::cached_bake(view);
+            const scene::BakedTexture& baked = *shared;
             t.image = make_texture(*context_, baked.format, baked.width, baked.height, baked.levels);
             t.gpu = {t.image.gpuResourceID._impl, 0, baked.width, baked.height, static_cast<u32>(baked.levels.size()),
                      baked.srgb ? kTexelSrgb : baked.use == scene::TextureUse::Normal ? kTexelDirection : 0u};

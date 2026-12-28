@@ -101,6 +101,8 @@ endif()
 # --- Engine ----------------------------------------------------------------------------------
 add_library(sora STATIC
   src/core/scene.cpp
+  src/core/asset_cache.cpp
+  src/core/temporal_qa.cpp
   src/core/lighting.cpp
   src/core/manifold.cpp
   src/core/texture.cpp

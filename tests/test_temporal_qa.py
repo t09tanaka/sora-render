@@ -66,6 +66,40 @@ def flashed(frame, left=60, top=30, size=12):
     return bytes(out)
 
 
+def write_qoi(path, rgb, width=WIDTH, height=HEIGHT):
+    """Every operation of the format, each where it fits."""
+    out, table = bytearray(b"qoif" + struct.pack(">IIBB", width, height, 4, 0)), [None] * 64
+    previous, run = (0, 0, 0, 255), 0
+    for i in range(width * height):
+        pixel = (*rgb[3 * i:3 * i + 3], 255 if i % 29 else 128)
+        if pixel == previous:
+            run += 1
+            if run == 62:
+                out.append(0xC0 | (run - 1))
+                run = 0
+            continue
+        if run:
+            out.append(0xC0 | (run - 1))
+            run = 0
+        r, g, b, a = pixel
+        slot = (r * 3 + g * 5 + b * 7 + a * 11) % 64
+        dr, dg, db = ((pixel[c] - previous[c] + 128) % 256 - 128 for c in range(3))
+        if table[slot] == pixel:
+            out.append(slot)
+        elif a != previous[3]:
+            out += bytes((0xFF, r, g, b, a))
+        elif all(-2 <= d <= 1 for d in (dr, dg, db)):
+            out.append(0x40 | (dr + 2) << 4 | (dg + 2) << 2 | (db + 2))
+        elif -32 <= dg <= 31 and -8 <= dr - dg <= 7 and -8 <= db - dg <= 7:
+            out += bytes((0x80 | (dg + 32), (dr - dg + 8) << 4 | (db - dg + 8)))
+        else:
+            out += bytes((0xFE, r, g, b))
+        table[slot] = previous = pixel
+    if run:
+        out.append(0xC0 | (run - 1))
+    path.write_bytes(bytes(out) + bytes(7) + b"\x01")
+
+
 class TemporalQa(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -183,6 +217,33 @@ class TemporalQa(unittest.TestCase):
         _, report, _ = self.run_qa()
         flash = report["flicker"][0]
         self.assertTrue(400 <= flash["x"] < 440 and 200 <= flash["y"] < 240, flash)
+
+    def test_qoi_frames_read_like_png_frames(self):
+        noise = bytes(zlib.crc32(struct.pack("<i", i // 7)) >> (i % 3 * 8) & 255 for i in range(WIDTH * HEIGHT * 3))
+        path = self.directory / "f_1.qoi"
+        write_qoi(path, noise)
+        self.assertEqual(temporal_qa.read_qoi(path), (WIDTH, HEIGHT, noise))
+        frames = [scene(2 * i) for i in range(20)]
+        frames[9] = flashed(frames[9])
+        for i, frame in enumerate(frames):
+            write_qoi(self.directory / f"f_{i + 1}.qoi", frame)
+        for ffmpeg in self.modes():
+            _, report, err = self.run_qa(ffmpeg=ffmpeg)
+            self.assertEqual([f["frame"] for f in report["flicker"]], [10], err)
+        self.write(frames[:3])  # beside PNG files, those of QOI do not count
+        self.assertEqual(self.run_qa()[1]["frames"], 3)
+
+    def test_parts_report_what_the_whole_reports(self):
+        # A flash, a frozen run and black frames, each across a boundary between parts of 16 frames.
+        frames = [scene(3 * i) for i in range(64)]
+        frames[16] = flashed(frames[16])
+        frames[24:40] = [scene(72)] * 16
+        frames[47:50] = [bytes(WIDTH * HEIGHT * 3)] * 3
+        self.write(frames)
+        for ffmpeg in self.modes():
+            whole = self.run_qa("--jobs", "1", ffmpeg=ffmpeg)[1]
+            self.assertTrue(whole["flicker"] and whole["frozen"] and whole["abnormal"], whole)
+            self.assertEqual(self.run_qa("--jobs", "4", ffmpeg=ffmpeg)[1], whole)
 
     def test_errors(self):
         for argv in ([], [str(self.directory / "missing")], [str(self.directory), "--freeze-frames", "1"]):

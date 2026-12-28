@@ -281,6 +281,112 @@ class Preflight(unittest.TestCase):
 
 
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
+class Sequences(unittest.TestCase):
+    """--check-temporal, which has to say what scripts/temporal_qa.py says, and --batch."""
+
+    size = "--width", "48", "--height", "27", "--spp", "4", "--max-bounces", "1"
+    QA = Path(__file__).resolve().parent.parent / "scripts" / "temporal_qa.py"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def cli(self, *args, code=0):
+        run = subprocess.run([CLI, *map(str, args)], capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def script(self, directory, *args):
+        run = subprocess.run([sys.executable, "-B", self.QA, directory, "--no-ffmpeg", *args], capture_output=True,
+                             text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def jumping(self):
+        """A camera that looks away for one frame, then holds still."""
+        positions = [(0, 0, 6), (1.5, 0, 6), (0, 0, 6)]
+        return Shutter.gltf(self, [0.0, 5 / 24, 6 / 24], positions, "STEP")
+
+    def test_check_temporal_says_what_the_script_says(self):
+        for extension in ("png", "qoi"):
+            out = self.dir / extension
+            report = json.loads(self.cli(*self.jumping(), *EVERYTHING, *self.size, "--frame-range", "2:10",
+                                         "--check-temporal", "--out", out / f"f.{extension}").stdout)
+            self.assertEqual(report["temporal_qa"], self.script(out))
+            self.assertEqual([f["frame"] for f in report["temporal_qa"]["flicker"]], [5])
+
+    def test_strict_fails_after_the_frames_are_written(self):
+        black = self.dir / "black.json"
+        black.write_text(json.dumps({"camera": {"position": [0, 0, 6], "target": [0, 0, 0]},
+                                     "environment": [0, 0, 0], "meshes": {"ball": {"primitive": "sphere"}},
+                                     "instances": [{"mesh": "ball"}]}))
+        scene = ("--scene-file", black) if MACOS else ("--scene", "cornell", "--backend", "cpu")
+        args = (*scene, *self.size, "--frames", "4", "--check-temporal", "--freeze-frames", "3")
+        out = self.dir / "seq"
+        report = json.loads(self.cli(*args, "--out", out / "f.png").stdout)
+        self.assertEqual(report["temporal_qa"], self.script(out, "--freeze-frames", "3"))
+        if MACOS:
+            self.assertEqual(report["temporal_qa"]["frozen"], [{"start": 0, "end": 3, "length": 4}])
+            self.cli(*args, "--strict", "--out", out / "g.png", code=4)
+            self.assertEqual(len(list(out.glob("g_*.png"))), 4)
+
+    def test_what_check_temporal_needs(self):
+        self.cli("--scene", "cornell", "--check-temporal", code=2)
+        self.cli("--scene", "cornell", "--frames", "3", "--freeze-frames", "3", code=2)
+        self.cli("--scene", "cornell", "--frames", "3", "--check-temporal", "--freeze-frames", "1", code=2)
+
+    def batch(self, jobs, *args, code=0):
+        path = self.dir / "jobs.json"
+        path.write_text(json.dumps(jobs))
+        return self.cli("--batch", path, *args, code=code)
+
+    def test_batch_renders_what_single_runs_render(self):
+        job = {"scene": "cornell", "width": 48, "height": 27, "spp": 4, "frames": 2, "extra_args": [*EVERYTHING]}
+        if MACOS:  # a scene with a texture, which the second job takes from the cache
+            (self.dir / "t.qoi").write_bytes(b"qoif" + struct.pack(">IIBB", 2, 2, 4, 0) + b"\xfe\xc8\x40\x20\xc2" +
+                                             bytes(7) + b"\x01")
+            (self.dir / "s.json").write_text(json.dumps({
+                "camera": {"position": [0, 0, 4], "target": [0, 0, 0]}, "environment": [1, 1, 1],
+                "textures": {"t": {"image": "t.qoi", "color_space": "srgb"}},
+                "materials": {"m": {"base_color_tex": "t"}}, "meshes": {"ball": {"primitive": "sphere"}},
+                "instances": [{"mesh": "ball", "material": "m"}]}))
+            del job["scene"]
+            job["scene_file"] = "s.json"
+        result = json.loads(self.batch([{**job, "out": "a/f.png"}, {**job, "out": "b/f.png"}],
+                                       "--check-temporal").stdout)
+        self.assertTrue(result["ok"])
+        self.assertEqual([j["temporal_qa"]["frames"] for j in result["jobs"]], [2, 2])
+        if MACOS:
+            self.assertEqual({k: result["cache"][k] for k in ("image_hits", "image_misses", "bake_hits", "bake_misses")},
+                             {"image_hits": 1, "image_misses": 1, "bake_hits": 1, "bake_misses": 1})
+        source = ("--scene-file", "s.json") if MACOS else ("--scene", "cornell")
+        self.cli(*source, *EVERYTHING, *self.size, "--frames", "2", "--out", "one/f.png")
+        for name in ("f_0000.png", "f_0001.png"):
+            single = (self.dir / "one" / name).read_bytes()
+            self.assertEqual((self.dir / "a" / name).read_bytes(), single)
+            self.assertEqual((self.dir / "b" / name).read_bytes(), single)
+
+    def test_batch_goes_on_after_a_job_that_fails(self):
+        small = {"scene": "cornell", "width": 16, "height": 9, "spp": 1, "extra_args": [*EVERYTHING]}
+        jobs = [{**small, "scene": "no_such_scene"}, {**small, "out": "b.png"}]
+        result = json.loads(self.batch(jobs, code=1).stdout)
+        self.assertEqual([j["ok"] for j in result["jobs"]], [False, True])
+        self.assertIn("no_such_scene", result["jobs"][0]["error"])
+        self.assertTrue((self.dir / "b.png").is_file())
+
+    def test_batch_reads_every_job_before_it_renders(self):
+        good = {"scene": "cornell", "width": 16, "height": 9, "spp": 1, "out": "a.png"}
+        for bad in ({**good, "frame": 1}, {**good, "extra_args": ["--help"]}, {**good, "extra_args": ["--batch", "x"]},
+                    {**good, "width": "16"}, {**good, "width": -1}, {"out": "b.png"}, 7):
+            self.batch([good, bad], code=2 if isinstance(bad, dict) and set(bad) != {*good, "frame"}
+                       and bad.get("width") != "16" else 1)
+            self.assertFalse((self.dir / "a.png").exists(), bad)
+        for jobs in ([], {"jobs": [good]}):
+            self.batch(jobs, code=1)
+        self.batch([good], "--width", "8", code=2)
+
+
 class Images(unittest.TestCase):
     size = "--scene", "cornell", "--width", "32", "--height", "18", "--spp", "2"
 

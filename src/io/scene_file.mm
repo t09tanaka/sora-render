@@ -9,6 +9,7 @@
 #include "core/builtin_scenes.hpp"
 #include "core/scene_builder.hpp"
 #include "io/io.hpp"
+#include "core/asset_cache.hpp"
 #include "io/json_object.hpp"
 #include "io/obj.hpp"
 #include "io/scene_file.hpp"
@@ -100,7 +101,9 @@ private:
 
     std::uint32_t texture(const std::string& path, bool srgb) {
         const auto [it, inserted] = images_.try_emplace({path, srgb}, 0u);
-        if (inserted) it->second = builder_.texture(compact(load_image(path, srgb)));
+        if (inserted)
+            it->second = builder_.share_texture(cached_image(path, srgb ? "srgb" : "linear",
+                                                             [&] { return compact(load_image(path, srgb)); }));
         return it->second;
     }
 
@@ -108,12 +111,16 @@ private:
     std::uint32_t bump_texture(const std::string& path) {
         const auto [it, inserted] = bumps_.try_emplace(path, 0u);
         if (!inserted) return it->second;
-        TextureDesc image = load_image(path, false);
-        const std::vector<Texel> values = texels(image);
-        const bool heights = std::all_of(values.begin(), values.end(),
-                                         [](const Texel& t) { return t.color.x == t.color.y && t.color.y == t.color.z; });
-        if (heights) image = normals_from_height(image, kBumpHeight * static_cast<float>(image.width));
-        return it->second = builder_.texture(std::move(image));
+        const auto load = [&] {
+            TextureDesc image = load_image(path, false);
+            const std::vector<Texel> values = texels(image);
+            const bool heights = std::all_of(values.begin(), values.end(), [](const Texel& t) {
+                return t.color.x == t.color.y && t.color.y == t.color.z;
+            });
+            if (heights) image = normals_from_height(image, kBumpHeight * static_cast<float>(image.width));
+            return image;
+        };
+        return it->second = builder_.share_texture(cached_image(path, "bump", load));
     }
 
     void read_camera(JsonObject& o) {
@@ -159,9 +166,22 @@ private:
         const auto image = o->string("image");
         auto sky = o->object("sky");
         if (image.has_value() == sky.has_value()) o->fail("image", "or \"sky\" is needed, and not both");
-        TextureDesc map;
+        const std::optional<Vec3> scale = o->scale("scale");
+        const auto scaled = [&scale](TextureDesc map) {
+            if (!scale) return map;
+            TextureDesc out{map.width, map.height, {}, {}};
+            for (const Texel& t : texels(map)) {
+                const Vec3 c = t.color * *scale;
+                out.linear.insert(out.linear.end(), {c.x, c.y, c.z, t.alpha});
+            }
+            return out;
+        };
+        std::shared_ptr<const TextureDesc> map;
         if (image) {
-            map = load_image(resolve(*image), true);
+            const std::string path = resolve(*image);
+            char variant[96] = "environment";
+            if (scale) std::snprintf(variant, sizeof variant, "environment %a %a %a", scale->x, scale->y, scale->z);
+            map = cached_image(path, variant, [&] { return scaled(load_image(path, true)); });
         } else {
             SkyDesc d;
             assign(d.zenith, sky->triple("zenith"));
@@ -171,18 +191,10 @@ private:
             assign(d.sun_glow, sky->triple("sun_glow"));
             assign(d.overcast, sky->number("overcast"));
             sky->finish();
-            map = make_sky(d);
-        }
-        if (const auto scale = o->scale("scale")) {
-            TextureDesc scaled{map.width, map.height, {}, {}};
-            for (const Texel& t : texels(map)) {
-                const Vec3 c = t.color * *scale;
-                scaled.linear.insert(scaled.linear.end(), {c.x, c.y, c.z, t.alpha});
-            }
-            map = std::move(scaled);
+            map = std::make_shared<const TextureDesc>(scaled(make_sky(d)));
         }
         o->finish();
-        builder_.delta.set_environment_map(std::move(map));
+        builder_.delta.share_environment_map(std::move(map));
         return true;
     }
 

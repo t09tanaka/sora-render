@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -102,6 +103,16 @@ struct Preflight {
 std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& stats, const Preflight* preflight = nullptr);
 // "warnings", "dropped_features" and "memory_estimate", for an object that something else is in as well.
 std::string preflight_members(const Preflight& preflight);
+// Runs `work` with a memory pool of its own, so that whatever a failed render had allocated goes back as well.
+void in_memory_pool(const std::function<void()>& work);
+// One shot of a --batch file: the command line that renders it, without the program name.
+struct BatchJob {
+    std::vector<std::string> args;
+};
+// A JSON array of objects with the keys scene, scene_file, gltf, out, frames, frame_range, width, height, mode, spp,
+// seed, warmup and extra_args (strings, passed on as they are). Paths are relative to the working directory, as on the
+// command line. Throws std::runtime_error.
+std::vector<BatchJob> load_batch(const std::string& path);
 // The document of a run whose scene could not even be loaded, with what --lint makes of the reason.
 std::string load_failure_json(const std::string& reason, bool refused);
 // The document of a run that renders nothing. `refused`: because of --strict.

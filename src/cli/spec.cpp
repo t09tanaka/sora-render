@@ -12,6 +12,7 @@ input (one): --scene <furnace|cornell|multilight|moving_shadow|cinema_rain> | --
 output: --out a.png|a.qoi  --out-exr a.exr  --out-hdr a.bin  --diagnostics-json d.json  (diagnostics also on stdout)
 render: --mode pt(default)|fast  --width 1280 --height 720  --spp n  --seed n  --max-bounces 8  --backend metal|cuda|cpu
 frames: --frame k | --frames n | --frame-range s:n   (24 fps, names get _0000; fast: --warmup n)
+  --check-temporal (spec qa);  many shots in one process: --batch jobs.json (spec motion)
 check before rendering: --dry-run  --strict  --lint  --check-framing
 look at it: --preview (400x225, quick)  --contact-sheet sheet.png (6 views)
 exit: 0 ok, 1 failed, 2 usage, 3 NaN/Inf in image, 4 refused by --strict
@@ -74,7 +75,15 @@ constexpr std::string_view kMotion = R"(animation: glTF nodes, skins and camera;
 camera moves: camera.position_end/target_end/up_end (pose one frame later); --frame/--frames use the built-in track
 motion blur (pt): --shutter-angle 180, --shutter-steps n; instances: transform_close
 fast sequences: --mode fast --warmup n, history carries over; parts of a long shot: --frame-range
-check the frames: python3 scripts/temporal_qa.py <dir|video.mp4> [--strict] [--freeze-frames 15]
+check the frames: --check-temporal while rendering, or later python3 scripts/temporal_qa.py <dir|video.mp4>
+  [--strict] [--freeze-frames 15]; the script reads a directory of PNG or QOI frames
+many shots: --batch jobs.json [--strict] [--check-temporal] [--freeze-frames n] [--cache-mib 2048]
+  [{"scene_file":"a.json","out":"a/f.qoi","frames":48,"width":1080,"height":1920,"mode":"fast","warmup":8,
+    "extra_args":["--shot-json","shot.json"]}]   also: scene, gltf, frame_range, spp, seed
+  one process; image files (not those inside a .glb) are decoded and mipmapped once. stdout: {ok,total_ms,cache,
+  jobs:[{index,ok,exit_code,ms,error,temporal_qa}]}; a job's full JSON: --diagnostics-json in extra_args.
+  every job is parsed before the first renders (exit 2); one that fails does not stop the rest, and the exit
+  code is the first failure's. paths are relative to the working directory
 )";
 
 constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":false,"issues":[{code,fatal,mesh(slot),count}]}
@@ -89,6 +98,9 @@ constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":fa
   not lamps and not scenery (flat meshes, what surrounds the camera, thin slabs that reach behind it); what is wholly
   behind counts only if nothing is in front; if none remain, flat ones too. The guess takes every other solid object,
   so name the subject in shots of a whole environment (and lower --min-fill if it is small)
+--check-temporal [--freeze-frames 15] with --frames/--frame-range: "temporal_qa": {"ok","frames","flicker":
+  [{frame,ratio,x,y}],"frozen":[{start,end,length}],"abnormal":[{kind,start,end}],"non_finite":[frame]}; lists
+  with nothing in them are left out. --strict exits 4 once all frames are written
 --contact-sheet p.png: FRONT LEFT BACK TOP / ISO 45 CAMERA (3x2, --width/--height per cell, default 400x225); views are
   fitted to the subject, and flat walls between a view and the subject are left out of it
 --preview: 400x225, fast mode, or pt at 16 spp if the fast mode would leave something out

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 
+#include "core/asset_cache.hpp"
 #include "core/baked_texture.hpp"
 #include "core/manifold.hpp"
 #include "hal/cpu_ref/bvh.hpp"
@@ -113,7 +114,7 @@ public:
             const auto old = std::find_if(textures_.begin(), textures_.end(), [&](const CpuTexture& t) { return t.source == view; });
             CpuTexture& t = textures.emplace_back(view, old != textures_.end() ? old->baked : nullptr);
             if (!view.image || t.baked) continue;
-            t.baked = std::make_shared<const scene::BakedTexture>(scene::bake(view));
+            t.baked = scene::cached_bake(view);
             stats.texture_bytes += t.baked->bytes();
         }
         textures_ = std::move(textures);
