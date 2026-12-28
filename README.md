@@ -271,8 +271,8 @@ python3 scripts/polyhaven.py fetch <asset_id> --res 1k --out assets
 ```
 
 `--lint` and `--check-framing` add `lint` and `framing` to the JSON, and nothing else to it. `spec qa` says what
-they look at. The framing check does not know what hides what, and takes floors, walls and other scenery
-not for the subject. In the sheet, flat walls between a view and the subject are left out; lamps are not, so a
+they look at. The framing check does not know what hides what. `--subject <name>` or `"subject": true` on an
+instance says what the subject is; without them, floors, walls and other scenery are not taken for it. In the sheet, flat walls between a view and the subject are left out; lamps are not, so a
 ceiling light can block the view from above.
 
 ### Long sequences and several machines
@@ -466,9 +466,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
   runs did. Light that something suddenly blocks in the middle of such motion fades over a few frames.
 - On the benchmark scene, denoised frames score the same with `--restir off`: adaptive sampling and
   the denoiser do the work there. Without the denoiser, reuse is worth 0.7 dB at 1 spp.
-- `--check-framing` takes every solid object in front of the camera for the subject, props at the edge of the picture
-  included. Shots of an environment, such as `cinema_rain` or `evening_drive`, therefore fail it, and `--strict` then
-  refuses them: use it for shots that are to hold their subject as a whole.
+- Unless the subject is named, `--check-framing` takes every solid object in front of the camera for it, props at the
+  edge of the picture included. Shots of an environment, such as `cinema_rain` or `evening_drive`, then fail it, and
+  `--strict` refuses them: name the subject with `--subject` or `"subject": true`. The built-in scenes have no names.
 - `distributed_render.py` has been tested with one other machine so far, not with a larger cluster. `sora-cli`
   starts anew for every chunk, which costs about 40 ms.
 

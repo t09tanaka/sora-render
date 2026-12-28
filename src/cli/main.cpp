@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -130,6 +131,9 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                exit 4 for fatal ones
   --check-framing              report where the subject is on the screen; with --strict, exit 4 if it
                                leaves the safe area or is too small
+  --subject <name>             what --check-framing and --contact-sheet take for the subject: instances
+                               with this "name", or with this glTF node or mesh name; a comma-separated
+                               list, may be repeated. Default: those with "subject": true, else a guess
   --safe <l,b,r,t>             safe area of --check-framing, 0,0 is the bottom left,
                                default: 0.05,0.05,0.95,0.95
   --min-fill <ratio>           share of the picture that the subject has to cover, default: 0.15
@@ -156,6 +160,7 @@ struct Options {
     bool preview = false, lint = false, check_framing = false;
     bool auto_mode = false;  // of a preview: fast, unless the scene turns out to need pt
     std::string contact_sheet;
+    std::vector<std::string> subject;
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
     std::optional<bool> restir, denoise, texture_filter, manifold_nee;
@@ -167,6 +172,18 @@ struct Options {
     std::optional<std::uint32_t> shutter_steps;
     sora::hal::RenderConfig config;
 };
+
+// Appends the names of a comma-separated list.
+void add_names(std::vector<std::string>& names, std::string_view flag, std::string_view text) {
+    for (std::size_t start = 0;;) {
+        const std::size_t comma = text.find(',', start);
+        const std::string_view name = text.substr(start, comma - start);
+        if (name.empty()) throw UsageError{std::string(flag) + " expects names, got '" + std::string(text) + "'"};
+        names.emplace_back(name);
+        if (comma == std::string_view::npos) return;
+        start = comma + 1;
+    }
+}
 
 std::uint32_t parse_count(std::string_view flag, std::string_view text) {
     std::uint32_t value = 0;
@@ -301,6 +318,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--width") o.config.width = parse_count(flag, value), width_given = true;
         else if (flag == "--height") o.config.height = parse_count(flag, value), height_given = true;
         else if (flag == "--contact-sheet") o.contact_sheet = value;
+        else if (flag == "--subject") add_names(o.subject, flag, value);
         else if (flag == "--safe") rules().safe = parse_safe(flag, value);
         else if (flag == "--min-fill") rules().min_fill = parse_strength(flag, value);
         else if (flag == "--spp") o.spp = parse_count(flag, value);
@@ -365,6 +383,8 @@ Options parse(int argc, char** argv) {
     if (!o.gltf.empty() && !o.export_scene.empty())
         throw UsageError{"--export-scene-json needs --scene or --scene-file"};
     if (o.rules && !o.check_framing) throw UsageError{"--safe and --min-fill need --check-framing"};
+    if (!o.subject.empty() && !o.check_framing && o.contact_sheet.empty())
+        throw UsageError{"--subject needs --check-framing or --contact-sheet"};
     const bool quick = o.preview || !o.contact_sheet.empty();
     if (!o.contact_sheet.empty() &&
         !(o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
@@ -448,6 +468,35 @@ std::string identifier(const std::string& path) {
     return name;
 }
 
+// The slots of the instances that `names` ask for, or without any those that the scene file marks. Empty if neither:
+// then it is for the scene to tell. A name that nothing has is refused, so that no check looks at something else.
+std::vector<std::uint32_t> chosen_subject(const sora::io::SceneFile& scene, const std::vector<std::string>& names) {
+    if (names.empty()) return scene.subjects;
+    std::vector<sora::scene::InstanceName> known = scene.names;
+    if (scene.scene.data) known.insert(known.end(), scene.scene.data->names.begin(), scene.scene.data->names.end());
+    std::set<std::uint32_t> slots;
+    for (const std::string& name : names) {
+        bool found = false;
+        for (const sora::scene::InstanceName& k : known)
+            if (k.name == name) slots.insert(k.slot), found = true;
+        if (found) continue;
+        std::set<std::string> all;
+        for (const sora::scene::InstanceName& k : known) all.insert(k.name);
+        std::string list;
+        std::size_t shown = 0;
+        for (const std::string& other : all) {
+            if (++shown > 20) {
+                list += ", ...";
+                break;
+            }
+            list += (list.empty() ? "" : ", ") + other;
+        }
+        throw UsageError{"--subject: no instance is named '" + name + "'" +
+                         (all.empty() ? "; the scene names none" : "; there are: " + list)};
+    }
+    return {slots.begin(), slots.end()};
+}
+
 std::uint64_t invalid_samples(const sora::hal::RenderStats& s) {
     return s.nan_count + s.inf_count + s.time_mismatch_count;
 }
@@ -497,6 +546,7 @@ int run(Options o) {
         std::fprintf(stderr, "sora-cli: %s\n", e.what());
         return o.strict ? 4 : 1;
     }
+    const std::vector<std::uint32_t> subject = chosen_subject(scene, o.subject);
     if (shot.exposure_ev) o.config.exposure_ev = *shot.exposure_ev;
     sora::hal::validate(o.config);
     for (const std::string& warning : scene.warnings)
@@ -685,7 +735,7 @@ int run(Options o) {
         for (std::uint32_t k = range.first; k < range.first + range.count; ++k) {
             pose(probe, k);
             preflight.framing->push_back({k, sora::scene::check_framing(*probe.current().state, o.config.width, o.config.height,
-                                                                        o.rules.value_or(sora::scene::FrameRules{}))});
+                                                                        o.rules.value_or(sora::scene::FrameRules{}), subject)});
         }
     }
     for (const sora::hal::DroppedFeature& d : preflight.dropped)
@@ -708,7 +758,7 @@ int run(Options o) {
         pose(posed, range.first);
         const sora::scene::SceneState& world = *posed.current().state;
         const auto views = sora::scene::review_views(
-            world, static_cast<float>(o.config.width) / static_cast<float>(o.config.height));
+            world, static_cast<float>(o.config.width) / static_cast<float>(o.config.height), subject);
         auto sheet = sora::io::make_sheet(o.config.width, o.config.height, kColumns, 2);
         std::uint64_t bad = 0;
         sora::hal::RenderConfig config = o.config;

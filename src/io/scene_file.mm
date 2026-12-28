@@ -59,7 +59,7 @@ public:
         each(root, "materials", [&](const std::string& name, JsonObject& o) { read_material(name, o); });
         if (overrides) read_overrides(*overrides);
         each(root, "meshes", [&](const std::string& name, JsonObject& o) { read_mesh(name, o); });
-        for (JsonObject& o : root.objects("instances")) read_instance(o);
+        for (JsonObject& o : root.objects("instances")) read_instance(o, file);
         root.finish();
         if (!gltf_.data) {
             file.scene.program = builder_.finish();
@@ -430,7 +430,7 @@ private:
         return {columns[0], columns[1], columns[2], columns[3]};
     }
 
-    void read_instance(JsonObject& o) {
+    void read_instance(JsonObject& o, SceneFile& file) {
         const auto mesh_name = o.string("mesh"), material_name = o.string("material");
         const auto mesh = meshes_.find(mesh_name.value_or(""));
         if (!mesh_name || mesh == meshes_.end()) o.fail("mesh", "must name a mesh");
@@ -440,13 +440,18 @@ private:
         MotionTransform transform = still(identity());
         if (auto open = o.object("transform")) transform = still(read_transform(*open));
         if (auto close = o.object("transform_close")) transform.close = read_transform(*close);
+        const auto name = o.string("name");
+        if (name && name->empty()) o.fail("name", "must not be empty");
+        const bool subject = o.boolean("subject").value_or(false);
         o.finish();
         for (const Part& part : mesh->second) {
             if (!material_name && !part.material && !default_material_)
                 default_material_ = builder_.material(make_material(vec3(0.8f)));
-            builder_.instance(part.mesh,
-                              material_name ? material->second : part.material ? *part.material : *default_material_,
-                              transform);
+            const Handle<Instance> instance = builder_.instance(
+                part.mesh, material_name ? material->second : part.material ? *part.material : *default_material_,
+                transform);
+            if (name) file.names.push_back({instance.index, *name});
+            if (subject) file.subjects.push_back(instance.index);
         }
     }
 

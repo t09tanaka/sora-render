@@ -19,7 +19,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
 | `materials` | by name, see below |
 | `meshes` | by name, each with exactly one of `obj`, `primitive` (`"quad"`, `"box"`, `"sphere"`) and `positions`; `size`, `bevel_width` |
-| `instances` | list of `mesh` (required), `material`, `transform`, `transform_close` |
+| `instances` | list of `mesh` (required), `material`, `transform`, `transform_close`, `name`, `subject` |
 | `look` | display settings, by the names of the flags: `tone_map`, `film_stock`, `film_gamut`, `lut`, `exposure_ev`, `grain`, `bloom`, `bloom_threshold`, `halation`, `vignette`, `chromatic_aberration` (`--ca`). Flags win, and the `exposure_ev` of a shot file |
 
 - **motion blur** of the `camera`, `--mode pt` only: `position_end`, `target_end` and `up_end` say where it is one frame
@@ -71,9 +71,21 @@ sora-cli --scene-file scene.json --contact-sheet sheet.png
 `--lint` adds `"lint": {"ok": true}` to the JSON, or the issues that it found, each with the slot of the mesh.
 `--strict` refuses (exit code 4) a scene with vertices that are no numbers, with a file that is missing, or whose
 meshes all have no area; everything else is a warning. `--check-framing` adds where the subject is in each frame:
-a box in shares of the picture with 0,0 at the bottom left. The subject are the instances that are neither lamps
-nor scenery (flat meshes, what surrounds the camera, thin slabs that reach behind it). `--preview` renders one
-quick image and `--contact-sheet` six views; `sora-cli spec qa` lists all the rules and codes.
+a box in shares of the picture with 0,0 at the bottom left. `--preview` renders one quick image and `--contact-sheet`
+six views; `sora-cli spec qa` lists all the rules and codes.
+
+What the subject is, for the framing check and for the views of the sheet, is decided in this order:
+
+1. `--subject hero,sidekick` (or the flag twice): every instance with one of these names, which is its `"name"` here or
+   the name of the node or of the mesh that a glTF file draws it with. Names are matched exactly and nodes below a
+   named one are not included. A name that nothing has is an error (exit code 2).
+2. Without the flag, the instances with `"subject": true`.
+3. Without either, a guess: the instances that are neither lamps nor scenery (flat meshes, what surrounds the camera,
+   thin slabs that reach behind it). Name the subject in shots of a whole environment.
+
+```json
+"instances": [{"mesh": "body", "name": "hero", "subject": true}, {"mesh": "house"}]
+```
 
 Ready-made assets come with `scripts/polyhaven.py fetch`, which prints the keys to paste into a scene file.
 

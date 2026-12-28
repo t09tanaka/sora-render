@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,12 @@ struct Bounds {
 std::vector<std::uint32_t> subject_instances(const SceneState& state, const Camera& camera);
 Bounds bounds_of(const SceneState& state, const std::vector<std::uint32_t>& instances);
 
+// A name that a file gives the instance in `slot`. An instance may have several, or none.
+struct InstanceName {
+    std::uint32_t slot = 0;
+    std::string name;
+};
+
 struct FrameRules {
     std::array<float, 4> safe{0.05f, 0.05f, 0.95f, 0.95f};  // left, bottom, right, top; 0,0 is the bottom left
     float min_fill = 0.15f;                                 // of the area of the picture
@@ -44,8 +51,10 @@ struct Framing {
     bool near_clipped = false;    // some of it is not
     bool ok = false;
 };
-// The subject through the camera of `state`, without regard to what hides what, or to lens distortion.
-Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_t height, const FrameRules& rules);
+// The subject through the camera of `state`, without regard to what hides what, or to lens distortion. The subject
+// is the visible ones of `chosen`, whatever they look like, or if that is empty those of subject_instances().
+Framing check_framing(const SceneState& state, std::uint32_t width, std::uint32_t height, const FrameRules& rules,
+                      std::span<const std::uint32_t> chosen = {});
 
 struct View {
     const char* label;
@@ -54,6 +63,7 @@ struct View {
     std::vector<std::uint32_t> hidden;
 };
 // Front, left, back, top and 45 degrees, each fitted to the subject, and then the camera of `state` as it is.
-std::array<View, 6> review_views(const SceneState& state, float aspect);
+// `chosen` is that of check_framing().
+std::array<View, 6> review_views(const SceneState& state, float aspect, std::span<const std::uint32_t> chosen = {});
 
 }  // namespace sora::scene

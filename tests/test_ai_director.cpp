@@ -143,6 +143,29 @@ void test_subject() {
     CHECK(!hides(3, 1));                 // the floor lies under the subject, seen from above
 }
 
+// A building beside the subject counts for the guess, and no longer once the subject is named.
+void test_chosen_subject() {
+    Builder b;
+    const auto ball = b.mesh(make_sphere(2));
+    const auto block = b.mesh(make_box());
+    const auto quad = b.mesh(make_quad());
+    const auto grey = b.material(make_material(vec3(0.5f)));
+    b.instance(ball, grey, scaling(vec3(1.5f)));                                        // 0: the subject
+    b.instance(block, grey, translation({8, 0, -2}) * scaling({4, 8, 4}));             // 1: a building
+    b.instance(quad, b.material(make_emitter(vec3(5.0f))), translation({0, 8, 0}));    // 2: a lamp
+    b.delta.set_camera(kCamera);
+    const Program program = b.finish();
+    SceneState s = *program.session.current().state;
+    const std::vector<std::uint32_t> chosen{0}, lamp{2};
+    CHECK(!framing_of(s).ok);
+    CHECK(check_framing(s, 160, 90, {}, chosen).ok);
+    CHECK(check_framing(s, 160, 90, {}, lamp).top);  // what is asked for counts, lamp or not
+    const auto width = [](const View& v) { return length(v.camera.position - v.camera.target); };
+    CHECK(width(review_views(s, 16.0f / 9.0f, chosen)[0]) < width(review_views(s, 16.0f / 9.0f)[0]));
+    s.instances[0].value->visible = false;  // nothing is left to look at, and no guess takes its place
+    CHECK(!check_framing(s, 160, 90, {}, chosen).ok);
+}
+
 void test_sheet() {
     io::Sheet sheet = io::make_sheet(64, 36, 3, 2);
     CHECK(sheet.width == 192 && sheet.height == 72);
@@ -175,6 +198,7 @@ int main() {
     test_lint();
     test_framing();
     test_subject();
+    test_chosen_subject();
     test_sheet();
     return test::finish();
 }
