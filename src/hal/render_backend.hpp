@@ -74,6 +74,7 @@ struct UploadStats {
 // What a sequence needs beyond its first scene.
 struct MemoryDemand {
     std::vector<std::uint32_t> deforming_meshes;  // slots of the meshes whose points change between frames
+    std::vector<std::uint32_t> turning_meshes;    // those of them whose triangles may turn over as well
     std::uint32_t images = 1;                     // finished images that may be waiting to be written, and the one in work
 };
 // GPU memory by what it is for, in bytes. Made of the sizes that the backend is about to ask for, before it does.

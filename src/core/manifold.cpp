@@ -103,18 +103,13 @@ std::uint64_t nodes_for(std::uint64_t triangles) {
     return triangles <= kLeafSize ? 1 : 1 + nodes_for(triangles / 2) + nodes_for(triangles - triangles / 2);
 }
 
-}  // namespace
-
-MirrorCounts count_mirrors(const SceneState& state, const DrawList& list) {
-    MirrorCounts counts;
-    for (const DrawInstance& in : list.instances)
-        if (width_of(state, in) != 0.0f) counts.triangles += mesh_of(state, in).indices.size() / 3;
-    if (counts.triangles > 0) counts.nodes = nodes_for(counts.triangles);
-    return counts;
-}
-
-MirrorScene build_mirrors(const SceneState& state, const DrawList& list, const SkyLights& sky) {
-    MirrorScene m;
+// What is small enough to be looked for in mirrors, and its share of the light samples.
+struct SmallLights {
+    std::vector<MirrorInstance> instances;
+    float lamps = 0.0f, sun = 0.0f;
+};
+SmallLights small_lights(const SceneState& state, const DrawList& list, const SkyLights& sky) {
+    SmallLights m;
     // The largest distance that a lamp can be away from a mirror.
     Vec3 low = vec3(INFINITY), high = vec3(-INFINITY);
     const auto each_point = [&](const DrawInstance& in, const auto& visit) {
@@ -135,10 +130,30 @@ MirrorScene build_mirrors(const SceneState& state, const DrawList& list, const S
         each_point(in, [&](Vec3 p) { out.lamp_radius2 = std::max(out.lamp_radius2, dot(p - center, p - center)); });
     }
     const float diameter = length(high - low);
-    const bool lamps = std::any_of(m.instances.begin(), m.instances.end(),
-                                   [&](const MirrorInstance& in) { return small_lamp(in, diameter); });
-    const bool sun = !is_black(sky.sun_radiance) && sky.sun_chord2 > 0.0f && sky.sun_chord2 <= kLargestSunChord2;
-    const float share = (lamps ? sky.lamp_share : 0.0f) + (sun ? sky.sun_share : 0.0f);
+    if (std::any_of(m.instances.begin(), m.instances.end(), [&](const MirrorInstance& in) { return small_lamp(in, diameter); }))
+        m.lamps = sky.lamp_share;
+    if (!is_black(sky.sun_radiance) && sky.sun_chord2 > 0.0f && sky.sun_chord2 <= kLargestSunChord2) m.sun = sky.sun_share;
+    return m;
+}
+
+}  // namespace
+
+MirrorCounts count_mirrors(const SceneState& state, const DrawList& list, const SkyLights& sky) {
+    MirrorCounts counts;
+    for (const DrawInstance& in : list.instances)
+        if (width_of(state, in) != 0.0f) counts.triangles += mesh_of(state, in).indices.size() / 3;
+    if (counts.triangles == 0) return counts;
+    const SmallLights lights = small_lights(state, list, sky);
+    if (!(lights.lamps + lights.sun > 0.0f)) return {};
+    counts.nodes = nodes_for(counts.triangles);
+    return counts;
+}
+
+MirrorScene build_mirrors(const SceneState& state, const DrawList& list, const SkyLights& sky) {
+    MirrorScene m;
+    SmallLights lights = small_lights(state, list, sky);
+    m.instances = std::move(lights.instances);
+    const float share = lights.lamps + lights.sun;
     if (!(share > 0.0f)) return m;
 
     for (std::uint32_t i = 0; i < list.instances.size(); ++i) {
@@ -164,8 +179,7 @@ MirrorScene build_mirrors(const SceneState& state, const DrawList& list, const S
     }
     if (m.triangles.empty()) return m;
     Builder(m.triangles, m.nodes);
-    m.lights = {lamps ? sky.lamp_share / share : 0.0f, sun ? sky.sun_share / share : 0.0f, kMirrorChance / share,
-                static_cast<std::uint32_t>(m.nodes.size())};
+    m.lights = {lights.lamps / share, lights.sun / share, kMirrorChance / share, static_cast<std::uint32_t>(m.nodes.size())};
     return m;
 }
 

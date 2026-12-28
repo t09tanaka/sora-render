@@ -901,12 +901,23 @@ bool mirrors(const Affine& m) { return dot(m.c0, cross(m.c1, m.c2)) < 0; }
 // to key or because of the tangents of a spline.
 bool may_mirror(const anim::AnimationChannel& c) {
     if (c.path != anim::Path::Scale) return false;
-    if (c.interpolation == anim::Interpolation::CubicSpline) return true;
+    const bool spline = c.interpolation == anim::Interpolation::CubicSpline;
     for (std::size_t k = 0; k < 3; ++k) {
         bool positive = false, negative = false;
-        for (std::size_t i = k; i < c.values.size(); i += 3) {
-            positive = positive || c.values[i] >= 0;
-            negative = negative || c.values[i] <= 0;
+        const auto reach = [&](float v) {
+            positive = positive || !(v < 0);
+            negative = negative || !(v > 0);
+        };
+        if (!spline) {
+            for (std::size_t i = k; i < c.values.size(); i += 3) reach(c.values[i]);
+        } else {  // a key is the tangent before it, its value and the tangent behind it
+            for (std::size_t key = 0; key < c.times.size(); ++key) {
+                const float value = c.values[key * 9 + 3 + k];
+                reach(value);
+                // Between two keys, the curve stays among them and these points of its Bezier form.
+                if (key > 0) reach(value - (c.times[key] - c.times[key - 1]) / 3 * c.values[key * 9 + k]);
+                if (key + 1 < c.times.size()) reach(value + (c.times[key + 1] - c.times[key]) / 3 * c.values[key * 9 + 6 + k]);
+            }
         }
         if (positive && negative) return true;
     }
@@ -1346,6 +1357,16 @@ void light_if_dark(scene::SceneSession& session, std::vector<std::string>& warni
         if (slot.value && !is_black(state.materials[slot.value->material.index].value->emission)) return;
     session.commit(scene::SceneDelta().set_environment(vec3(0.8f)));
     warnings.push_back("no emissive surface, lit by a uniform environment instead");
+}
+
+hal::MemoryDemand memory_demand(const GltfScene& gltf) {
+    hal::MemoryDemand demand;
+    for (const GltfSkinned& s : gltf.data->skinned) {
+        if (!s.animated) continue;
+        demand.deforming_meshes.push_back(s.handle.index);
+        if (!s.indices.empty()) demand.turning_meshes.push_back(s.handle.index);
+    }
+    return demand;
 }
 
 GltfScene load_gltf(const std::string& path) {

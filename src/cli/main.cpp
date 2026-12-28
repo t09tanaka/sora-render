@@ -556,10 +556,8 @@ int run(Options o) {
         const bool moves = own.end || (gltf ? !gltf->data->skeleton.channels.empty() : o.frame || o.range) || handheld > 0.0f;
         preflight.dropped = sora::hal::dropped_features(o.config, state, base, open && moves);
         sora::hal::MemoryDemand demand;
+        if (gltf) demand = sora::io::memory_demand(*gltf);
         demand.images = std::min(range.count, sora::io::FrameWriter::kImages);
-        if (gltf)
-            for (const sora::io::GltfSkinned& s : gltf->data->skinned)
-                if (s.animated) demand.deforming_meshes.push_back(s.handle.index);
         preflight.memory = backend->estimate_memory(o.config, state, demand);
         if (preflight.memory && !preflight.memory->fits())
             preflight.warnings.push_back(

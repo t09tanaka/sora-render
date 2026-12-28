@@ -202,7 +202,7 @@ Lens camera_lens(const Camera& camera);
 // A batch of edits. Handles come from SceneSession::reserve_*().
 class SceneDelta {
 public:
-    // Creates the object, or replaces it (marking Topology for meshes).
+    // Creates the object, or replaces it (marking Topology for meshes, unless their triangles are the same as before).
     SceneDelta& set_mesh(Handle<Mesh> h, Mesh mesh);
     SceneDelta& set_material(Handle<MaterialDesc> h, MaterialDesc material);
     // Materials refer to a texture by the index of its handle.

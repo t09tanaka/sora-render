@@ -14,6 +14,7 @@
 #include "core/scene.hpp"
 #include "core/scene_builder.hpp"
 #include "core/skinning.hpp"
+#include "hal/render_backend.hpp"
 
 namespace sora::io {
 
@@ -77,6 +78,8 @@ struct GltfScene {
 
 // Throws std::runtime_error for unreadable, malformed or unsupported files.
 GltfScene load_gltf(const std::string& path);
+// What its animation asks of the memory of a backend.
+hal::MemoryDemand memory_demand(const GltfScene& gltf);
 
 // A material that something in the file is drawn with. Names need not be unique, and may be missing.
 struct GltfMaterialSlot {

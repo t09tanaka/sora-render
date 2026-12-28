@@ -20,7 +20,7 @@ public:
     void prepare(bool moving, std::uint32_t features);
     void render(const RenderConfig& config, const MetalScene& scene, Presenter& presenter, RenderStats& stats);
     // What render() needs for itself, for scenes with these features.
-    static std::uint64_t estimate(const RenderConfig& config, std::uint32_t features);
+    static std::uint64_t estimate(const RenderConfig& config, std::uint32_t features, std::uint64_t instances);
 
 private:
     // Buffers that survive from one frame to the next, in pairs that swap roles.

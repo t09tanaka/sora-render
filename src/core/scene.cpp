@@ -29,6 +29,12 @@ Slot<T>& slot_for(std::vector<Slot<T>>& slots, std::uint32_t index, std::uint32_
     return slots[index];
 }
 
+// Then only points move, as with set_points().
+bool same_topology(const Mesh& a, const Mesh& b) {
+    return a.positions.size() == b.positions.size() && a.indices == b.indices &&
+           std::equal(a.uvs.begin(), a.uvs.end(), b.uvs.begin(), b.uvs.end(), [](Vec2 u, Vec2 v) { return u.x == v.x && u.y == v.y; });
+}
+
 bool finite(Vec2 v) { return std::isfinite(v.x) && std::isfinite(v.y); }
 bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 
@@ -483,9 +489,10 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                 [&](const SceneDelta::SetMesh& e) {
                     validate(*e.value);
                     const std::uint64_t version = next_version_++;
-                    slot_for(next->meshes, e.h.index, e.h.generation, reserved_meshes_, "mesh").value =
-                        MeshState{e.value, version, version};
-                    dirty |= DirtyBits::Topology | DirtyBits::Points;
+                    auto& slot = slot_for(next->meshes, e.h.index, e.h.generation, reserved_meshes_, "mesh");
+                    const bool same = slot.value && same_topology(*slot.value->data, *e.value);
+                    slot.value = MeshState{e.value, same ? slot.value->topology_version : version, version};
+                    dirty |= same ? DirtyBits::Points : DirtyBits::Topology | DirtyBits::Points;
                 },
                 [&](const SceneDelta::SetMaterial& e) {
                     validate(e.value);

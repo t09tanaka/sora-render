@@ -526,6 +526,66 @@ void intervals_begin_in_the_middle() {
     test::compare("bending while the shutter is open, metal vs cpu", 96, 54, frames(*metal, 1), frames(*cpu, 1001));
 }
 
+// A tube on one joint whose scale is animated with a spline, as exporters write it. Its three keys are 1, `last` and 1.
+io::GltfScene breathing(const scene::Mesh& mesh, float last) {
+    arm::Glb g;
+    std::vector<float> points, uvs, weights;
+    for (const Vec3 p : mesh.positions) {
+        points.insert(points.end(), {p.x, p.y, p.z});
+        uvs.insert(uvs.end(), {p.x, p.y});
+        weights.insert(weights.end(), {1, 0, 0, 0});
+    }
+    const auto n = [](int v) { return std::to_string(v); };
+    const int position = g.add(points, 5126, "VEC3", 3), uv = g.add(uvs, 5126, "VEC2", 2),
+              joint = g.add(std::vector<std::uint8_t>(mesh.positions.size() * 4, 0), 5121, "VEC4", 4),
+              weight = g.add(weights, 5126, "VEC4", 4), index = g.add(mesh.indices, 5125, "SCALAR", 1),
+              times = g.add(std::vector<float>{0, 1, 2}, 5126, "SCALAR", 1),
+              scales = g.add(std::vector<float>{0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, last, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0},
+                             5126, "VEC3", 3);
+    const std::string path = (directory / "breathing.glb").string();
+    arm::write(path, g.finish(
+        "\"nodes\":[{},{\"mesh\":0,\"skin\":0},{\"camera\":0,\"translation\":[0,1,5]}],\"skins\":[{\"joints\":[0]}],"
+        "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":0.7,\"znear\":0.1}}],\"materials\":[{\"emissiveFactor\":[1,1,1]}],"
+        "\"meshes\":[{\"primitives\":[{\"material\":0,\"attributes\":{\"POSITION\":" + n(position) + ",\"TEXCOORD_0\":" + n(uv) +
+        ",\"JOINTS_0\":" + n(joint) + ",\"WEIGHTS_0\":" + n(weight) + "},\"indices\":" + n(index) + "}]}],"
+        "\"animations\":[{\"samplers\":[{\"input\":" + n(times) + ",\"output\":" + n(scales) + ",\"interpolation\":\"CUBICSPLINE\"}],"
+        "\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"scale\"}}]}]"));
+    return io::load_gltf(path);
+}
+
+// A skin that might be turned inside out is refitted like any other as long as it is not, and the memory for both is known
+// before. A spline that stays above zero turns nothing.
+void skins_that_may_turn() {
+    const scene::Mesh mesh = tube(250, 200);
+    for (const float last : {1.5f, -1.0f}) {
+        auto gltf = breathing(mesh, last);
+        auto& session = gltf.program.session;
+        auto backend = hal::make_backend("metal");
+        const hal::RenderConfig config = small();
+        const hal::MemoryDemand demand = io::memory_demand(gltf);
+        CHECK(demand.deforming_meshes.size() == 1 && demand.turning_meshes.size() == (last < 0 ? 1u : 0u));
+        const auto estimate = backend->estimate_memory(config, *session.current().state, demand);
+        hal::RenderOutput out;
+        backend->upload_snapshot(session.current());
+        backend->render(config, out);
+        std::uint32_t builds = 0, refits = 0;
+        std::uint64_t indices = 0;
+        for (int k = 1; k <= 12; ++k) {
+            const auto stats = backend->upload_snapshot(session.commit(gltf.program.evaluate(static_cast<float>(k) / 12)));
+            builds += stats.blas_builds;
+            refits += stats.blas_refits;
+            indices += stats.index_bytes;
+            backend->render(config, out);
+        }
+        const double ratio = static_cast<double>(estimate->total()) / static_cast<double>(out.stats.peak_gpu_bytes);
+        std::printf("scale to %.1f: %u builds, %u refits, estimate %.1f MiB, %.3f of the peak\n", static_cast<double>(last), builds, refits,
+                    static_cast<double>(estimate->total()) / 1048576.0, ratio);
+        const std::size_t once = mesh.indices.size() * sizeof(std::uint32_t);
+        CHECK(refits > builds && indices == (last < 0 ? once : 0));
+        CHECK(ratio > 0.98 && ratio < 1.1);
+    }
+}
+
 // Refits keep to the budget as well, and one that does not get its memory leaves the picture as it was.
 void refused_updates_change_nothing() {
     const scene::Mesh mesh = tube(250, 200);
@@ -569,20 +629,18 @@ void refused_updates_change_nothing() {
 
 }  // namespace
 
-int main() {
+// Every part, or only those that are named.
+int main(int argc, char** argv) {
     directory = std::filesystem::temp_directory_path() / ("sora_extensions_" + std::to_string(getpid()));
     std::filesystem::create_directories(directory);
-    materials();
-    texture_transforms();
-    punctual_lights();
-    moving_lights();
-    backends_agree_on_extensions();
-    wide_gamut();
-    proxies();
-    refits_draw_the_same();
-    refits_are_faster();
-    intervals_begin_in_the_middle();
-    refused_updates_change_nothing();
+    const std::pair<std::string, void (*)()> parts[] = {
+        {"materials", materials}, {"transforms", texture_transforms}, {"lights", punctual_lights}, {"moving", moving_lights},
+        {"backends", backends_agree_on_extensions}, {"gamut", wide_gamut}, {"proxies", proxies}, {"same", refits_draw_the_same},
+        {"faster", refits_are_faster}, {"intervals", intervals_begin_in_the_middle}, {"refused", refused_updates_change_nothing},
+        {"turning", skins_that_may_turn},
+    };
+    for (const auto& [name, run] : parts)
+        if (argc == 1 || std::find(argv + 1, argv + argc, name) != argv + argc) run();
     std::filesystem::remove_all(directory);
     return test::finish();
 }

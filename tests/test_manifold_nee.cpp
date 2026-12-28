@@ -413,7 +413,7 @@ void test_tree() {
         const DrawList list = build_draw_list(*snapshot.state);
         const SkyLights sky = build_sky_lights(*snapshot.state, list, {});
         const MirrorScene m = build_mirrors(*snapshot.state, list, sky);
-        CHECK(m.nodes.size() == count_mirrors(*snapshot.state, list).nodes && m.nodes.size() == 2 * m.triangles.size() - 1);
+        CHECK(m.nodes.size() == count_mirrors(*snapshot.state, list, sky).nodes && m.nodes.size() == 2 * m.triangles.size() - 1);
         int all = 0, by_tree = 0, several = 0, parts = 0;
         std::size_t reached = 0;
         constexpr int kPoints = 2000;
@@ -559,6 +559,12 @@ void test_refusals_and_memory() {
     CHECK(on.geometry > off.geometry && on.path_state >= off.path_state + 1048576ull * (sizeof(MirrorPath) + sizeof(MirrorJob)));
     CHECK(on.fits());
 
+    // Glossy surfaces that no small light can use cost nothing, neither in the estimate nor against the budget.
+    const Snapshot unused = build({.sun_degrees = 10.0f, .sky = true});
+    const auto none = [&](bool mirrors) { return metal->estimate_memory(settings(256, 16, 4, mirrors), *unused.state, {})->total(); };
+    std::printf("  without a light for them %.1f and %.1f MiB\n", static_cast<double>(none(false)) / 1048576, static_cast<double>(none(true)) / 1048576);
+    CHECK(none(false) == none(true));
+
     // A budget that is enough only without them. What the process holds already would count, too.
     metal.reset();
     const char* old = std::getenv("SORA_MAX_GPU_MIB");
@@ -573,6 +579,8 @@ void test_refusals_and_memory() {
         CHECK(test::throws([&] { small->render(settings(256, 16, 4, true), out); }));
         small->render(settings(256, 16, 4, false), out);  // still works
         CHECK(test::to_image(out) == before);
+        small->upload_snapshot(unused);
+        small->render(settings(256, 16, 4, true), out);  // nothing to refuse
     }
     if (old) setenv("SORA_MAX_GPU_MIB", saved.c_str(), 1);
     else unsetenv("SORA_MAX_GPU_MIB");

@@ -19,7 +19,7 @@ public:
     // afterwards.
     UploadStats upload(const scene::Snapshot& snapshot);
     // Fills in what a scene takes: textures, geometry, acceleration_structures and updates.
-    void estimate(const scene::SceneState& state, const std::vector<std::uint32_t>& deforming, MemoryEstimate& sum) const;
+    void estimate(const scene::SceneState& state, const MemoryDemand& demand, MemoryEstimate& sum) const;
 
     // The next `poses` uploads show the same meshes at times close to each other, and the first of them is in the middle.
     void begin_interval(std::uint32_t poses) { poses_ahead_ = poses; }

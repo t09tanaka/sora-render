@@ -61,8 +61,10 @@ bool any_motion(const scene::DrawList& list) {
 
 }  // namespace
 
-void MetalScene::estimate(const scene::SceneState& state, const std::vector<std::uint32_t>& deforming,
-                          MemoryEstimate& sum) const {
+void MetalScene::estimate(const scene::SceneState& state, const MemoryDemand& demand, MemoryEstimate& sum) const {
+    const auto contains = [](const std::vector<std::uint32_t>& slots, std::uint32_t i) {
+        return std::find(slots.begin(), slots.end(), i) != slots.end();
+    };
     const auto buffer = [](std::uint64_t count, std::size_t size) { return MetalContext::buffer_size(count * size); };
     const scene::DrawList list = scene::build_draw_list(state);
     std::uint64_t scratch = 0;  // the largest: structures are built one after the other
@@ -76,27 +78,39 @@ void MetalScene::estimate(const scene::SceneState& state, const std::vector<std:
         const MTLAccelerationStructureSizes sizes = sizes_of(false);
         std::uint64_t points = buffer(mesh.positions.size(), sizeof(Vec3));
         if (!mesh.normals.empty()) points += buffer(mesh.normals.size(), sizeof(Vec3));
-        sum.geometry += points + buffer(mesh.indices.size(), sizeof(u32));
-        if (!mesh.uvs.empty()) sum.geometry += buffer(mesh.uvs.size(), sizeof(Vec2));
+        const std::uint64_t indices = buffer(mesh.indices.size(), sizeof(u32));
+        const std::uint64_t uvs = mesh.uvs.empty() ? 0 : buffer(mesh.uvs.size(), sizeof(Vec2));
+        sum.geometry += points + indices + uvs;
         sum.acceleration_structures += buffer(sizes.accelerationStructureSize, 1);
         scratch = std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
-        if (std::find(deforming.begin(), deforming.end(), i) == deforming.end()) continue;
-        // The first structure that can be refitted is built beside the one that cannot.
+        if (!contains(demand.deforming_meshes, i)) continue;
+        // The first structure that can be refitted is built beside the one that cannot. When triangles turn over, one that
+        // cannot is built beside any other, together with the triangles.
         const MTLAccelerationStructureSizes refitted = sizes_of(true);
-        sum.updates += points + buffer(refitted.accelerationStructureSize, 1);
+        std::uint64_t beside = refitted.accelerationStructureSize;
+        if (contains(demand.turning_meshes, i)) {
+            beside = std::max<std::uint64_t>(beside, sizes.accelerationStructureSize);
+            sum.updates += indices + uvs;
+        }
+        sum.updates += points + buffer(beside, 1);
         scratch = std::max(scratch, buffer(refitted.buildScratchBufferSize, 1));
         if (refitted.refitScratchBufferSize > 0) sum.updates += buffer(refitted.refitScratchBufferSize, 1);
     }
     MTLInstanceAccelerationStructureDescriptor* top = [MTLInstanceAccelerationStructureDescriptor descriptor];
     top.instanceCount = list.instances.size();
+    std::uint64_t descriptors = buffer(list.instances.size(), sizeof(MTLAccelerationStructureInstanceDescriptor));
     if (any_motion(list)) {
+        descriptors = buffer(list.instances.size(), sizeof(MTLAccelerationStructureMotionInstanceDescriptor)) +
+                      buffer(2 * list.instances.size(), sizeof(Affine));
         top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
         top.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
         top.motionTransformCount = 2 * list.instances.size();
     }
     const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:top];
     sum.acceleration_structures += buffer(sizes.accelerationStructureSize, 1);
-    sum.updates += std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
+    // The structure of the frame before is still there while the next one is made.
+    if (!demand.deforming_meshes.empty()) sum.updates += buffer(sizes.accelerationStructureSize, 1);
+    sum.updates += descriptors + std::max(scratch, buffer(sizes.buildScratchBufferSize, 1));
 
     const std::uint64_t lights = list.lights.size();
     sum.geometry += buffer(list.instances.size(), sizeof(GpuInstance)) + buffer(state.materials.size(), sizeof(Material)) +

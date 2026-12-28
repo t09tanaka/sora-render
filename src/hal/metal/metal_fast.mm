@@ -195,13 +195,14 @@ std::uint64_t look_bytes(std::uint64_t looks, std::uint64_t points, std::uint64_
 
 }  // namespace
 
-std::uint64_t FastRenderer::estimate(const RenderConfig& config, std::uint32_t features) {
+std::uint64_t FastRenderer::estimate(const RenderConfig& config, std::uint32_t features, std::uint64_t instances) {
     const std::uint64_t pixels = std::uint64_t{config.width} * config.height;
     const std::uint64_t slots = pixels * config.spp + extra_capacity(static_cast<std::uint32_t>(pixels));
     return frame_bytes(pixels, std::min(config.spp, 2u), slots,
                        std::uint64_t{tiles_along(config.width)} * tiles_along(config.height)) +
            look_bytes(features != 0 ? pixels : 0, (features & kFeatureGlass) ? pixels : 0,
-                      (features & kVeilFeatures) ? pixels : 0);
+                      (features & kVeilFeatures) ? pixels : 0) +
+           MetalContext::buffer_size(instances * sizeof(PreviousTransform));
 }
 
 void FastRenderer::prepare(bool moving, std::uint32_t features) {

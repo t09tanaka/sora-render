@@ -75,17 +75,17 @@ public:
             validate(config);
             MemoryEstimate sum;
             sum.budget = context_.memory_budget();
-            scene_.estimate(state, demand.deforming_meshes, sum);
+            scene_.estimate(state, demand, sum);
             sum.framebuffers = Presenter::estimate(config, demand.images);
             std::uint32_t features = scene::features(state);
             if (config.manifold_nee) {
                 const scene::DrawList list = scene::build_draw_list(state);
-                const scene::MirrorCounts counts = scene::count_mirrors(state, list);
+                const scene::MirrorCounts counts = scene::count_mirrors(state, list, scene::build_sky_lights(state, list, {}));
                 if (counts.triangles > 0) features |= kFeatureMirrors;
                 sum.geometry += mirror_bytes(counts.nodes, counts.triangles, list.instances.size());
             }
             if (config.mode == RenderMode::kFast) {
-                sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures);
+                sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures, state.instances.size());
                 return sum;
             }
             const WaveParams wave = plan_waves(config).front();
@@ -192,7 +192,7 @@ private:
         if (mirrors_built_) return;
         const scene::SceneState& state = *scene_.state();
         const scene::DrawList list = scene::build_draw_list(state);
-        const scene::MirrorCounts counts = scene::count_mirrors(state, list);
+        const scene::MirrorCounts counts = scene::count_mirrors(state, list, scene_.sky);
         context_.check_budget(mirror_bytes(counts.nodes, counts.triangles, list.instances.size()), "Metal mirrors");
         const scene::MirrorScene built = scene::build_mirrors(state, list, scene_.sky);
         if (built.lights.node_count > 0) {
