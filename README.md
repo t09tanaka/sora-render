@@ -230,8 +230,10 @@ with a name that ends in `.exr`, as EXR. Both are means over the samples of a pi
 - normal: the shading normal in world space, turned towards the viewer. At edges the mean is shorter than 1.
 - both are zero where a ray leaves the scene. Without them asked for, images are exactly as before.
 
-`--denoise oidn` runs on the CPU with both as noisy guides, then tone-maps the result; `--out-hdr` and
-`--out-exr` get the denoised linear image. A build without `SORA_ENABLE_OIDN`, the default, or without
+`--denoise oidn` denoises with both as noisy guides, then tone-maps the result; `--out-hdr` and
+`--out-exr` get the denoised linear image. It runs on a GPU where the installed OpenImageDenoise has a device
+for it, and else on the CPU; `SORA_OIDN_DEVICE=cpu` keeps it on the CPU, so that it takes no GPU memory beyond
+what `SORA_MAX_GPU_MIB` accounts for. In a sequence on the CPU, the next frame renders meanwhile. A build without `SORA_ENABLE_OIDN`, the default, or without
 an OpenImageDenoise 2 to be found, refuses the flag.
 
 ### Before rendering
@@ -342,7 +344,9 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
 - `blas_ms` is the part of `sync_ms` that builds or refits acceleration structures of meshes, as skinned ones need in every
   frame and for every part of the shutter interval. `blas_builds` and `blas_refits` count both.
 - `io_ms` is the time spent writing files. A second thread does that while the next frame renders, so
-  it is not part of any other number. The report of a sequence also has the number of its `first_frame`, a
+  it is not part of any other number. In a sequence of `--mode pt` that thread also tone-maps,
+  checks and, on the CPU, denoises: `denoise_ms`, `post_ms` and `render_ms` still count it, `frame_ms`
+  does not, and `sequence_ms` divided by the number of frames says how fast it all was. The report of a sequence also has the number of its `first_frame`, a
   list of `frame_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.
 - GPU times come from hardware time stamps and include whatever other processes run in between.
 - `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path

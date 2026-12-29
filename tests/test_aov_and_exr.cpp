@@ -316,6 +316,54 @@ void without_oidn_the_answer_says_so() {
     CHECK(message.find("SORA_ENABLE_OIDN") != std::string::npos);
 }
 
+// The denoiser keeps its buffers and its filter from image to image. Nothing of one image may reach the next.
+void oidn_keeps_its_filter() {
+    if (!hal::oidn_available()) return;
+    const auto image = [](std::uint32_t width, std::uint32_t height, float brightness) {
+        hal::RenderOutput out;
+        out.width = width;
+        out.height = height;
+        out.linear.resize(std::size_t{width} * height);
+        out.albedo.assign(out.linear.size(), vec3(0.5f));
+        out.normal.assign(out.linear.size(), vec3(0.0f, 0.0f, 1.0f));
+        for (std::size_t i = 0; i < out.linear.size(); ++i)  // noise on a ramp
+            out.linear[i] = vec3(brightness * (static_cast<float>(i % width) / width +
+                                               0.3f * static_cast<float>((i * 2654435761u >> 7) % 1000) / 1000.0f));
+        return out;
+    };
+    const auto denoised = [&](std::uint32_t width, std::uint32_t height, float brightness) {
+        hal::RenderOutput out = image(width, height, brightness);
+        hal::denoise_oidn(out);
+        return out;
+    };
+    const auto roughness = [](const hal::RenderOutput& out) {
+        double sum = 0.0, mean = 0.0;
+        for (std::size_t i = 1; i < out.linear.size(); ++i) sum += std::fabs(out.linear[i].x - out.linear[i - 1].x);
+        for (std::size_t i = 0; i < out.linear.size(); ++i) mean += out.linear[i].x;
+        return sum / mean;
+    };
+
+    const std::uint64_t before = hal::oidn_filter_builds();
+    const auto first = denoised(96, 64, 1.0f);
+    CHECK(hal::oidn_filter_builds() == before + 1);
+    CHECK(roughness(first) < 0.5 * roughness(image(96, 64, 1.0f)));
+    const auto bright = denoised(96, 64, 40.0f);  // another exposure, which the filter has to find again
+    const auto again = denoised(96, 64, 1.0f);
+    CHECK(hal::oidn_filter_builds() == before + 1);
+    CHECK(apart(again.linear, first.linear) < 1e-4f);
+    CHECK(apart(bright.linear, first.linear) > 1.0f);
+
+    const auto wide = denoised(128, 80, 1.0f);
+    CHECK(hal::oidn_filter_builds() == before + 2);
+    CHECK(roughness(wide) < 0.5 * roughness(image(128, 80, 1.0f)));
+    const auto tall = denoised(64, 96, 1.0f);  // as many pixels as the first, in another shape
+    CHECK(hal::oidn_filter_builds() == before + 3);
+    CHECK(roughness(tall) < 0.5 * roughness(image(64, 96, 1.0f)));
+    const auto back = denoised(96, 64, 1.0f);
+    CHECK(hal::oidn_filter_builds() == before + 4);
+    CHECK(apart(back.linear, first.linear) < 1e-4f);
+}
+
 }  // namespace
 
 int main() {
@@ -328,5 +376,6 @@ int main() {
     halves_are_the_nearest();
     exr_holds_what_was_written();
     without_oidn_the_answer_says_so();
+    oidn_keeps_its_filter();
     return test::finish();
 }

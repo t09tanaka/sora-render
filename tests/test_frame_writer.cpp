@@ -1,10 +1,15 @@
 // The background writer: every frame arrives complete and in order, images are let go of as soon as they
 // are not needed, errors surface.
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "io/frame_writer.hpp"
 #include "io/qoi.hpp"
@@ -125,6 +130,55 @@ void images_are_let_go_of(const fs::path& dir) {
     CHECK(a.size() == 3 && a[2] == 7 && b[1] == 5);
 }
 
+// What has to happen to an image before it is written happens on the writing thread, frame after frame, with
+// the images that no file wants.
+void frames_are_prepared_in_order(const fs::path& dir) {
+    constexpr int kFrames = 12;
+    std::vector<int> seen;  // only the writing thread until finish()
+    const auto here = std::this_thread::get_id();
+    io::FrameWriter writer;
+    for (int k = 0; k < kFrames; ++k) {
+        hal::RenderOutput out = writer.acquire();
+        paint(out, 0);
+        const bool files = k % 3 != 0;
+        writer.submit(std::move(out), {"", files ? name(dir, 300 + k, ".qoi") : std::string(), ""},
+                      [&seen, here, k](hal::RenderOutput& image) {
+                          CHECK(std::this_thread::get_id() != here);
+                          CHECK(image.linear.size() == kWidth * kHeight && image.rgba8.size() == kWidth * kHeight * 4);
+                          if (k % 4 == 1) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                          paint(image, k);  // the file has to show this
+                          seen.push_back(k);
+                      });
+    }
+    CHECK(writer.finish().size() == kFrames);
+    CHECK(seen.size() == kFrames);
+    for (int k = 0; k < static_cast<int>(seen.size()); ++k) CHECK(seen[k] == k);
+    for (int k = 0; k < kFrames; ++k) {
+        CHECK(fs::exists(name(dir, 300 + k, ".qoi")) == (k % 3 != 0));
+        if (k % 3 == 0) continue;
+        hal::RenderOutput expected;
+        paint(expected, k);
+        CHECK(io::decode_qoi(read(name(dir, 300 + k, ".qoi"))).rgba8 == expected.rgba8);
+    }
+}
+
+void errors_of_preparing_surface(const fs::path& dir) {
+    io::FrameWriter writer;
+    hal::RenderOutput out = writer.acquire();
+    paint(out, 0);
+    writer.submit(std::move(out), {"", name(dir, 400, ".qoi"), ""},
+                  [](hal::RenderOutput&) { throw std::runtime_error("no denoiser today"); });
+    std::string message;
+    try {
+        writer.finish();
+    } catch (const std::runtime_error& e) {
+        message = e.what();
+    }
+    CHECK(message == "no denoiser today");
+    CHECK(test::throws([&] { writer.acquire(); }));
+    CHECK(!fs::exists(name(dir, 400, ".qoi")));
+}
+
 void errors_surface(const fs::path& dir) {
     std::ofstream(dir / "file") << "not a directory";
     io::FrameWriter writer;
@@ -145,6 +199,8 @@ int main() {
     only_wanted_files_are_written(dir);
     images_are_let_go_of(dir);
     errors_surface(dir);
+    frames_are_prepared_in_order(dir);
+    errors_of_preparing_surface(dir);
     fs::remove_all(dir);
     return test::finish();
 }

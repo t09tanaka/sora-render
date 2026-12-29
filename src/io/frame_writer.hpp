@@ -1,9 +1,10 @@
-// Writes finished frames on a background thread, so that the GPU can start on the next one meanwhile.
+// Finishes and writes frames on a background thread, so that the GPU can start on the next one meanwhile.
 #pragma once
 
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -37,17 +38,22 @@ public:
     // An output to render into. If files take longer than frames, this waits until fewer than kPending of
     // them are left. Throws the first error of the writing thread.
     hal::RenderOutput acquire();
-    // Lets go of an image as soon as it is written, or at once if no file wants it, so that a backend can
+    // Work on an image before its files are written, such as denoising. It runs on the writing thread, one frame
+    // after another in the order of submit(), and what it throws is an error of that thread. All that it uses has
+    // to outlive the writer.
+    using Prepare = std::function<void(hal::RenderOutput&)>;
+    // Lets go of an image as soon as it is written, or at once if nothing wants it, so that a backend can
     // render the next frame into the same memory.
-    void submit(hal::RenderOutput output, Files files);
-    // Waits for all files and returns the milliseconds that each submitted frame took, in order. Throws
-    // the first error of the writing thread.
+    void submit(hal::RenderOutput output, Files files, Prepare prepare = {});
+    // Waits for all files and returns the milliseconds that writing each submitted frame took, in order.
+    // Throws the first error of the writing thread.
     std::vector<double> finish();
 
 private:
     struct Job {
         hal::RenderOutput output;
         Files files;
+        Prepare prepare;
     };
 
     void run();

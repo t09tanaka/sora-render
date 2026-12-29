@@ -379,6 +379,31 @@ class Sequences(unittest.TestCase):
         path.write_text(json.dumps(jobs))
         return self.cli("--batch", path, *args, code=code)
 
+    def test_a_sequence_writes_what_single_frames_write(self):
+        """Behind the renderer, a sequence of --mode pt finishes its frames on another thread. One frame does not."""
+        args = (*EVERYTHING, "--scene", "cornell", "--width", "64", "--height", "36", "--spp", "4", "--handheld", "2")
+        probe = subprocess.run([CLI, *args, "--denoise", "oidn"], capture_output=True, text=True)
+        for denoise in ("none", "oidn") if probe.returncode == 0 else ("none",):
+            flags = (*args, "--denoise", denoise)
+
+            def outputs(directory, stem="f"):
+                return ("--out", directory / f"{stem}.png", "--out-hdr", directory / f"{stem}.bin")
+
+            together, alone = self.dir / f"{denoise}-together", self.dir / f"{denoise}-alone"
+            report = json.loads(self.cli(*flags, "--frames", "5", "--check-temporal", *outputs(together)).stdout)
+            self.assertEqual(report["temporal_qa"], self.script(together))
+            self.assertEqual(len(report["frames"]), 5)
+            for k, frame in enumerate(report["frames"]):
+                single = json.loads(self.cli(*flags, "--frame", str(k), *outputs(alone, f"f_{k:04d}")).stdout)
+                for kind in ("png", "bin"):
+                    name = f"f_{k:04d}.{kind}"
+                    self.assertEqual((together / name).read_bytes(), (alone / name).read_bytes(), (denoise, name))
+                self.assertEqual(frame["mean_luminance"], single["mean_luminance"])
+                if denoise == "oidn":
+                    self.assertGreater(frame["denoise_ms"], 0)
+                    self.assertGreaterEqual(frame["render_ms"],
+                                            frame["trace_ms"] + frame["denoise_ms"] + frame["post_ms"])
+
     def test_batch_renders_what_single_runs_render(self):
         job = {"scene": "cornell", "width": 48, "height": 27, "spp": 4, "frames": 2, "extra_args": [*EVERYTHING]}
         if MACOS:  # a scene with a texture, which the second job takes from the cache
