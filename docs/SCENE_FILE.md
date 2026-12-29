@@ -139,10 +139,11 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
   - `/pbrMetallicRoughness/baseColorFactor`: the base color and, with the `alphaMode` `BLEND` or `MASK`, the opacity. With
     `BLEND` a surface fades, with `MASK` it is there or not. In a file that says `OPAQUE`, or nothing, alpha does nothing.
   - `/emissiveFactor` and `/extensions/KHR_materials_emissive_strength/emissiveStrength`, which are multiplied. A lamp may
-    start at zero. As it may light the scene later on, such a file gets no uniform environment.
+    start at zero. If any key makes it shine, the file gets no uniform environment, also while it is dark.
 
   What `materials` or `material_overrides` say about `base_color`, `opacity` or `emission` replaces the animation of just that.
-  While the shutter is open, a material stays as it is in the middle of the interval.
+  While the shutter is open, a material stays as it is in the middle of the interval. `pt` begins a new interval where a
+  key without interpolation makes it jump; the fast mode, which has no shutter, shows one of the two, and `--strict` accepts that.
 - `KHR_node_visibility` hides a node and those below it. Nodes with a scale of 0 are left out as well. Neither fades with motion blur: what jumps does not blur.
   In the fast mode, noise is higher for a few frames when the first or last thing with textures, glass or the like comes or goes.
 - `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.

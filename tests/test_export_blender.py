@@ -812,6 +812,13 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("fading: the animation of its Roughness is lost, it stays as in the first frame",
                           report["warnings"])
             document, binary = read_glb((out / "fading.glb").read_bytes())
+            result = self.run_checked(CLI, "--gltf", out / "fading.glb", "--shot-json", out / "fading.sora_shot.json",
+                                      "--mode", "fast", "--strict", "--width", 160, "--height", 90, "--frames", 11,
+                                      "--out-hdr", out / "f.bin")
+            self.assertNotIn("KHR_animation_pointer", result.stderr)
+            first, last = (struct.unpack(f"<{160 * 90 * 3}f", (out / f"f_{k:04d}.bin").read_bytes()) for k in (0, 10))
+            glow = [sum(image[3 * (45 * 160 + x)] for x in range(100, 110)) / 10 for image in (first, last)]
+            self.assertAlmostEqual(glow[1] - glow[0], 10, delta=0.1)  # red: 5 times the 2 of the colour
         names = [m["name"] for m in document["materials"]]
         fading, glowing = (names.index(n) for n in ("fading", "glowing"))
         material = document["materials"][fading]
