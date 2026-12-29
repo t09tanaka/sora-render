@@ -44,6 +44,17 @@ public:
         return count_++;
     }
 
+    // Appends an accessor of zeros, of which `replaced` are those of the accessor `values`, at the places that the accessor
+    // `indices` names. Both have to come from add(), which gives accessors and buffer views the same numbers.
+    int add_sparse(int count, int replaced, int indices, int index_type, int values) {
+        views_ += ",{\"buffer\":0,\"byteLength\":0}";
+        accessors_ += ",{\"componentType\":5126,\"type\":\"VEC3\",\"count\":" + std::to_string(count) +
+                      ",\"sparse\":{\"count\":" + std::to_string(replaced) + ",\"indices\":{\"bufferView\":" +
+                      std::to_string(indices) + ",\"componentType\":" + std::to_string(index_type) +
+                      "},\"values\":{\"bufferView\":" + std::to_string(values) + "}}}";
+        return count_++;
+    }
+
     // `body` holds the members of the root object other than asset, buffers, bufferViews and accessors.
     std::vector<std::uint8_t> finish(const std::string& body) const {
         std::string json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":" +

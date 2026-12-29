@@ -304,10 +304,14 @@ std::vector<Bytes> load_buffers(const Json& root, const std::filesystem::path& d
 }
 
 struct Accessor {
-    const std::uint8_t* data = nullptr;  // null: all zeros
+    const std::uint8_t* data = nullptr;  // null: all zeros, but for the sparse ones
     std::size_t count = 0, components = 0, stride = 0;
     std::uint32_t type = 0;  // componentType
     bool normalized = false;
+    // Elements that stand in for those of `data`.
+    std::size_t sparse_count = 0;
+    const std::uint8_t *sparse_indices = nullptr, *sparse_values = nullptr;
+    std::uint32_t sparse_type = 0;
 
     static std::size_t size_of(std::uint32_t type) {
         if (type == 5120 || type == 5121) return 1;
@@ -322,8 +326,21 @@ struct Accessor {
         return v;
     }
     double at(std::size_t element, std::size_t component) const {
-        if (!data) return 0;
-        const std::uint8_t* p = data + element * stride + component * size_of(type);
+        return data ? value(data + element * stride + component * size_of(type)) : 0;
+    }
+    std::size_t sparse_index(std::size_t k) const {
+        const std::uint8_t* p = sparse_indices + k * size_of(sparse_type);
+        return sparse_type == 5121 ? load<std::uint8_t>(p) : sparse_type == 5123 ? load<std::uint16_t>(p) : load<std::uint32_t>(p);
+    }
+    float sparse_value(std::size_t k, std::size_t component) const {
+        return finite(value(sparse_values + (k * components + component) * size_of(type)));
+    }
+    static float finite(double value) {
+        const float v = static_cast<float>(value);
+        if (!std::isfinite(v)) fail("non-finite value in an accessor");
+        return v;
+    }
+    double value(const std::uint8_t* p) const {
         const auto scaled = [&](double v, double max) { return normalized ? std::max(v / max, -1.0) : v; };
         switch (type) {
             case 5120: return scaled(load<std::int8_t>(p), 127);
@@ -337,11 +354,10 @@ struct Accessor {
     std::vector<float> to_floats() const {
         std::vector<float> out(count * components);
         for (std::size_t i = 0; i < count; ++i)
-            for (std::size_t k = 0; k < components; ++k) {
-                const float v = static_cast<float>(at(i, k));
-                if (!std::isfinite(v)) fail("non-finite value in an accessor");
-                out[i * components + k] = v;
-            }
+            for (std::size_t k = 0; k < components; ++k) out[i * components + k] = finite(at(i, k));
+        for (std::size_t s = 0; s < sparse_count; ++s)
+            if (const std::size_t i = sparse_index(s); i < count)
+                for (std::size_t k = 0; k < components; ++k) out[i * components + k] = sparse_value(s, k);
         return out;
     }
 };
@@ -364,15 +380,23 @@ public:
         return std::span(buffers[*buffer]).subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(length));
     }
 
+    // `count` elements of `size` bytes that lie side by side in the buffer view that `object` names.
+    const std::uint8_t* packed(const Json& object, std::size_t count, std::size_t size) const {
+        const std::span<const std::uint8_t> bytes = view(object);
+        const std::uint64_t offset = integer_or(object, "byteOffset", 0);
+        if (offset + std::uint64_t{count} * size > bytes.size()) fail("accessor out of bounds");
+        return bytes.data() + offset;
+    }
+
     // The accessor named by object[key], which must have `components` per element and, if given, `count` of those.
-    // Nothing has been read or set aside for its elements yet.
+    // Nothing has been read or set aside for its elements yet. Whoever does not need the zeros of one without a buffer view
+    // says so by `zeros`.
     Accessor accessor(const Json& object, std::string_view key, std::size_t components,
-                      std::optional<std::size_t> count = {}) {
+                      std::optional<std::size_t> count = {}, bool zeros = true) {
         const auto& accessors = root.list("accessors");
         const auto index = reference(object, key, accessors.size());
         if (!index) fail(std::string(key) + " is missing");
         const Json& a = accessors[*index];
-        if (a.find("sparse")) fail("sparse accessors are not supported");
         static constexpr std::pair<std::string_view, std::size_t> kTypes[] = {
             {"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}, {"MAT4", 16}};
         Accessor out;
@@ -386,14 +410,26 @@ public:
         const Json* normalized = a.find("normalized");
         out.normalized = normalized && normalized->boolean;
         const std::size_t element = components * Accessor::size_of(out.type);
+        if (const Json* sparse = a.find("sparse")) {
+            const Json *indices = sparse->find("indices"), *values = sparse->find("values");
+            if (!indices || !values) fail("incomplete sparse accessor");
+            out.sparse_count = static_cast<std::size_t>(integer_or(*sparse, "count", 0));
+            if (out.sparse_count > out.count) fail("a sparse accessor replaces more elements than it has");
+            out.sparse_type = static_cast<std::uint32_t>(integer_or(*indices, "componentType", 0));
+            if (out.sparse_type != 5121 && out.sparse_type != 5123 && out.sparse_type != 5125) fail("invalid type of sparse indices");
+            out.sparse_indices = packed(*indices, out.sparse_count, Accessor::size_of(out.sparse_type));
+            out.sparse_values = packed(*values, out.sparse_count, element);
+            for (std::size_t k = 0; k < out.sparse_count; ++k)
+                if (out.sparse_index(k) >= out.count) fail("sparse index out of range");
+        }
         out.stride = element;
         const auto& views = root.list("bufferViews");
         const auto view_index = reference(a, "bufferView", views.size());
         if (!view_index) {
             // No bytes in the file stand behind these zeros, so nothing but this limits what they take in memory.
             const std::uint64_t bytes = std::uint64_t{out.count} * components * sizeof(float);
-            if (bytes > zeros_left_) fail("accessors without bufferView are too large");
-            zeros_left_ -= bytes;
+            if (zeros && bytes > zeros_left_) fail("accessors without bufferView are too large");
+            if (zeros) zeros_left_ -= bytes;
             return out;
         }
         const Json& view = views[*view_index];
@@ -418,8 +454,9 @@ private:
 
 // The extensions that the loader reads.
 constexpr std::string_view kExtensions[] = {
-    "KHR_lights_punctual",   "KHR_materials_clearcoat",    "KHR_materials_emissive_strength", "KHR_materials_ior",
-    "KHR_materials_sheen",   "KHR_materials_transmission", "KHR_materials_unlit",
+    "KHR_animation_pointer", "KHR_lights_punctual",        "KHR_materials_clearcoat", "KHR_materials_emissive_strength",
+    "KHR_materials_ior",     "KHR_materials_sheen",        "KHR_materials_transmission", "KHR_materials_unlit",
+    "KHR_node_visibility",
     "KHR_texture_transform"};
 bool supported(const Json& extension) {
     return std::find(std::begin(kExtensions), std::end(kExtensions), extension.string) != std::end(kExtensions);
@@ -503,48 +540,85 @@ void load_nodes(const Json& root, anim::Skeleton& skeleton) {
     }
 }
 
-void load_animation(Document& doc, anim::Skeleton& skeleton, std::vector<std::string>& warnings) {
+void warn_once(std::vector<std::string>& warnings, const std::string& what) {
+    if (std::find(warnings.begin(), warnings.end(), what) == warnings.end()) warnings.push_back(what);
+}
+
+// The node whose visibility a JSON pointer of KHR_animation_pointer names, if that is what it names.
+std::optional<std::uint32_t> visibility_target(std::string_view pointer, std::size_t node_count) {
+    constexpr std::string_view kBefore = "/nodes/", kAfter = "/extensions/KHR_node_visibility/visible";
+    if (!pointer.starts_with(kBefore) || !pointer.ends_with(kAfter) || pointer.size() <= kBefore.size() + kAfter.size()) return {};
+    pointer.remove_prefix(kBefore.size());
+    pointer.remove_suffix(kAfter.size());
+    std::uint32_t node = 0;
+    const auto [end, error] = std::from_chars(pointer.data(), pointer.data() + pointer.size(), node);
+    if (error != std::errc{} || end != pointer.data() + pointer.size() || node >= node_count)
+        fail("an animation of the visibility of no node");
+    return node;
+}
+
+void load_animation(Document& doc, GltfData& data) {
+    anim::Skeleton& skeleton = data.skeleton;
+    std::vector<std::string>& warnings = data.warnings;
     const auto& animations = doc.root.list("animations");
     if (animations.empty()) return;
     if (animations.size() > 1) warnings.push_back("only the first of " + std::to_string(animations.size()) +
                                                   " animations is played");
     const Json& animation = animations.front();
     const auto& samplers = animation.list("samplers");
-    bool morph = false;
     for (const Json& channel : animation.list("channels")) {
         const Json* target = channel.find("target");
         const auto sampler = reference(channel, "sampler", samplers.size());
         if (!target || !sampler) fail("incomplete animation channel");
-        const auto node = reference(*target, "node", skeleton.joints.size());
+        const Json& s = samplers[*sampler];
+        anim::Interpolation interpolation = anim::Interpolation::Linear;
+        if (const Json* mode = s.find("interpolation")) {
+            if (mode->string == "STEP") interpolation = anim::Interpolation::Step;
+            else if (mode->string == "CUBICSPLINE") interpolation = anim::Interpolation::CubicSpline;
+            else if (mode->string != "LINEAR") fail("unknown interpolation " + mode->string);
+        }
+        const std::size_t per_key = interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
+        // Numbers of which the file does not say how many belong to a key.
+        const auto track = [&](std::uint32_t of_node) {
+            GltfTrack t{of_node, {interpolation, 1, doc.accessor(s, "input", 1).to_floats(), doc.accessor(s, "output", 1).to_floats()}};
+            t.track.width = t.track.times.empty() ? 0 : t.track.values.size() / (t.track.times.size() * per_key);
+            anim::validate(t.track);
+            return t;
+        };
         const Json* path = target->find("path");
+        if (path && path->string == "pointer") {
+            const Json* pointer = extension(*target, "KHR_animation_pointer").find("pointer");
+            const std::string name = pointer ? pointer->string : "";
+            const auto hidden_node = visibility_target(name, skeleton.joints.size());
+            if (!hidden_node) {
+                warn_once(warnings, "KHR_animation_pointer: only the visibility of nodes is animated, not " + name);
+                continue;
+            }
+            GltfTrack t = track(*hidden_node);
+            if (t.track.width != 1) fail("the visibility of a node is one value per key");
+            t.track.interpolation = anim::Interpolation::Step;  // nothing else is allowed
+            data.visibility.push_back(std::move(t));
+            continue;
+        }
+        const auto node = reference(*target, "node", skeleton.joints.size());
         if (!node || !path) continue;
+        if (path->string == "weights") {
+            data.weights.push_back(track(static_cast<std::uint32_t>(*node)));
+            continue;
+        }
         anim::AnimationChannel c;
+        c.interpolation = interpolation;
         c.joint = static_cast<std::uint32_t>(*node);
         if (path->string == "translation") c.path = anim::Path::Translation;
         else if (path->string == "rotation") c.path = anim::Path::Rotation;
         else if (path->string == "scale") c.path = anim::Path::Scale;
-        else {
-            morph = morph || path->string == "weights";
-            continue;
-        }
+        else continue;
         if (skeleton.joints[*node].has_matrix) fail("a node with a matrix cannot be animated");
-        const Json& s = samplers[*sampler];
-        if (const Json* mode = s.find("interpolation")) {
-            if (mode->string == "STEP") c.interpolation = anim::Interpolation::Step;
-            else if (mode->string == "CUBICSPLINE") c.interpolation = anim::Interpolation::CubicSpline;
-            else if (mode->string != "LINEAR") fail("unknown interpolation " + mode->string);
-        }
         c.times = doc.accessor(s, "input", 1).to_floats();
-        const std::size_t per_key = c.interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
         c.values =
             doc.accessor(s, "output", c.path == anim::Path::Rotation ? 4 : 3, c.times.size() * per_key).to_floats();
         skeleton.channels.push_back(std::move(c));
     }
-    if (morph) warnings.push_back("morph target animation is not supported");
-}
-
-void warn_once(std::vector<std::string>& warnings, const std::string& what) {
-    if (std::find(warnings.begin(), warnings.end(), what) == warnings.end()) warnings.push_back(what);
 }
 
 // The texture coordinates that a material uses: a set of the mesh, and what KHR_texture_transform makes of it.
@@ -788,6 +862,7 @@ Primitive load_primitive(Document& doc, const Json& p, const Coordinates& coordi
     }
     if (p.find("indices")) {
         const Accessor indices = doc.accessor(p, "indices", 1);
+        if (indices.sparse_count > 0) fail("sparse accessors of indices are not supported");
         if (indices.type != 5121 && indices.type != 5123 && indices.type != 5125) fail("invalid index type");
         for (std::size_t i = 0; i < indices.count; ++i) {
             const auto v = static_cast<std::uint32_t>(indices.at(i, 0));
@@ -802,6 +877,7 @@ Primitive load_primitive(Document& doc, const Json& p, const Coordinates& coordi
         const Accessor joints = doc.accessor(*attributes, "JOINTS_0", 4, count);
         const Accessor weights = doc.accessor(*attributes, "WEIGHTS_0", 4, count);
         if (joints.type != 5121 && joints.type != 5123) fail("invalid JOINTS_0 type");
+        if (joints.sparse_count > 0) fail("sparse accessors of JOINTS_0 are not supported");
         if (attributes->find("JOINTS_1"))
             warnings.push_back("a vertex follows at most four joints, the weights of others are left out");
         const std::vector<float> w = weights.to_floats();
@@ -814,6 +890,42 @@ Primitive load_primitive(Document& doc, const Json& p, const Coordinates& coordi
             }
     }
     return out;
+}
+
+// The morph targets of a primitive with `count` vertices.
+std::vector<anim::MorphTarget> load_targets(Document& doc, const Json& primitive, std::size_t count,
+                                            std::vector<std::string>& warnings) {
+    std::vector<anim::MorphTarget> targets;
+    std::vector<std::uint32_t> place(count);  // of a vertex in the target, plus one
+    for (const Json& t : primitive.list("targets")) {
+        anim::MorphTarget& target = targets.emplace_back();
+        std::fill(place.begin(), place.end(), 0u);
+        const auto read = [&](const char* name, Vec3 anim::MorphDelta::*field) {
+            if (!t.find(name)) return;
+            const auto add = [&](std::size_t vertex, Vec3 v) {
+                if (place[vertex] == 0 && v == vec3(0.0f)) return;
+                if (place[vertex] == 0) {
+                    target.push_back({static_cast<std::uint32_t>(vertex), {}, {}});
+                    place[vertex] = static_cast<std::uint32_t>(target.size());
+                }
+                target[place[vertex] - 1].*field = v;
+            };
+            const Accessor a = doc.accessor(t, name, 3, count, false);
+            if (a.data) {
+                const std::vector<Vec3> values = to_vec3(a.to_floats());
+                for (std::size_t i = 0; i < count; ++i) add(i, values[i]);
+            } else {  // most targets move few vertices, and there are many targets
+                for (std::size_t k = 0; k < a.sparse_count; ++k)
+                    add(a.sparse_index(k), vec3(a.sparse_value(k, 0), a.sparse_value(k, 1), a.sparse_value(k, 2)));
+            }
+        };
+        read("POSITION", &anim::MorphDelta::position);
+        read("NORMAL", &anim::MorphDelta::normal);
+        for (const std::string& key : t.keys)
+            if (key != "POSITION" && key != "NORMAL" && key != "TANGENT")
+                warn_once(warnings, "morph targets move positions and normals only, not " + key);
+    }
+    return targets;
 }
 
 anim::Skin load_skin(Document& doc, const Json& s, std::size_t node_count) {
@@ -921,6 +1033,7 @@ bool closed(const scene::Mesh& mesh) {
 }
 
 bool mirrors(const Affine& m) { return dot(m.c0, cross(m.c1, m.c2)) < 0; }
+bool flattens(const Affine& m) { return !std::isfinite(1.0f / dot(m.c0, cross(m.c1, m.c2))); }
 
 // May this channel change between mirroring and not? Only if a factor of the scale passes zero, on its way from key
 // to key or because of the tangents of a spline.
@@ -960,9 +1073,10 @@ float turn_deg(const Affine& a, const Affine& b) {
 }
 
 // The motion between two poses of a node. It stands still if a matrix on the way might not be invertible, because the
-// node is mirrored or turned too far for a single part of the shutter interval.
+// node is mirrored or turned too far for a single part of the shutter interval. A node that vanishes by a scale of zero, or
+// comes back, does so at once: it does not shrink in front of the open shutter.
 scene::MotionTransform motion(const Affine& open, const Affine& close) {
-    if (mirrors(open) != mirrors(close) || turn_deg(open, close) > 100.0f) return scene::still(open);
+    if (mirrors(open) != mirrors(close) || flattens(open) != flattens(close) || turn_deg(open, close) > 100.0f) return scene::still(open);
     return {open, close};
 }
 
@@ -972,6 +1086,31 @@ scene::Camera moving_camera(const GltfData& data, const Affine& open, const Affi
     camera.end = scene::pose_of(node_camera(close, data.camera.vfov_deg));
     camera.shutter_close = 1.0f;
     return camera;
+}
+
+// Which nodes are to be seen at a time: those that neither they nor any node above them hides.
+std::vector<bool> visible_nodes(const GltfData& data, float time_sec) {
+    const std::size_t count = data.skeleton.joints.size();
+    std::vector<bool> own(count, true), all(count, true);
+    for (const GltfTrack& t : data.visibility) own[t.node] = anim::evaluate_track(t.track, time_sec, time_sec)[0] != 0.0f;
+    for (std::size_t i = 0; i < count; ++i)
+        for (std::int32_t j = static_cast<std::int32_t>(i); j >= 0 && all[i]; j = data.skeleton.joints[static_cast<std::size_t>(j)].parent)
+            all[i] = own[static_cast<std::size_t>(j)];
+    return all;
+}
+
+// Applies the targets as they are at a time.
+void morph_points(const GltfData& data, const GltfMorph& morph, float time_sec, std::vector<Vec3>& positions,
+                  std::vector<Vec3>& normals) {
+    anim::apply_morph(morph.targets, anim::evaluate_track(data.weights[morph.track].track, time_sec, time_sec), positions, normals);
+}
+
+// Skinned points, after what the morph targets do to them at `time_sec`.
+anim::SkinnedPoints deformed_points(const GltfData& data, const GltfSkinned& s, float time_sec, const std::vector<Affine>& world) {
+    if (!s.morph) return anim::skin_points(s.mesh, s.skin, data.skeleton, world);
+    std::vector<Vec3> positions = s.mesh.rest_positions, normals = s.mesh.rest_normals;
+    morph_points(data, *s.morph, time_sec, positions, normals);
+    return anim::skin_points(s.mesh, s.skin, data.skeleton, world, std::move(positions), std::move(normals));
 }
 
 // The changes that bring the scene to the interval from `open_sec` to `close_sec`.
@@ -985,12 +1124,17 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
     const std::vector<Affine> world = open_shutter ? anim::evaluate_pose(data.skeleton, middle) : world_open;
     for (const GltfSkinned& s : data.skinned) {
         if (!s.animated) continue;
-        anim::SkinnedPoints points = anim::skin_points(s.mesh, s.skin, data.skeleton, world);
+        anim::SkinnedPoints points = deformed_points(data, s, middle, world);
         if (s.indices.empty())
             delta.set_points(s.handle, std::move(points.positions), std::move(points.normals));
         else
             delta.set_mesh(s.handle, {std::move(points.positions), std::move(points.normals),
                                       anim::front_faces(s.indices, points.mirrored), s.uvs});
+    }
+    for (const GltfMorphed& m : data.morphed) {
+        std::vector<Vec3> positions = m.positions, normals = m.normals;
+        morph_points(data, m.morph, middle, positions, normals);
+        for (const auto handle : m.handles) delta.set_points(handle, positions, normals);
     }
     for (const GltfNodeInstance& i : data.moving) {
         const scene::MotionTransform m = i.light ? motion(unscaled(world_open[i.node]), unscaled(world_close[i.node]))
@@ -998,8 +1142,11 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
         if (i.sides) delta.set_instance(i.handle, {(*i.sides)[mirrors(m.open)], i.material, m, true});
         else delta.set_transform(i.handle, m);
     }
+    const std::vector<bool> visible = data.visibility.empty() ? std::vector<bool>{} : visible_nodes(data, middle);
+    for (const auto& [handle, node] : data.blinking) delta.set_visible(handle, visible[node]);
     if (data.sun_node) {
         scene::SunDesc sun = data.sun;
+        if (!visible.empty()) sun.enabled = visible[*data.sun_node];
         sun.direction = unscaled(world[*data.sun_node]).c2;
         delta.set_sun(sun);
     }
@@ -1009,18 +1156,20 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
 }
 
 // The times between `open_sec` and `close_sec` at which a channel has a key, or only those at which one jumps.
-std::vector<float> keys_between(const anim::Skeleton& skeleton, float open_sec, float close_sec, bool jumps_only) {
+std::vector<float> keys_between(const GltfData& data, float open_sec, float close_sec, bool jumps_only) {
     std::vector<float> times;
-    for (const anim::AnimationChannel& c : skeleton.channels) {
+    const auto add = [&](const auto& c, std::size_t size) {
         const bool step = c.interpolation == anim::Interpolation::Step;
-        if (jumps_only && !step) continue;
-        const std::size_t size = c.path == anim::Path::Rotation ? 4 : 3;
+        if (jumps_only && !step) return;
         for (auto it = std::upper_bound(c.times.begin(), c.times.end(), open_sec); it != c.times.end() && *it < close_sec; ++it) {
             const auto key = static_cast<std::size_t>(it - c.times.begin()) * size;
             if (step && (key == 0 || std::equal(&c.values[key], &c.values[key] + size, &c.values[key - size]))) continue;
             times.push_back(*it);
         }
-    }
+    };
+    for (const anim::AnimationChannel& c : data.skeleton.channels) add(c, c.path == anim::Path::Rotation ? 4 : 3);
+    for (const auto* tracks : {&data.weights, &data.visibility})
+        for (const GltfTrack& t : *tracks) add(t.track, t.track.width);
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());
     return times;
@@ -1055,15 +1204,17 @@ std::vector<Stretch> stretches(const GltfData& data, float open_sec, float close
         for (const GltfSkinned& s : data.skinned)
             deforms = deforms || (s.animated && std::any_of(s.skin.joints.begin(), s.skin.joints.end(),
                                                             [&](std::uint32_t j) { return !(a[j] == b[j]); }));
+        for (const GltfTrack& t : data.weights)
+            deforms = deforms || anim::evaluate_track(t.track, from, middle) != anim::evaluate_track(t.track, to, middle);
         list.push_back({from, to, static_cast<double>(turn) / kTurn, jump});
     };
     const float least = 1e-4f * (close_sec - open_sec);  // a jump this near to an end is one of rounding
-    std::vector<float> jumps = keys_between(data.skeleton, open_sec + least, close_sec - least, true);
+    std::vector<float> jumps = keys_between(data, open_sec + least, close_sec - least, true);
     jumps.push_back(close_sec);
     float begin = open_sec;
     for (const float end : jumps) {
         const float middle = 0.5f * (begin + end);
-        std::vector<float> edges = keys_between(data.skeleton, begin, end, false);
+        std::vector<float> edges = keys_between(data, begin, end, false);
         for (int k = 1; k < kStretches; ++k)
             if (const float t = f_lerp(open_sec, close_sec, static_cast<float>(k) / kStretches); t > begin && t < end)
                 edges.push_back(t);
@@ -1091,6 +1242,10 @@ std::vector<Stretch> stretches(const GltfData& data, float open_sec, float close
 std::uint32_t whole_parts(double need) { return static_cast<std::uint32_t>(std::max(std::ceil(need - 1e-3), 1.0)); }
 
 }  // namespace
+
+bool GltfData::deforms() const {
+    return !morphed.empty() || std::any_of(skinned.begin(), skinned.end(), [](const GltfSkinned& s) { return s.animated; });
+}
 
 scene::Camera GltfScene::camera_at(float time_sec) const {
     if (!data->camera_animated) return data->camera;
@@ -1163,7 +1318,7 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
     for (const Json& e : root.list("extensionsUsed"))
         if (!supported(e)) data->warnings.push_back("extension is not supported: " + e.string);
     load_nodes(root, skeleton);
-    load_animation(doc, skeleton, data->warnings);
+    load_animation(doc, *data);
     anim::validate(skeleton);
 
     const auto& nodes = root.list("nodes");
@@ -1185,6 +1340,24 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
         if (may_mirror(c)) turning[c.joint] = true;
     }
     const std::vector<bool> animated = below(targeted), may_turn = below(turning);
+    // Nodes that are hidden for good are left out altogether, others come and go.
+    std::vector<bool> off(node_count, false), switched(node_count, false);
+    for (std::size_t i = 0; i < node_count; ++i) {
+        const Json* shown = extension(nodes[i], "KHR_node_visibility").find("visible");
+        if (shown && shown->type != Json::Type::Bool) fail("KHR_node_visibility: visible must be true or false");
+        off[i] = shown && !shown->boolean;
+    }
+    for (const GltfTrack& t : data->visibility) {
+        off[t.node] = false;
+        switched[t.node] = true;
+    }
+    const std::vector<bool> hidden = below(off), blinks = below(switched);
+    const std::vector<bool> seen_first = visible_nodes(*data, 0.0f);
+    const auto place = [&](scene::Handle<scene::Instance> instance, std::size_t node) {
+        if (!blinks[node]) return;
+        data->blinking.push_back({instance, static_cast<std::uint32_t>(node)});
+        builder.delta.set_visible(instance, seen_first[node]);
+    };
 
     // The nodes of the default scene, or all if the file has no scenes.
     std::vector<std::size_t> visible;
@@ -1260,7 +1433,8 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
             if (sun) return warn_once(data->warnings, "only the first directional light becomes the sun, the others are left out");
             sun = true;
             data->sun = sun_light(strength, world[n]);
-            if (animated[n]) data->sun_node = static_cast<std::uint32_t>(n);
+            if (animated[n] || blinks[n]) data->sun_node = static_cast<std::uint32_t>(n);
+            data->sun.enabled = seen_first[n];
             initial.set_sun(data->sun);
             return;
         }
@@ -1270,11 +1444,12 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
         if (lamp.spot) initial.set_spot(emitter, *lamp.spot);
         const auto instance = builder.instance(mesh, emitter, unscaled(world[n]));
         if (animated[n]) data->moving.push_back({instance, static_cast<std::uint32_t>(n), emitter, {}, true});
+        place(instance, n);
     };
 
     for (const std::size_t n : visible) {
         const Json& node = nodes[n];
-        if (const auto l = reference(extension(node, "KHR_lights_punctual"), "light", light_list.size())) add_light(light_list[*l], n);
+        if (const auto l = reference(extension(node, "KHR_lights_punctual"), "light", light_list.size()); l && !hidden[n]) add_light(light_list[*l], n);
         if (const auto c = reference(node, "camera", cameras.size()); c && !own_camera && !data->camera_node) {
             const Json* perspective = cameras[*c].find("perspective");
             if (!perspective) {
@@ -1288,9 +1463,15 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
             }
         }
         const auto m = reference(node, "mesh", meshes.size());
-        if (!m) continue;
+        if (!m || hidden[n]) continue;
         const auto s = reference(node, "skin", skins.size());
         const auto& primitives = meshes[*m].list("primitives");
+        // The weights of the node win over those of the mesh, and the animation over both.
+        std::vector<float> weights;
+        for (const Json* owner : {&node, &meshes[*m]})
+            if (weights.empty() && owner->find("weights")) weights = floats(*owner, "weights", owner->list("weights").size(), {});
+        const auto weight_track = std::find_if(data->weights.begin(), data->weights.end(), [&](const GltfTrack& t) { return t.node == n; });
+        const bool morphs = weight_track != data->weights.end();
         for (std::size_t p = 0; p < primitives.size(); ++p) {
             const auto used = reference(primitives[p], "material", material_list.size());
             Primitive primitive =
@@ -1301,8 +1482,21 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 warn_once(data->warnings, "TANGENT is not read, normal maps follow the texture coordinates");
             if (used && material_values[*used].values.transmission > 0.0f && !closed(primitive.mesh))
                 warn_once(data->warnings, "a mesh of glass is open: light that enters it never leaves, give it a thickness");
-            if (meshes[*m].find("weights") || primitives[p].find("targets"))
-                data->warnings.push_back("morph targets are not supported, their base shape is drawn");
+            // A shape of its own belongs to this node and cannot be shared with others that draw the mesh.
+            std::optional<GltfMorph> morph;
+            const std::size_t target_count = primitives[p].list("targets").size();
+            const bool shaped = target_count > 0 && (morphs || std::any_of(weights.begin(), weights.end(), [](float w) { return w != 0.0f; }));
+            // As they are in the file, before anything moves them.
+            const std::vector<Vec3> rest_positions = shaped ? primitive.mesh.positions : std::vector<Vec3>{},
+                                    rest_normals = shaped ? primitive.mesh.normals : std::vector<Vec3>{};
+            if (shaped) {
+                morph = {load_targets(doc, primitives[p], primitive.mesh.positions.size(), data->warnings),
+                         static_cast<std::size_t>(weight_track - data->weights.begin())};
+                const std::vector<float> now = morphs ? anim::evaluate_track(weight_track->track, 0.0f, 0.0f) : weights;
+                if (now.size() != target_count) fail("a mesh needs one weight per morph target");
+                anim::apply_morph(morph->targets, now, primitive.mesh.positions, primitive.mesh.normals);
+                if (!morphs) morph.reset();
+            }
             const scene::Handle<scene::MaterialDesc> material_handle = material(used);
             const bool skinned = s && !primitive.joints.empty();
             const scene::Handle<scene::Instance> instance = session.reserve_instance();
@@ -1313,17 +1507,19 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 item.skin = load_skin(doc, skins[*s], node_count);
                 item.mesh = {std::move(primitive.mesh.positions), std::move(primitive.mesh.normals),
                              std::move(primitive.joints), std::move(primitive.weights)};
+                if (morph) item.mesh.rest_positions = rest_positions, item.mesh.rest_normals = rest_normals;
+                item.morph = std::move(morph);
                 anim::validate(item.mesh, item.skin, skeleton);
                 const auto any_joint = [&](const std::vector<bool>& which) {
                     return std::any_of(item.skin.joints.begin(), item.skin.joints.end(),
                                        [&](std::uint32_t j) { return which[j]; });
                 };
-                item.animated = any_joint(animated);
+                item.animated = item.morph || any_joint(animated);
                 if (any_joint(may_turn)) {
                     item.indices = primitive.mesh.indices;
                     item.uvs = primitive.mesh.uvs;
                 }
-                anim::SkinnedPoints points = anim::skin_points(item.mesh, item.skin, skeleton, world);
+                anim::SkinnedPoints points = deformed_points(*data, item, 0.0f, world);
                 bound(points.positions, transform);
                 item.handle = handle = session.reserve_mesh();
                 initial.set_mesh(handle, {std::move(points.positions), std::move(points.normals),
@@ -1334,17 +1530,25 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 transform = world[n];
                 bound(primitive.mesh.positions, transform);
                 // Mirrored, a mesh keeps its front, and with it its light, outside if the winding is turned.
+                std::map<bool, scene::Handle<scene::Mesh>> own;  // those of `shared`, for a shape of its own
                 const auto side = [&](bool mirrored) {
-                    const auto [it, inserted] = shared.try_emplace({*m, p, mirrored});
+                    const auto [it, inserted] = [&] {
+                        if (!shaped) {
+                            const auto [found, made] = shared.try_emplace({*m, p, mirrored});
+                            return std::pair{&found->second, made};
+                        }
+                        const auto [found, made] = own.try_emplace(mirrored);
+                        return std::pair{&found->second, made};
+                    }();
                     if (inserted) {
                         scene::Mesh mesh = primitive.mesh;
                         if (mirrored)
                             for (std::size_t i = 0; i < mesh.indices.size(); i += 3)
                                 std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
-                        it->second = session.reserve_mesh();
-                        initial.set_mesh(it->second, std::move(mesh));
+                        *it = session.reserve_mesh();
+                        initial.set_mesh(*it, std::move(mesh));
                     }
-                    return it->second;
+                    return *it;
                 };
                 handle = side(mirrors(transform));
                 if (animated[n]) {
@@ -1352,8 +1556,14 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                     if (may_turn[n]) item.sides = {side(false), side(true)};
                     data->moving.push_back(item);
                 }
+                if (morph) {
+                    GltfMorphed item{{}, rest_positions, rest_normals, std::move(*morph)};
+                    for (const auto& [mirrored, mesh] : own) item.handles.push_back(mesh);
+                    data->morphed.push_back(std::move(item));
+                }
             }
             initial.set_instance(instance, {handle, material_handle, scene::still(transform), true});
+            place(instance, n);
             for (const Json* named : {&node, &meshes[*m]})
                 if (const Json* name = named->find("name"); name && !name->string.empty())
                     data->names.push_back({instance.index, name->string});
@@ -1394,6 +1604,8 @@ hal::MemoryDemand memory_demand(const GltfScene& gltf) {
         demand.deforming_meshes.push_back(s.handle.index);
         if (!s.indices.empty()) demand.turning_meshes.push_back(s.handle.index);
     }
+    for (const GltfMorphed& m : gltf.data->morphed)
+        for (const auto handle : m.handles) demand.deforming_meshes.push_back(handle.index);
     return demand;
 }
 
@@ -1401,7 +1613,7 @@ GltfScene load_gltf(const std::string& path) {
     scene::Builder builder;
     const GltfPart part = add_gltf(builder, path, false);
     builder.program.session.commit(builder.delta);
-    light_if_dark(builder.program.session, part.data->warnings);
+    if (!part.data->sun_node) light_if_dark(builder.program.session, part.data->warnings);  // else it may be off just now
     builder.program.evaluate = gltf_animation(part.data);
     return {std::move(builder.program), part.data};
 }

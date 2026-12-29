@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace sora::anim {
 
@@ -14,40 +15,44 @@ Quat scaled(Quat q, float s) { return {q.x * s, q.y * s, q.z * s, q.w * s}; }
 Quat added(Quat a, Quat b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
 
 std::size_t components(Path path) { return path == Path::Rotation ? 4 : 3; }
-std::size_t values_per_key(const AnimationChannel& c) {
-    return components(c.path) * (c.interpolation == Interpolation::CubicSpline ? 3 : 1);
-}
 
-// The value of `c` at `time`, the first 3 or 4 elements of the result.
-std::array<float, 4> sample(const AnimationChannel& c, float time) {
-    const std::size_t n = components(c.path), stride = values_per_key(c);
+// The value of `c`, a channel or a track with `n` numbers per key, at `time`.
+template <class Keys>
+void sample(const Keys& c, std::size_t n, bool rotation, float time, float* r) {
     const bool cubic = c.interpolation == Interpolation::CubicSpline;
+    const std::size_t stride = cubic ? 3 * n : n;
     // Element `part` of key `k`: 0 in-tangent, 1 value, 2 out-tangent. Without tangents only the value.
     const auto at = [&](std::size_t k, std::size_t part) { return &c.values[k * stride + (cubic ? part * n : 0)]; };
-    const auto value = [&](std::size_t k) {
-        std::array<float, 4> v{};
-        std::copy_n(at(k, 1), n, v.begin());
-        return v;
-    };
+    const auto value = [&](std::size_t k) { std::copy_n(at(k, 1), n, r); };
     const auto next = std::upper_bound(c.times.begin(), c.times.end(), time);
     if (next == c.times.begin()) return value(0);
     if (next == c.times.end()) return value(c.times.size() - 1);
     const auto k1 = static_cast<std::size_t>(next - c.times.begin()), k0 = k1 - 1;
     if (c.interpolation == Interpolation::Step) return value(k0);
     const float span = c.times[k1] - c.times[k0], u = (time - c.times[k0]) / span;
-    std::array<float, 4> a = value(k0), b = value(k1), r{};
+    const float *a = at(k0, 1), *b = at(k1, 1);
     if (cubic) {  // Hermite spline, glTF 2.0 appendix C
         const float u2 = u * u, u3 = u2 * u;
         for (std::size_t i = 0; i < n; ++i)
             r[i] = (2 * u3 - 3 * u2 + 1) * a[i] + span * (u3 - 2 * u2 + u) * at(k0, 2)[i] +
                    (-2 * u3 + 3 * u2) * b[i] + span * (u3 - u2) * at(k1, 0)[i];
-    } else if (c.path == Path::Rotation) {
+    } else if (rotation) {
         const Quat q = slerp({a[0], a[1], a[2], a[3]}, {b[0], b[1], b[2], b[3]}, u);
-        r = {q.x, q.y, q.z, q.w};
+        r[0] = q.x, r[1] = q.y, r[2] = q.z, r[3] = q.w;
     } else {
         for (std::size_t i = 0; i < n; ++i) r[i] = a[i] + (b[i] - a[i]) * u;
     }
-    return r;
+}
+
+template <class Keys>
+void validate_keys(const Keys& c, std::size_t n) {
+    if (c.times.empty() || c.values.size() != c.times.size() * n * (c.interpolation == Interpolation::CubicSpline ? 3 : 1))
+        throw std::invalid_argument("animation: times and values do not match");
+    for (std::size_t k = 0; k < c.times.size(); ++k)
+        if (!std::isfinite(c.times[k]) || (k > 0 && !(c.times[k] > c.times[k - 1])))
+            throw std::invalid_argument("animation: times must ascend");
+    if (!std::all_of(c.values.begin(), c.values.end(), [](float v) { return std::isfinite(v); }))
+        throw std::invalid_argument("animation: non-finite value");
 }
 
 }  // namespace
@@ -100,14 +105,39 @@ void validate(const Skeleton& skeleton) {
     }
     for (const AnimationChannel& c : skeleton.channels) {
         if (c.joint >= count) throw std::invalid_argument("animation: joint index out of range");
-        if (c.times.empty() || c.values.size() != c.times.size() * values_per_key(c))
-            throw std::invalid_argument("animation: times and values do not match");
-        for (std::size_t k = 0; k < c.times.size(); ++k)
-            if (!std::isfinite(c.times[k]) || (k > 0 && !(c.times[k] > c.times[k - 1])))
-                throw std::invalid_argument("animation: times must ascend");
-        if (!std::all_of(c.values.begin(), c.values.end(), [](float v) { return std::isfinite(v); }))
-            throw std::invalid_argument("animation: non-finite value");
+        validate_keys(c, components(c.path));
     }
+}
+
+void validate(const Track& track) {
+    if (track.width == 0) throw std::invalid_argument("animation: a track without values");
+    validate_keys(track, track.width);
+}
+
+std::vector<float> evaluate_track(const Track& track, float time_sec, float step_sec) {
+    std::vector<float> r(track.width);
+    sample(track, track.width, false, track.interpolation == Interpolation::Step ? step_sec : time_sec, r.data());
+    return r;
+}
+
+void apply_morph(const std::vector<MorphTarget>& targets, const std::vector<float>& weights,
+                 std::vector<Vec3>& positions, std::vector<Vec3>& normals) {
+    const std::vector<Vec3> rest = normals;
+    const auto each = [&](auto&& change) {
+        for (std::size_t t = 0; t < targets.size(); ++t)
+            if (weights[t] != 0.0f)
+                for (const MorphDelta& d : targets[t]) change(d, weights[t]);
+    };
+    each([&](const MorphDelta& d, float w) {
+        positions[d.vertex] = positions[d.vertex] + d.position * w;
+        if (!normals.empty()) normals[d.vertex] = normals[d.vertex] + d.normal * w;
+    });
+    if (normals.empty()) return;
+    each([&](const MorphDelta& d, float) {
+        Vec3& n = normals[d.vertex];
+        const float length2 = dot(n, n);
+        n = length2 > 1e-12f && std::isfinite(length2) ? n / std::sqrt(length2) : rest[d.vertex];
+    });
 }
 
 std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec) {
@@ -119,7 +149,8 @@ std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec, floa
     std::vector<Trs> local(count);
     for (std::size_t i = 0; i < count; ++i) local[i] = skeleton.joints[i].rest;
     for (const AnimationChannel& c : skeleton.channels) {
-        const std::array<float, 4> v = sample(c, c.interpolation == Interpolation::Step ? step_sec : time_sec);
+        float v[4];
+        sample(c, components(c.path), c.path == Path::Rotation, c.interpolation == Interpolation::Step ? step_sec : time_sec, v);
         Trs& trs = local[c.joint];
         if (c.path == Path::Translation) trs.translation = vec3(v[0], v[1], v[2]);
         else if (c.path == Path::Scale) trs.scale = vec3(v[0], v[1], v[2]);
@@ -170,14 +201,19 @@ std::vector<std::uint32_t> front_faces(std::vector<std::uint32_t> indices, const
 
 SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton,
                           const std::vector<Affine>& world) {
+    return skin_points(mesh, skin, skeleton, world, mesh.rest_positions, mesh.rest_normals);
+}
+
+SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton,
+                          const std::vector<Affine>& world, std::vector<Vec3> positions, std::vector<Vec3> normals) {
     std::vector<Affine> palette(skin.joints.size());
     for (std::size_t i = 0; i < palette.size(); ++i) {
         const std::uint32_t node = skin.joints[i];
         palette[i] = world[node] * (skin.inverse_bind_matrices.empty() ? skeleton.joints[node].inverse_bind_matrix
                                                                        : skin.inverse_bind_matrices[i]);
     }
-    SkinnedPoints out{mesh.rest_positions, mesh.rest_normals,
-                      std::vector<std::uint8_t>(mesh.rest_positions.size(), std::uint8_t{0})};
+    const std::size_t count = positions.size();
+    SkinnedPoints out{std::move(positions), std::move(normals), std::vector<std::uint8_t>(count, std::uint8_t{0})};
     for (std::size_t v = 0; v < out.positions.size(); ++v) {
         Affine m{vec3(0.0f), vec3(0.0f), vec3(0.0f), vec3(0.0f)};
         float total = 0;
@@ -191,11 +227,11 @@ SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton
         if (total <= 0) continue;
         const float scale = 1.0f / total;
         m = {m.c0 * scale, m.c1 * scale, m.c2 * scale, m.t * scale};
-        out.positions[v] = transform_point(m, mesh.rest_positions[v]);
+        out.positions[v] = transform_point(m, out.positions[v]);
         out.mirrored[v] = dot(m.c0, cross(m.c1, m.c2)) < 0;
         if (out.normals.empty()) continue;
         // The cofactor matrix flips with a mirroring transform; the normal must not.
-        const Vec3 n = transform_normal(m, mesh.rest_normals[v]) * (out.mirrored[v] ? -1.0f : 1.0f);
+        const Vec3 n = transform_normal(m, out.normals[v]) * (out.mirrored[v] ? -1.0f : 1.0f);
         const float length2 = dot(n, n);
         if (length2 > 0 && std::isfinite(length2)) out.normals[v] = n / std::sqrt(length2);
     }

@@ -99,7 +99,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --shutter-angle <deg>        motion blur: the shutter is open for this part of a frame, 0 (default) to
                                360; film has 180. Needs --mode pt. Blurs the moves of the camera from
                                frame to frame and the animation of a glTF file
-  --shutter-steps <n>          poses of skinned meshes while the shutter is open, 1 to 64, default: 8
+  --shutter-steps <n>          poses of skinned and morphed meshes while the shutter is open, 1 to 64, default: 8
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
   --f-stop <n>                 the same as an f-number, scene units in metres
@@ -757,7 +757,7 @@ int run(Options o, Report& report) {
         const sora::scene::Camera& own = program.session.current().state->camera;
         const auto angle = shot.shutter_angle ? shot.shutter_angle : o.shutter_angle;
         const bool open = angle ? *angle > 0.0f : own.shutter_close > own.shutter_open;
-        const bool moves = own.end || (gltf ? !gltf->data->skeleton.channels.empty() : o.frame || o.range) || handheld > 0.0f;
+        const bool moves = own.end || (gltf ? gltf->data->animated() : o.frame || o.range) || handheld > 0.0f;
         return sora::hal::dropped_features(o.config, state, base, open && moves);
     };
     preflight.dropped = dropped_now();
@@ -845,8 +845,7 @@ int run(Options o, Report& report) {
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = setup_ms + ms_since(upload_start);  // charged to the first frame only
 
-    const bool deforms = gltf && std::any_of(gltf->data->skinned.begin(), gltf->data->skinned.end(),
-                                             [](const sora::io::GltfSkinned& s) { return s.animated; });
+    const bool deforms = gltf && gltf->data->deforms();
     const auto sequence_start = Clock::now();
     sora::io::FrameWriter writer;
     std::optional<sora::scene::TemporalQa> temporal;

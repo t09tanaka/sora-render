@@ -1,6 +1,6 @@
 // glTF 2.0 (.glb and .gltf) input without third-party code: triangle meshes, PBR materials with their textures (on
-// macOS), the node hierarchy, skins, one animation, one perspective camera and punctual lights, of which one directional
-// light becomes the sun and the others small lamps. Occlusion maps and morph targets are not read.
+// macOS), the node hierarchy, skins, morph targets, the visibility of nodes, one animation, one perspective camera and
+// punctual lights, of which one directional light becomes the sun and the others small lamps. Occlusion maps are not read.
 #pragma once
 
 #include <array>
@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/review.hpp"
@@ -19,6 +20,19 @@
 
 namespace sora::io {
 
+// The keys of the weights or of the visibility of a node.
+struct GltfTrack {
+    std::uint32_t node = 0;
+    anim::Track track;
+};
+
+// The morph targets of a primitive as one node draws it. Only what an animation moves has any; other weights are part of
+// the mesh from the start.
+struct GltfMorph {
+    std::vector<anim::MorphTarget> targets;
+    std::size_t track = 0;  // of its weights in GltfData::weights
+};
+
 struct GltfSkinned {
     scene::Handle<scene::Mesh> handle;
     anim::SkinMesh mesh;
@@ -27,6 +41,13 @@ struct GltfSkinned {
     // The triangles as they are in the file, if the animation may turn some of them inside out; else empty.
     std::vector<std::uint32_t> indices;
     std::vector<Vec2> uvs;  // likewise
+    std::optional<GltfMorph> morph;  // comes before the joints
+};
+
+struct GltfMorphed {
+    std::vector<scene::Handle<scene::Mesh>> handles;  // the mesh, or both of GltfNodeInstance::sides
+    std::vector<Vec3> positions, normals;             // at rest
+    GltfMorph morph;
 };
 
 struct GltfNodeInstance {
@@ -42,28 +63,35 @@ struct GltfNodeInstance {
 struct GltfData {
     anim::Skeleton skeleton;
     std::vector<GltfSkinned> skinned;
+    std::vector<GltfMorphed> morphed;  // without joints
+    std::vector<GltfTrack> weights;
+    std::vector<GltfTrack> visibility;  // steps between zero and one; hides everything below the node as well
+    std::vector<std::pair<scene::Handle<scene::Instance>, std::uint32_t>> blinking;  // instances below such nodes, and theirs
     std::vector<GltfNodeInstance> moving;  // rigid instances below an animated node
     std::optional<std::uint32_t> camera_node;
     bool camera_animated = false;
     scene::Camera camera;  // at t = 0; framed around the geometry if the file has none
     scene::SunDesc sun;                     // the directional light, if there is one
-    std::optional<std::uint32_t> sun_node;  // that turns it; empty if nothing does
+    std::optional<std::uint32_t> sun_node;  // that turns or switches it; empty if nothing does
     std::vector<std::string> warnings;  // what was left out or filled in
     std::vector<scene::InstanceName> names;  // of the node and of the mesh of what the file draws
+
+    bool animated() const { return !skeleton.channels.empty() || !weights.empty() || !visibility.empty(); }
+    bool deforms() const;  // do the points of any mesh move?
 };
 
 inline constexpr std::uint32_t kMaxShutterSteps = 64;
 inline constexpr float kMaxTurnDeg = 5.0f;
 
 struct GltfScene {
-    // Committed at t = 0. evaluate(t) yields set_points, set_transform and set_camera for whatever moves, and
-    // set_mesh or set_instance for what the animation may turn inside out.
+    // Committed at t = 0. evaluate(t) yields set_points, set_transform, set_visible and set_camera for
+    // whatever changes, and set_mesh or set_instance for what the animation may turn inside out.
     scene::Program program;
     std::shared_ptr<const GltfData> data;
 
     scene::Camera camera_at(float time_sec) const;
     // Like evaluate(), for a shutter that is open from `open_sec` to `close_sec`: rigid parts move from one pose to the
-    // other, skinned points stand still at the time in the middle. Equal times are evaluate() at that time.
+    // other, skinned and morphed points stand still at the time in the middle. Equal times are evaluate() at that time.
     // The camera is camera_between(). What jumps at a key (STEP) stands still where it is in the middle, so an interval
     // must not reach across such a key if both sides of it are to be seen: see shutter_cuts().
     scene::SceneDelta evaluate_between(float open_sec, float close_sec) const;
@@ -71,7 +99,7 @@ struct GltfScene {
     scene::Camera camera_between(float open_sec, float close_sec) const;
     // Where to cut that interval, for render_in_steps(): ascending shares of it, from 0 to 1. There is a cut at every
     // key at which something jumps. In between nothing turns by more than kMaxTurnDeg within a part, however unevenly it
-    // turns, and skinned points that move have at least `skin_steps` parts in all. A matrix that is interpolated over a
+    // turns, and skinned or morphed points that move have at least `skin_steps` parts in all. A matrix that is interpolated over a
     // larger angle visibly shrinks things on the way. Never more than kMaxShutterSteps parts, whatever that takes.
     std::vector<float> shutter_cuts(float open_sec, float close_sec, std::uint32_t skin_steps) const;
     // The number of parts of equal length that keep the same limits, jumps aside. With uneven motion that is more.

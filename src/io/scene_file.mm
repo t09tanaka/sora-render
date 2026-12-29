@@ -74,7 +74,7 @@ public:
                 file.warnings.push_back("the material \"" + name + "\" changes nothing: no instance has it, and the glTF file "
                                         "draws nothing with a material of that name");
         // Whoever says how the scene is lit gets no other light.
-        if (!lit) light_if_dark(file.scene.program.session, file.warnings);
+        if (!lit && !gltf_.data->sun_node) light_if_dark(file.scene.program.session, file.warnings);
         return file;
     }
 

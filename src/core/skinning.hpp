@@ -1,4 +1,4 @@
-// Skeletal animation: a node hierarchy, keyframe channels and linear blend skinning on the CPU.
+// Skeletal animation: a node hierarchy, keyframe channels, morph targets and linear blend skinning on the CPU.
 // The results are plain position and normal arrays, ready for SceneDelta::set_points().
 #pragma once
 
@@ -46,6 +46,16 @@ struct AnimationChannel {
     std::vector<float> values;
 };
 
+// The keys of anything else that changes over time, as so many numbers per key.
+struct Track {
+    Interpolation interpolation = Interpolation::Linear;
+    std::size_t width = 1;
+    std::vector<float> times, values;  // as in AnimationChannel
+};
+void validate(const Track& track);
+// Step tracks show what they hold at `step_sec`, as in evaluate_pose().
+std::vector<float> evaluate_track(const Track& track, float time_sec, float step_sec);
+
 struct Skeleton {
     std::vector<Joint> joints;
     std::vector<AnimationChannel> channels;
@@ -58,6 +68,17 @@ std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec);
 // The same, but Step channels show what they hold at `step_sec`. They jump instead of moving, so both ends of a motion
 // have to agree about them.
 std::vector<Affine> evaluate_pose(const Skeleton& skeleton, float time_sec, float step_sec);
+
+// What a morph target does to one vertex at a weight of one. Targets move few vertices each, so they list only those.
+struct MorphDelta {
+    std::uint32_t vertex = 0;
+    Vec3 position{0, 0, 0}, normal{0, 0, 0};
+};
+using MorphTarget = std::vector<MorphDelta>;
+// Moves points by the weighted sum of the targets. There is a weight for every target, and every vertex exists. Normals
+// may be empty; the others keep unit length, and one that the targets cancel out stays as it is.
+void apply_morph(const std::vector<MorphTarget>& targets, const std::vector<float>& weights,
+                 std::vector<Vec3>& positions, std::vector<Vec3>& normals);
 
 struct SkinMesh {
     std::vector<Vec3> rest_positions;
@@ -86,6 +107,9 @@ void validate(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton);
 // Linear blend skinning with the world matrices of evaluate_pose(). Vertices without weight stay at rest.
 SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton,
                           const std::vector<Affine>& world);
+// The same for points that something has moved out of their rest position already.
+SkinnedPoints skin_points(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton,
+                          const std::vector<Affine>& world, std::vector<Vec3> positions, std::vector<Vec3> normals);
 // evaluate_pose() and skin_points() in one step, for a single mesh.
 SkinnedPoints evaluate_skin(const SkinMesh& mesh, const Skin& skin, const Skeleton& skeleton, float time_sec);
 
