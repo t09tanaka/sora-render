@@ -13,7 +13,8 @@ code only with --min-speedup.
 
 A run with fewer samples than the baseline gets --texture-filter-spp with those of the baseline: textures are blurred
 the less the more samples there are, so it would otherwise be scored on another image than the baseline was.
-Options of --cli-args that begin with --texture-filter win over that.
+Options of --cli-args that begin with --texture-filter win over that: a build that does not know the option yet needs
+--cli-args='--texture-filter on'.
 
 Exit codes: 0 pass, 1 quality (or speed) gate failed, 2 the gate could not run or could not judge.
 Everything is written under bench/pt_gate/<scene>/ (not tracked). Needs numpy.
