@@ -39,10 +39,12 @@ private:
     void encode_optics(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config,
                        const PresentParams& display, const CameraBasis& camera);
 
+    id<MTLComputePipelineState> displaying(NSString* kernel, bool standard);  // with or without kFilmStandard
+
     MetalContext& context_;
-    id<MTLComputePipelineState> pipeline_;
+    id<MTLComputePipelineState> present_[2];  // [standard]
     id<MTLLibrary> library_;
-    id<MTLComputePipelineState> extract_, down_, up_, develop_;  // of the optics, compiled when first needed
+    id<MTLComputePipelineState> extract_, down_, up_, develop_[2];  // of the optics, compiled when first needed
     id<MTLBuffer> glow_;
     SharedBuffers linear_buffers_, rgba_buffers_;
     std::shared_ptr<SharedBuffers::Buffer> linear_, rgba_;  // of the image being made

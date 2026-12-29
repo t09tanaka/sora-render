@@ -149,10 +149,14 @@ SORA_HD Vec3 tonemap_standard(Vec3 c, float exposure_scale) {
     return vec3(srgb_encode(c.x * exposure_scale), srgb_encode(c.y * exposure_scale), srgb_encode(c.z * exposure_scale));
 }
 
-// Scene-linear light to the display-encoded picture: AgX, plain sRGB, or the film if one is asked for.
-SORA_HD Vec3 display_transform(u32 film, Vec3 c, float exposure_scale) {
-    if (film == kFilmStandard) return tonemap_standard(c, exposure_scale);
+// AgX, or the film if one is asked for.
+SORA_HD Vec3 photographic_transform(u32 film, Vec3 c, float exposure_scale) {
     return film == kFilmOff ? tonemap_agx(c, exposure_scale) : film_develop(film, c, exposure_scale);
+}
+
+// Scene-linear light to the display-encoded picture.
+SORA_HD Vec3 display_transform(u32 film, Vec3 c, float exposure_scale) {
+    return film == kFilmStandard ? tonemap_standard(c, exposure_scale) : photographic_transform(film, c, exposure_scale);
 }
 
 SORA_HD u32 quantize_unorm8(float x) { return (u32)(f_clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); }

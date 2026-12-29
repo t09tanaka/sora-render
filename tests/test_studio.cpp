@@ -121,6 +121,17 @@ void standard_tone_map() {
         config.look.film = kFilmOff;
         CHECK(render(backend, snapshot, config).rgba8[0] < 240);
     }
+
+    // One backend goes from one to the other and back, with and without the optics, which have a kernel of their own.
+    auto metal = hal::make_backend("metal");
+    for (const float vignette : {0.0f, 0.4f, 0.0f}) {
+        config.look.vignette = vignette;
+        for (const std::uint32_t film : {kFilmStandard, kFilmOff, kFilmStandard}) {
+            config.look.film = film;
+            const auto ours = render(*metal, snapshot, config).rgba8, theirs = render("cpu", snapshot, config).rgba8;
+            for (std::size_t i = 0; i < theirs.size(); ++i) CHECK(std::abs(int{ours[i]} - int{theirs[i]}) <= 1);
+        }
+    }
 }
 
 // Above a floor hangs a lamp, in front of a wall and in the middle of the picture.
