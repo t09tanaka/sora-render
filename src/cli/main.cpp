@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,7 +46,7 @@ constexpr auto kDefaultBackend = "cuda";
 constexpr auto kDefaultBackend = "cpu";
 #endif
 
-constexpr double kGltfFps = 24.0;
+constexpr double kFps = 24.0;  // unless --fps or the shot file says otherwise
 
 constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file <file.json> | --gltf <file>) [options]
        sora-cli --batch <jobs.json> [--strict] [--check-temporal] [--freeze-frames n] [--cache-mib n]
@@ -53,7 +54,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --scene <furnace|cornell|multilight|moving_shadow|cinema_rain>
   --scene-file <file.json>     a scene of your own instead, see docs/SCENE_FILE.md; may contain a glTF file
   --gltf <file.glb|file.gltf>  scene, camera and animation of a glTF 2.0 file; frame k shows the
-                               time k / 24 s
+                               time k / fps
   --backend <metal|cuda|cpu>   default: metal on macOS, cuda when built on Linux, otherwise cpu
   --mode <pt|fast>             pt: unbiased path tracing, the default. fast: light samples reused
                                across frames and pixels, adaptive sampling and a denoiser; meant
@@ -66,7 +67,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --spp <n>                    samples per pixel, default: 16, or 1 with --mode fast, which takes
                                at most 1024
   --max-bounces <n>            scattering events per path, default: 8
-  --out <file.png|file.qoi>    tone-mapped image (AgX unless --tone-map film); QOI is lossless too and much faster to write
+  --out <file.png|file.qoi>    tone-mapped image (AgX unless --tone-map says otherwise); QOI is lossless too and much faster to write
   --out-qoi <file>             the same image as QOI, whatever the file is called
   --out-hdr <file.bin>         linear float32 RGB, raw, row 0 at the top
   --out-exr <file.exr>         linear RGB as OpenEXR, 16-bit half, uncompressed
@@ -74,7 +75,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                the first surface, the normal in world space; default: off
   --out-albedo <file>          pt mode: those images on their own, raw float32 as --out-hdr, or EXR
   --out-normal <file>          (in R, G, B) if the name ends in .exr
-  --tone-map <agx|film>        display transform of --out and --out-qoi, default: agx
+  --tone-map <agx|film|standard>  display transform of --out and --out-qoi, default: agx. standard is plain
+                               sRGB, cut off at 1: for drawings and pastels, whose colours it keeps
   --film-stock <name>          with --tone-map film: neutral (default), vision_500t, vision_250d,
                                bleach_bypass, or log (ARRI LogC for a print LUT). Uncalibrated
                                presets, not measurements of real film
@@ -97,7 +99,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --shutter-angle <deg>        motion blur: the shutter is open for this part of a frame, 0 (default) to
                                360; film has 180. Needs --mode pt. Blurs the moves of the camera from
                                frame to frame and the animation of a glTF file
-  --shutter-steps <n>          poses of skinned meshes while the shutter is open, 1 to 64, default: 8
+  --shutter-steps <n>          poses of skinned and morphed meshes while the shutter is open, 1 to 64, default: 8
   --aperture <radius>          thin lens of this radius in scene units, 0 (default) for a pinhole;
                                needs --mode pt
   --f-stop <n>                 the same as an f-number, scene units in metres
@@ -110,6 +112,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --frame <k>                  frame k of the camera track (uses seed + k)
   --frames <n>                 frames 0..n-1 of the track in one process; output names get _0000
   --frame-range <start>:<n>    n frames from `start` on, numbered likewise: part of a long sequence
+  --fps <rate>                 frames per second of a glTF animation, of the shutter and of --handheld, 1 to
+                               1000, default: 24; the camera track goes on by frames
   --warmup <n>                 fast mode: renders up to n frames before the first one, but does not
                                write them; a part of a sequence needs them to begin with a history
   --check-temporal             with --frames or --frame-range: flashes, frozen runs and broken frames, looked for
@@ -149,7 +153,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --safe <l,b,r,t>             safe area of --check-framing, 0,0 is the bottom left,
                                default: 0.05,0.05,0.95,0.95
   --min-fill <ratio>           share of the picture that the subject has to cover, default: 0.15
-  --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time,
+  --shot-json <file>           camera and lens, exposure_ev, spp, max_bounces, seed, time, fps,
                                shutter_angle, shutter_steps; wins over the flags
 )";
 
@@ -183,6 +187,7 @@ struct Options {
     std::string lens_profile;
     std::optional<float> anamorphic, catseye, distortion_k1, distortion_k2, breathing, handheld, shutter_angle;
     std::optional<std::uint32_t> shutter_steps;
+    std::optional<double> fps;
     sora::hal::RenderConfig config;
 };
 
@@ -245,6 +250,14 @@ float parse_number(std::string_view flag, const char* text) {
     return value;
 }
 
+double parse_fps(std::string_view flag, const char* text) {
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !sora::io::valid_fps(value))
+        throw UsageError{std::string(flag) + " expects a number from 1 to 1000, got '" + text + "'"};
+    return value;
+}
+
 std::array<float, 4> parse_safe(std::string_view flag, const std::string& text) {
     std::array<float, 4> v{};
     std::size_t start = 0;
@@ -267,10 +280,11 @@ bool parse_switch(std::string_view flag, std::string_view text) {
 // Display settings: the flags win over the scene file.
 void set_look(sora::hal::RenderConfig& config, const sora::io::LookSettings& flags, const sora::io::LookSettings& scene) {
     const std::string tone_map = flags.tone_map ? *flags.tone_map : scene.tone_map.value_or("agx");
-    if (tone_map != "agx" && tone_map != "film") throw UsageError{"--tone-map expects agx or film, got '" + tone_map + "'"};
-    if (tone_map == "agx") {
+    if (tone_map != "agx" && tone_map != "film" && tone_map != "standard")
+        throw UsageError{"--tone-map expects agx, film or standard, got '" + tone_map + "'"};
+    if (tone_map != "film") {
         if (flags.film_stock) throw UsageError{"--film-stock needs --tone-map film"};
-        config.look.film = sora::kFilmOff;
+        config.look.film = tone_map == "standard" ? sora::kFilmStandard : sora::kFilmOff;
     } else {
         const std::string name = flags.film_stock ? *flags.film_stock : scene.film_stock.value_or("neutral");
         const auto stock = sora::io::film_stock(name);
@@ -370,6 +384,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--distortion-k2") o.distortion_k2 = parse_number(flag, value);
         else if (flag == "--breathing") o.breathing = parse_number(flag, value);
         else if (flag == "--handheld") o.handheld = parse_number(flag, value);
+        else if (flag == "--fps") o.fps = parse_fps(flag, value);
         else if (flag == "--shutter-angle") o.shutter_angle = parse_non_negative(flag, value);
         else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
         else if (flag == "--manifold-nee") o.manifold_nee = parse_switch(flag, value);
@@ -641,13 +656,22 @@ int run(Options o, Report& report) {
         throw std::invalid_argument("shutter_steps must be from 1 to 64");
     sora::scene::Camera base = with_shot(program.session.current().state->camera);
 
+    const double fps = shot.fps.value_or(o.fps.value_or(kFps));
+    // The hand of the operator knows frames of 24 per second. `later` is in frames of this run.
+    const auto handheld_at = [handheld, fps](const sora::scene::Camera& camera, std::uint32_t k, float later) {
+        if (fps == kFps) return sora::scene::handheld_camera(camera, handheld, k, later);
+        const double frame = k * kFps / fps, whole = std::floor(frame);
+        return sora::scene::handheld_camera(camera, handheld, static_cast<std::uint32_t>(whole),
+                                            static_cast<float>(frame - whole + static_cast<double>(later) * kFps / fps));
+    };
+
     // The camera during frame k: from its pose at that frame to the one at the next.
-    const auto camera_in_frame = [&base, handheld](std::uint32_t k, bool tracked) {
+    const auto camera_in_frame = [&base, &handheld_at](std::uint32_t k, bool tracked) {
         const auto at = [&](std::uint32_t frame) {
             sora::scene::Camera camera = tracked ? sora::scene::track_camera(base, frame) : base;
             if (frame > k && !tracked && base.end)
                 camera.position = base.end->position, camera.target = base.end->target, camera.up = base.end->up;
-            return sora::scene::handheld_camera(camera, handheld, frame);
+            return handheld_at(camera, frame, 0.0f);
         };
         sora::scene::Camera camera = at(k);
         camera.end.reset();
@@ -655,8 +679,8 @@ int run(Options o, Report& report) {
         return camera;
     };
 
-    const auto time_of = [&](std::uint32_t k) { return shot.time.value_or(static_cast<float>(k / kGltfFps)); };
-    constexpr auto kFrameSeconds = static_cast<float>(1.0 / kGltfFps);
+    const auto time_of = [&](std::uint32_t k) { return shot.time.value_or(static_cast<float>(k / fps)); };
+    const auto frame_seconds = static_cast<float>(1.0 / fps);
     // A file knows where its camera is at any time, so it is asked for the very interval, not for whole frames.
     const auto file_camera = [&](std::uint32_t k, float open_sec, float close_sec) {
         const sora::scene::Camera own = gltf->camera_between(open_sec, close_sec);
@@ -664,7 +688,7 @@ int run(Options o, Report& report) {
             sora::scene::Camera c = own;
             c.end.reset();
             c.position = pose.position, c.target = pose.target, c.up = pose.up;
-            return sora::scene::handheld_camera(with_shot(c), handheld, k, (sec - time_of(k)) / kFrameSeconds);
+            return handheld_at(with_shot(c), k, (sec - time_of(k)) / frame_seconds);
         };
         sora::scene::Camera part = at(sora::scene::pose_of(own), open_sec);
         part.end = sora::scene::pose_of(at(own.end.value_or(sora::scene::pose_of(own)), close_sec));
@@ -716,13 +740,16 @@ int run(Options o, Report& report) {
     preflight.warnings = scene.warnings;
     // The first frame, on a copy: with all of its shutter interval, things move that stand still as the file is loaded.
     const auto first_state = [&](sora::scene::SceneSession& probe) -> const sora::scene::SceneState& {
-        const float opens = time_of(begin) + base.shutter_open * kFrameSeconds,
-                    closes = time_of(begin) + base.shutter_close * kFrameSeconds;
-        return *probe.commit(gltf ? gltf->evaluate_between(opens, closes) : delta).state;
+        const float opens = time_of(begin) + base.shutter_open * frame_seconds,
+                    closes = time_of(begin) + base.shutter_close * frame_seconds;
+        sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, closes) : delta;
+        if (gltf)  // what is not there yet counts as well
+            for (const auto& [instance, node] : gltf->data->blinking) posed.set_visible(instance, true);
+        return *probe.commit(posed).state;
     };
     // Puts a copy of the session into frame k as it is when the shutter opens, with the camera that sees it.
     const auto pose = [&](sora::scene::SceneSession& probe, std::uint32_t k) {
-        const float opens = time_of(k) + base.shutter_open * kFrameSeconds;
+        const float opens = time_of(k) + base.shutter_open * frame_seconds;
         sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, opens) : delta;
         posed.set_camera(scene.own_camera ? camera_in_frame(k, (o.frame || o.range) && !gltf) : file_camera(k, opens, opens));
         probe.commit(posed);
@@ -733,7 +760,7 @@ int run(Options o, Report& report) {
         const sora::scene::Camera& own = program.session.current().state->camera;
         const auto angle = shot.shutter_angle ? shot.shutter_angle : o.shutter_angle;
         const bool open = angle ? *angle > 0.0f : own.shutter_close > own.shutter_open;
-        const bool moves = own.end || (gltf ? !gltf->data->skeleton.channels.empty() : o.frame || o.range) || handheld > 0.0f;
+        const bool moves = own.end || (gltf ? gltf->data->animated() : o.frame || o.range) || handheld > 0.0f;
         return sora::hal::dropped_features(o.config, state, base, open && moves);
     };
     preflight.dropped = dropped_now();
@@ -821,8 +848,7 @@ int run(Options o, Report& report) {
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = setup_ms + ms_since(upload_start);  // charged to the first frame only
 
-    const bool deforms = gltf && std::any_of(gltf->data->skinned.begin(), gltf->data->skinned.end(),
-                                             [](const sora::io::GltfSkinned& s) { return s.animated; });
+    const bool deforms = gltf && gltf->data->deforms();
     const auto sequence_start = Clock::now();
     sora::io::FrameWriter writer;
     std::optional<sora::scene::TemporalQa> temporal;
@@ -841,7 +867,7 @@ int run(Options o, Report& report) {
         // for scenes in which nothing does, would only shake it.
         const sora::scene::Camera camera = camera_in_frame(k, tracked && !gltf);
         const auto seconds = [&](float share) {
-            return time + sora::f_lerp(base.shutter_open, base.shutter_close, share) * kFrameSeconds;
+            return time + sora::f_lerp(base.shutter_open, base.shutter_close, share) * frame_seconds;
         };
         const std::vector<float> cuts = gltf && base.shutter_close > base.shutter_open
                                             ? gltf->shutter_cuts(seconds(0.0f), seconds(1.0f), shutter_steps)

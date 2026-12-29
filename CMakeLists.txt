@@ -40,8 +40,8 @@ set(shared_headers  # dependency order
   include/sora/shared/layers.h
   include/sora/shared/volume.h
   include/sora/shared/wave_types.h
-  include/sora/shared/tonemap.h
   include/sora/shared/film.h
+  include/sora/shared/tonemap.h
   src/hal/metal/metal_types.h)
 
 # Shaders are compiled when the program starts, which needs no extra download. The system keeps the result, so
@@ -93,7 +93,7 @@ set(fast_sources ${shared_headers}
   src/hal/metal/fast_light.metal
   src/hal/metal/fast_filter.metal)
 embed_shader(fast kFastShader relaxed ${fast_sources})
-# The same with code for normal maps, the sun and spots.
+# The same with code for normal maps, the sun, spots and materials that the camera does not see.
 embed_shader(fast_studio kFastStudioShader relaxed src/hal/metal/fast_studio.metal ${fast_sources})
 
 endif()

@@ -60,7 +60,8 @@ python3 examples/make_workshop.py out/workshop
 
 # a glTF 2.0 file with its camera, textures and animation; Blender scenes become one with scripts/export_blender_to_sora.py
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
-# images on Blender's materials need the scene file that the exporter writes beside the .glb: --scene-file scene.scene.json
+# images on Blender's materials, lights, the world and the frame rate need the files that the exporter writes beside it
+./build/sora-cli --scene-file scene.scene.json --shot-json scene.sora_shot.json --frames 48 --out out/scene.png
 
 # shafts of sunlight in a dusty room
 ./build/sora-cli --scene-file examples/sun_shafts.json --spp 512 --out out/sun_shafts.png
@@ -78,7 +79,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 |---|---|
 | `--scene` | `furnace`, `cornell`, `multilight` (64 area lights), `moving_shadow` or `cinema_rain` |
 | `--scene-file` | a JSON scene of your own with OBJ meshes, images and a glTF file, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md) |
-| `--gltf` | a `.glb` or `.gltf` file; frame `k` shows the time k / 24 s |
+| `--gltf` | a `.glb` or `.gltf` file; frame `k` shows the time k / 24 s, or k / `--fps` |
 | `--backend` | `metal` (default on macOS), `cuda` (default where it is built) or `cpu` |
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
@@ -87,10 +88,10 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
 | `--max-bounces` | scattering events per path, default 8 |
-| `--out` | tone-mapped image (AgX unless `--tone-map film`), PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
+| `--out` | tone-mapped image (AgX unless `--tone-map` says otherwise), PNG or, if the name ends in `.qoi`, [QOI](https://qoiformat.org) |
 | `--out-qoi` | the same image as QOI under any name |
 | `--out-hdr` | linear float32 RGB, raw, row 0 at the top (`numpy.fromfile(p, "<f4").reshape(h, w, 3)`) |
-| `--tone-map <agx\|film>` | display transform, default `agx`; see [below](#film-and-cinema-lenses) |
+| `--tone-map <agx\|film\|standard>` | display transform, default `agx`; `standard` is plain sRGB, clipped at 1, for flat and pastel colours; for `film` see [below](#film-and-cinema-lenses) |
 | `--film-stock <name>` | with `--tone-map film`: `neutral` (default), `vision_500t`, `vision_250d`, `bleach_bypass`, `log` |
 | `--film-gamut <name>` | with `--film-stock log`: `rec709` (default) or `awg3`, the primaries of the picture that the LUT gets |
 | `--lut <file.cube>` | 3D LUT for the tone-mapped image, trilinear; default none |
@@ -108,6 +109,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--seed` | sampler seed, default 1 |
 | `--frame <k>` | frame `k` of the camera track, which goes back and forth without end; uses seed + k |
 | `--frames <n>` | frames 0 to n - 1; adds `_0000` and so on to file names |
+| `--fps <rate>` | frames per second of the animation, 1 to 1000, default 24; may be a fraction, such as 29.97 |
 | `--frame-range <start>:<n>` | the same for `n` frames from `start` on, see [below](#long-sequences-and-several-machines) |
 | `--warmup <n>` | `fast` mode: up to `n` frames before the first one are rendered, but not written |
 | `--check-temporal`, `--freeze-frames <n>` | look for flashes, frozen runs and broken frames while a sequence is rendered |
@@ -195,12 +197,12 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` rendered, but NaN / I
 inconsistent ray times were found, `4` refused by `--strict` before rendering.
 
 A shot file may contain any subset of these keys; unknown keys are errors. `camera` also takes `aperture` or
-`f_stop`, `focus_distance` and `aperture_blades`; next to it may stand `shutter_angle` and `shutter_steps`.
+`f_stop`, `focus_distance` and `aperture_blades`; next to it may stand `shutter_angle` and `shutter_steps`. `time` picks an instant in seconds instead of a frame.
 
 ```json
 {
   "camera": { "position": [0, 1, 3.85], "target": [0, 1, 0], "up": [0, 1, 0], "vfov_deg": 38 },
-  "exposure_ev": 0.5, "spp": 32, "max_bounces": 8, "seed": 1, "time": 0.0
+  "exposure_ev": 0.5, "spp": 32, "max_bounces": 8, "seed": 1, "fps": 30
 }
 ```
 

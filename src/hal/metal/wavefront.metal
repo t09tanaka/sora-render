@@ -19,6 +19,7 @@ constant bool kPanes = (kFeatures & kFeaturePanes) != 0;
 constant bool kSun = (kFeatures & kFeatureSun) != 0;
 constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
 constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
+constant bool kHidden = (kFeatures & kFeatureHidden) != 0;
 constant bool kMirrors = (kFeatures & kFeatureMirrors) != 0;  // see manifold.metal
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
@@ -75,14 +76,14 @@ static float surface_coverage(World world, device const GpuInstance& in, u32 pri
 // Closest hit farther away than `from`, or with `any` any hit, at shutter time t. A ray that finds a hole starts over
 // behind it. The closest hit is needed for that in any case, so that nothing in front of the hole is missed.
 static HitItem trace(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, bool any, u32 seed,
-                     u32 pixel, u32 sample, u32 segment, float from = 0.0f) {
+                     u32 pixel, u32 sample, u32 segment, float from = 0.0f, u32 mask = kAllRays) {
     metal::raytracing::ray r = make_ray(origin, direction, t_max);
     if (kPanes) r.min_distance = from;
     HitItem hit;
     hit.b1 = 0.0f;
     hit.b2 = 0.0f;
     for (;;) {
-        const auto found = make_intersector(any && !kCutouts).intersect(r, tlas, 0xffu SORA_AT_TIME(t));
+        const auto found = make_intersector(any && !kCutouts).intersect(r, tlas, mask SORA_AT_TIME(t));
         hit.distance = found.distance;
         hit.instance = kNoHit;
         hit.primitive = 0;
@@ -335,7 +336,8 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
     const RayItem ray = rays[i];
     hits[i] = trace(tlas, {instances, materials, lights, textures, nullptr}, ray.origin, ray.direction, ray.t_max,
                     time[ray.path_id], false, frame.seed, wave_pixel(wave, ray.path_id),
-                    wave_sample(wave, ray.path_id), path_segment(stage.depth));
+                    wave_sample(wave, ray.path_id), path_segment(stage.depth), 0.0f,
+                    kHidden && stage.depth == 0 ? kCameraRays : kAllRays);
 }
 
 // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on

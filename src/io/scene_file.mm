@@ -74,7 +74,7 @@ public:
                 file.warnings.push_back("the material \"" + name + "\" changes nothing: no instance has it, and the glTF file "
                                         "draws nothing with a material of that name");
         // Whoever says how the scene is lit gets no other light.
-        if (!lit) light_if_dark(file.scene.program.session, file.warnings);
+        if (!lit && !gltf_.data->sun_node) light_if_dark(file.scene.program.session, file.warnings);
         return file;
     }
 
@@ -164,8 +164,9 @@ private:
         auto o = root.object("environment_map");
         if (!o) return radiance.has_value();
         const auto image = o->string("image");
-        auto sky = o->object("sky");
-        if (image.has_value() == sky.has_value()) o->fail("image", "or \"sky\" is needed, and not both");
+        auto sky = o->object("sky"), gradient = o->object("gradient");
+        if (image.has_value() + sky.has_value() + gradient.has_value() != 1)
+            o->fail("image", "or \"sky\" or \"gradient\" is needed, and only one of them");
         const std::optional<Vec3> scale = o->scale("scale");
         const auto scaled = [&scale](TextureDesc map) {
             if (!scale) return map;
@@ -182,6 +183,19 @@ private:
             char variant[96] = "environment";
             if (scale) std::snprintf(variant, sizeof variant, "environment %a %a %a", scale->x, scale->y, scale->z);
             map = cached_image(path, variant, [&] { return scaled(load_image(path, true)); });
+        } else if (gradient) {
+            GradientDesc d;
+            for (const char* key : {"top", "bottom"}) {
+                const auto color = gradient->scale(key);
+                if (!color) gradient->fail(key, "is missing");
+                (key[0] == 't' ? d.top : d.bottom) = *color;
+            }
+            assign(d.from_deg, gradient->number("from_deg"));
+            assign(d.to_deg, gradient->number("to_deg"));
+            if (!(d.from_deg >= -90.0f && d.from_deg < d.to_deg && d.to_deg <= 90.0f))
+                gradient->fail("from_deg", "must be below to_deg, and both from -90 to 90");
+            gradient->finish();
+            map = std::make_shared<const TextureDesc>(scaled(make_gradient(d)));
         } else {
             SkyDesc d;
             assign(d.zenith, sky->triple("zenith"));
@@ -201,7 +215,8 @@ private:
     LookSettings read_look(JsonObject& o) {
         LookSettings l;
         l.tone_map = o.string("tone_map");
-        if (l.tone_map && *l.tone_map != "agx" && *l.tone_map != "film") o.fail("tone_map", "must be \"agx\" or \"film\"");
+        if (l.tone_map && *l.tone_map != "agx" && *l.tone_map != "film" && *l.tone_map != "standard")
+            o.fail("tone_map", "must be \"agx\", \"film\" or \"standard\"");
         l.film_stock = o.string("film_stock");
         if (l.film_stock && l.tone_map != "film") o.fail("film_stock", "needs \"tone_map\": \"film\"");
         if (l.film_stock && !film_stock(*l.film_stock)) o.fail("film_stock", "is unknown: " + *l.film_stock);
@@ -286,9 +301,9 @@ private:
     // A name that the glTF file draws with stands for its material there, which keeps what the scene file does not mention.
     void read_material(const std::string& name, JsonObject& o) {
         if (change_gltf_material(name, o)) return;
-        auto [values, spot] = read_material_values(o, make_material(vec3(0.8f)));
-        const auto handle = builder_.material(values);
-        if (spot) builder_.delta.set_spot(handle, *spot);
+        const Surface s = read_surface(o, make_material(vec3(0.8f)));
+        const auto handle = builder_.material(s.values);
+        set_extras(handle, s);
         materials_.insert({name, handle});
     }
 
@@ -313,16 +328,27 @@ private:
     bool change_gltf_material(const std::string& name, JsonObject& o) {
         for (const GltfMaterialSlot& m : gltf_.materials) {
             if (name.empty() || m.name != name) continue;
-            const auto [values, spot] = read_material_values(o, m.values);
-            builder_.delta.set_material(m.handle, values);
-            if (spot) builder_.delta.set_spot(m.handle, *spot);
+            const Surface s = read_surface(o, m.values);
+            builder_.delta.set_material(m.handle, s.values);
+            set_extras(m.handle, s);
             materials_.insert({name, m.handle});
             used_materials_.insert(name);
         }
         return materials_.contains(name);
     }
 
-    std::pair<MaterialDesc, std::optional<SpotDesc>> read_material_values(JsonObject& o, MaterialDesc m) {
+    // A material and what a scene keeps beside it.
+    struct Surface {
+        MaterialDesc values;
+        std::optional<SpotDesc> spot;
+        std::optional<bool> camera_visible;
+    };
+    void set_extras(Handle<MaterialDesc> handle, const Surface& s) {
+        if (s.spot) builder_.delta.set_spot(handle, *s.spot);
+        if (s.camera_visible) builder_.delta.set_camera_visible(handle, *s.camera_visible);
+    }
+
+    Surface read_surface(JsonObject& o, MaterialDesc m) {
         assign(m.base_color, o.scale("base_color"));
         assign(m.roughness, o.number("roughness"));
         assign(m.metallic, o.number("metallic"));
@@ -361,7 +387,7 @@ private:
         reference("normal_texture", m.normal_tex);
         auto spot = o.object("spot");
         if (spot && is_black(m.emission)) o.fail("spot", "needs an emission");
-        return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt};
+        return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt, o.boolean("camera_visible")};
     }
 
     Handle<MaterialDesc> obj_material(const ObjMaterial& source) {

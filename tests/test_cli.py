@@ -87,6 +87,25 @@ class Shutter(unittest.TestCase):
             "instances": [{"mesh": "box", "material": "dark"}]}))
         return "--scene-file", str(path)
 
+    def test_frames_per_second(self):
+        """Frame k is seen k / fps after the start; a shot file wins over the flag."""
+        moving = self.gltf((0.0, 1.0), ((0.0, 0.0, 9.0), (0.5, 0.0, 3.0)), "LINEAR")
+        shot = self.dir / "shot.json"
+
+        def at(time):
+            shot.write_text(json.dumps({"time": time, "seed": 13}))  # as frame 12 has it
+            return self.render(*moving, "--shot-json", shot)
+        at_24, at_30 = at(12 / 24), at(12 / 30)
+        self.assertGreater(self.apart(at_24, at_30), 0.01)
+        self.assertLess(self.apart(self.render(*moving, "--frame", "12"), at_24), 1e-5)
+        self.assertLess(self.apart(self.render(*moving, "--frame", "12", "--fps", "30"), at_30), 1e-5)
+        shot.write_text('{"fps": 30}')
+        self.assertLess(self.apart(self.render(*moving, "--frame", "12", "--fps", "60", "--shot-json", shot), at_30), 1e-5)
+        for bad in ("0", "-24", "nan", "1001", "24x"):
+            self.assertEqual(subprocess.run([CLI, *moving, "--fps", bad], capture_output=True).returncode, 2, bad)
+        shot.write_text('{"fps": 0}')
+        self.assertNotEqual(subprocess.run([CLI, *moving, "--shot-json", shot], capture_output=True).returncode, 0)
+
     @needs_scene_files
     def test_an_instant_within_the_frame(self):
         """A shutter that opens and closes at the same time shows where the camera is then, not where it was before."""
@@ -218,6 +237,22 @@ class Preflight(unittest.TestCase):
         for bad in ({"grain": 2}, {"film_stock": "log"}, {"tone_map": "aces"}, {"glow": 1}, {"tone_map": "film", "film_stock": "x"},
                     {"tone_map": "film", "film_gamut": "awg3"}, {"tone_map": "film", "film_stock": "log", "film_gamut": "p3"}):
             self.assertIn("look.", self.run_cli(*self.scene(look=bad), code=1)[1])
+
+    @needs_scene_files
+    def test_standard_is_plain_srgb(self):
+        """A backdrop comes out as the sRGB values that it was made from, and clips at white."""
+        def shown(colour, *args):
+            path = self.scene("backdrop.json", instances=[], environment=[c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                                                                          for c in colour])
+            self.run_cli(*path, "--out-qoi", self.dir / "image.qoi", *args)
+            data = (self.dir / "image.qoi").read_bytes()
+            self.assertEqual(data[14], 0xFE)  # the first pixel, in full
+            return list(data[15:18])
+        pastel = [0.98, 0.8, 0.9]
+        for value, expected in zip(shown(pastel, "--tone-map", "standard"), pastel):
+            self.assertAlmostEqual(value, expected * 255, delta=1.01)
+        self.assertEqual(shown([1.5, 0.5, 2], "--tone-map", "standard")[::2], [255, 255])
+        self.assertGreater(abs(shown(pastel)[0] - 250), 5)  # AgX greys it
 
     def test_the_gamut_of_log(self):
         def pixels(*args):

@@ -326,7 +326,7 @@ void wide_gamut() {
         }
     }
     CHECK(worst <= 1 && change > 10);
-    config.look.film = kFilmLogAwg3 + 1;
+    config.look.film = kFilmStandard + 1;
     CHECK(test::throws([&] { backend->render(config, broad); }));
 }
 

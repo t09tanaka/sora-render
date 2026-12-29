@@ -28,7 +28,7 @@ inline constexpr std::uint32_t kMaxFastSpp = 1024;
 // at shutter open.
 inline constexpr std::uint32_t kFastFeatures = kFeatureTextures | kFeatureCutouts | kFeatureGlass |
                                                kFeatureEnvironmentMap | kFeatureFog | kFeatureNormalMaps |
-                                               kFeatureSun | kFeatureSpots;
+                                               kFeatureSun | kFeatureSpots | kFeatureHidden;
 
 struct RenderConfig {
     RenderMode mode = RenderMode::kPathTrace;

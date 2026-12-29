@@ -138,7 +138,7 @@ std::vector<PreviousTransform> previous_transforms(const scene::SceneState* befo
     const auto drawn = [](const scene::SceneState& state, std::size_t slot) -> const scene::Instance* {
         if (slot >= state.instances.size() || !state.instances[slot].value) return nullptr;
         const scene::Instance& in = *state.instances[slot].value;
-        return in.visible ? &in : nullptr;  // the same rule as build_draw_list()
+        return scene::is_drawn(in) ? &in : nullptr;  // the same rule as build_draw_list()
     };
     const auto points = [](const scene::SceneState& state, const scene::Instance& in) {
         return state.meshes[in.mesh.index].value->data.get();
@@ -209,7 +209,7 @@ void FastRenderer::prepare(bool moving, std::uint32_t features) {
     features_ = features;
     std::vector<id<MTLComputePipelineState>>& kernels_of_scene = kernels_[{moving, features}];
     if (!kernels_of_scene.empty()) return;
-    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots)) != 0;
+    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots | kFeatureHidden)) != 0;
     if (!libraries_[studio][moving])
         libraries_[studio][moving] =
             context_.compile(studio ? kFastStudioShader : kFastShader, MetalContext::Math::kRelaxed, moving);

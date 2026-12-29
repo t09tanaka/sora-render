@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <variant>
 #include <vector>
@@ -81,6 +82,14 @@ struct SkyDesc {
 };
 TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width = 512, std::uint32_t height = 256);
 
+// The backdrop of a studio, as an environment map: one colour turns into another between two elevations, evenly with the
+// height of the direction (the sine of the elevation), and goes on unchanged beyond them.
+struct GradientDesc {
+    Vec3 top{1, 1, 1}, bottom{0, 0, 0};
+    float from_deg = -90.0f, to_deg = 90.0f;  // elevations of `bottom` and `top`; 0 is the horizon
+};
+TextureDesc make_gradient(const GradientDesc& gradient);
+
 using MaterialDesc = sora::Material;
 MaterialDesc make_material(Vec3 base_color, float roughness = 0.5f, float metallic = 0.0f,
                            float specular = 1.0f, float ior = 1.5f);
@@ -139,6 +148,10 @@ struct Instance {
     bool visible = true;
     friend bool operator==(const Instance&, const Instance&) = default;
 };
+
+// Is there anything of it to be drawn? A transform that flattens it, such as a scale of zero, has no inverse, which rays
+// need, and leaves nothing to be seen. If either key does that, the instance is left out like one that is not visible.
+bool is_drawn(const Instance& instance);
 
 struct CameraPose {
     Vec3 position, target, up;
@@ -227,6 +240,10 @@ public:
     SceneDelta& set_sun(SunDesc sun);
     // Belongs to the material from now on, whatever else is changed about it. A default SpotDesc takes it away.
     SceneDelta& set_spot(Handle<MaterialDesc> h, SpotDesc spot);
+    // Whether the camera sees what is made of the material. If not, its rays go straight on until they meet something else.
+    // To all rays after that it is there as before: it shines, throws shadows and shows in mirrors and through glass.
+    // Belongs to the material like a spot; true for new ones.
+    SceneDelta& set_camera_visible(Handle<MaterialDesc> h, bool visible);
 
 private:
     friend class SceneSession;
@@ -245,9 +262,10 @@ private:
     struct SetFog { FogDesc value; };
     struct SetSun { SunDesc value; };
     struct SetSpot { Handle<MaterialDesc> h; SpotDesc value; };
+    struct SetCameraVisible { Handle<MaterialDesc> h; bool value; };
     using Op = std::variant<SetMesh, SetMaterial, SetInstance, SetPoints, SetTransform, SetVisible,
                             RemoveInstance, RemoveMesh, SetCamera, SetEnvironment, SetTexture, SetEnvironmentMap,
-                            SetFog, SetSun, SetSpot>;
+                            SetFog, SetSun, SetSpot, SetCameraVisible>;
     std::vector<Op> ops_;
 };
 
@@ -286,6 +304,7 @@ struct SceneState {
     FogDesc fog{};
     SunDesc sun{.enabled = false};
     std::map<std::uint32_t, SpotDesc> spots;  // by the index of the material
+    std::set<std::uint32_t> hidden_from_camera;  // likewise
 };
 
 // kFeature* bits of everything that is drawn.
@@ -342,13 +361,14 @@ struct Program {
     std::function<SceneDelta(float t)> evaluate;
 };
 
-// Flattened, backend-neutral view of what a snapshot renders. Hidden instances are dropped.
+// Flattened, backend-neutral view of what a snapshot renders. Instances that are not drawn are dropped.
 struct DrawInstance {
     std::uint32_t mesh;      // slot index
     std::uint32_t material;  // slot index
     std::uint32_t first_light;  // index of primitive 0 in DrawList::lights, or kNoLight
     MotionTransform transform;
     std::uint32_t slot;  // of the instance in the state
+    bool camera_visible = true;
 };
 struct DrawList {
     std::vector<DrawInstance> instances;

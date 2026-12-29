@@ -1,9 +1,10 @@
-// AgX display transform. The transform is by Troy Sobotka; matrices and the polynomial fit of
+// Display transforms: AgX, film stocks and plain sRGB. AgX is by Troy Sobotka; matrices and the polynomial fit of
 // the default contrast curve follow the widely used minimal formulation by Benjamin Wrensch
 // (Copyright (c) 2024 Missing Deadlines, MIT License; see THIRD-PARTY-NOTICES).
 #ifndef SORA_SHARED_TONEMAP_H
 #define SORA_SHARED_TONEMAP_H
 
+#include "sora/shared/film.h"
 #include "sora/shared/vec.h"
 
 namespace sora {
@@ -47,6 +48,7 @@ SORA_CONSTANT u32 kFilmVision250D = 3u;
 SORA_CONSTANT u32 kFilmBleachBypass = 4u;
 SORA_CONSTANT u32 kFilmLog = 5u;  // no curve: ARRI LogC, for a .cube print LUT that takes it
 SORA_CONSTANT u32 kFilmLogAwg3 = 6u;  // the same with the primaries that such a LUT usually expects as well
+SORA_CONSTANT u32 kFilmStandard = 7u;  // no film at all: plain sRGB, see tonemap_standard()
 
 // ARRI LogC3, exposure index 800.
 SORA_HD float logc3_encode(float x) {
@@ -141,9 +143,20 @@ SORA_HD Vec3 film_develop(u32 stock, Vec3 c, float exposure_scale) {
     return vec3(f_clamp(d.x, 0.0f, 1.0f), f_clamp(d.y, 0.0f, 1.0f), f_clamp(d.z, 0.0f, 1.0f));
 }
 
-// Scene-linear light to the display-encoded picture: AgX, or the film if one is asked for.
-SORA_HD Vec3 display_transform(u32 film, Vec3 c, float exposure_scale) {
+// What is between zero and one, in sRGB. Colours of drawings and pastels arrive as they are; whatever is brighter than one
+// is cut off, channel by channel.
+SORA_HD Vec3 tonemap_standard(Vec3 c, float exposure_scale) {
+    return vec3(srgb_encode(c.x * exposure_scale), srgb_encode(c.y * exposure_scale), srgb_encode(c.z * exposure_scale));
+}
+
+// AgX, or the film if one is asked for.
+SORA_HD Vec3 photographic_transform(u32 film, Vec3 c, float exposure_scale) {
     return film == kFilmOff ? tonemap_agx(c, exposure_scale) : film_develop(film, c, exposure_scale);
+}
+
+// Scene-linear light to the display-encoded picture.
+SORA_HD Vec3 display_transform(u32 film, Vec3 c, float exposure_scale) {
+    return film == kFilmStandard ? tonemap_standard(c, exposure_scale) : photographic_transform(film, c, exposure_scale);
 }
 
 SORA_HD u32 quantize_unorm8(float x) { return (u32)(f_clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); }

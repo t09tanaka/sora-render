@@ -11,7 +11,7 @@ constexpr std::string_view kOverview = R"(sora-cli: ray tracer. Topics: sora-cli
 input (one): --scene <furnace|cornell|multilight|moving_shadow|cinema_rain> | --scene-file s.json | --gltf m.glb
 output: --out a.png|a.qoi  --out-exr a.exr  --out-hdr a.bin  --diagnostics-json d.json  (diagnostics also on stdout)
 render: --mode pt(default)|fast  --width 1280 --height 720  --spp n  --seed n  --max-bounces 8  --backend metal|cuda|cpu
-frames: --frame k | --frames n | --frame-range s:n   (24 fps, names get _0000; fast: --warmup n)
+frames: --frame k | --frames n | --frame-range s:n   (--fps 24, names get _0000; fast: --warmup n)
   --check-temporal (spec qa);  many shots in one process: --batch jobs.json (spec motion)
 check before rendering: --dry-run  --strict  --lint  --check-framing
 look at it: --preview (400x225, quick)  --contact-sheet sheet.png (6 views)
@@ -37,10 +37,11 @@ recipes:
 
 constexpr std::string_view kScene = R"(scene.json keys: gltf, camera, environment, environment_map, sun, fog, textures, materials, meshes, instances, look
 gltf: "file.glb" or {"path":"file.glb","material_overrides":{"<name>":{...}}}; without "camera" the file's camera is used
-environment: [r,g,b] uniform radiance.  environment_map: {"image":"sky.hdr"|"sky":{...},"scale":1}
+environment: [r,g,b] uniform radiance.  environment_map: {"image":"sky.hdr"|"sky":{...}
+  |"gradient":{"top":[r,g,b],"bottom":[r,g,b],"from_deg":-90,"to_deg":90},"scale":1}  (gradient: studio backdrop, spec lighting)
 textures: {"wood":{"image":"wood.jpg","color_space":"srgb"}}  ("linear" for roughness and normal maps)
 materials: base_color, roughness, metallic, specular, ior, emission, transmission, absorption, opacity, alpha_cutoff,
-  clearcoat, subsurface, sheen, anisotropy, transmission_roughness, thin, multiscatter, spot,
+  clearcoat, subsurface, sheen, anisotropy, transmission_roughness, thin, multiscatter, spot, camera_visible,
   base_color_tex, roughness_tex (green), metallic_tex (blue), emission_tex, normal_texture (green up), normal_strength
 meshes: exactly one of "primitive":"quad"|"box"|"sphere", "obj":"m.obj", "positions"+"indices"(+normals, uvs);
   optional size, bevel_width
@@ -53,11 +54,12 @@ constexpr std::string_view kCamera = R"(camera (scene.json): position, target, u
 lens: aperture (radius) or f_stop, focus_distance, aperture_blades 0|5..9   (pt only)
 flags: --focal-length mm --sensor full_frame|super35|aps_c|mm --f-stop n --focus-distance d --anamorphic 1..4
   --catseye 0..1 --distortion k1 (pt) --breathing 0..1 --handheld 0..4 --lens-profile file.json (examples/lenses)
---shot-json file.json: camera, exposure_ev, spp, seed, time, shutter_angle; wins over flags
+--shot-json file.json: camera, exposure_ev, spp, seed, time, fps, shutter_angle; wins over flags
 )";
 
 constexpr std::string_view kFilm = R"(look (scene.json "look" or flags; never changes the linear image):
-  --tone-map agx(default)|film  --film-stock neutral|vision_500t|vision_250d|bleach_bypass|log  --film-gamut rec709|awg3
+  --tone-map agx(default)|film|standard (plain sRGB, clipped: keeps flat and pastel colours)
+  --film-stock neutral|vision_500t|vision_250d|bleach_bypass|log  --film-gamut rec709|awg3
   --lut f.cube  --grain 0..1  --bloom 0..1 --bloom-threshold l  --halation 0..1  --vignette 0..1  --ca 0..1
   exposure_ev: in "look" or a shot file
 linear outputs: --out-exr (--aov on adds albedo and normal, pt), --out-hdr; denoise: pt --denoise oidn (optional build)
@@ -67,11 +69,15 @@ constexpr std::string_view kLighting = R"(light: emissive materials, "sun", "env
 sun: {"direction":[x,y,z] towards it,"angular_diameter_deg":0.53,"radiance":[1e5,9e4,8e4]} (useful values ~1e5)
 emissive lamps: a small quad with emission; front is +y, turn it with rotate_deg. 180 about x points it down
 spot (in an emissive material): {"beam_angle_deg","falloff_angle_deg","curve":[..],"gobo":{"period",...}}
+lamps out of the picture: "camera_visible":false in the material; they light, cast shadows and show in mirrors and glass
+studio backdrop: "environment":[r,g,b], or environment_map gradient: from the bottom colour at elevation from_deg to the
+  top one at to_deg; it lights the scene as well. Narrow views see little of it: try from_deg -20, to_deg 20
 fog: {"density","height_falloff","base_height","scatter_albedo","inscatter_radiance","anisotropy_g"}
 caustics and small lamps in glossy surfaces: --manifold-nee on (pt)
 )";
 
-constexpr std::string_view kMotion = R"(animation: glTF nodes, skins and camera; frame k is time k/24 s. --frames n or --frame-range s:n
+constexpr std::string_view kMotion = R"(animation: glTF nodes, skins, morph targets (shape keys), KHR_node_visibility and camera. --frames n or --frame-range s:n
+  frame k is time k/24 s, or k/fps with --fps 30 or "fps" in a shot file. Scale 0 hides an instance as well
 camera moves: camera.position_end/target_end/up_end (pose one frame later); --frame/--frames use the built-in track
 motion blur (pt): --shutter-angle 180, --shutter-steps n; instances: transform_close
 fast sequences: --mode fast --warmup n, history carries over; parts of a long shot: --frame-range

@@ -15,6 +15,10 @@
 
 namespace sora {
 
+// Masks of rays and instances. A ray meets the instances with which it has a bit in common.
+SORA_CONSTANT u32 kAllRays = 0xffu;
+SORA_CONSTANT u32 kCameraRays = 1u;  // before they have met anything that scatters them
+
 struct GpuInstance {
     Affine open, close;
     SORA_GPU_POINTER(Vec3) positions;
@@ -100,6 +104,7 @@ SORA_CONSTANT u32 kBufAovFilm = 28u;   // sums of them by pixel
 // Function constants of wavefront.metal: the kFeature* bits of the scene, and whether SurfaceAov is wanted.
 SORA_CONSTANT u32 kConstantFeatures = 0u;
 SORA_CONSTANT u32 kConstantAov = 1u;
+SORA_CONSTANT u32 kConstantStandard = 0u;  // of the present shader: is kFilmStandard wanted?
 
 // Display transform (present.metal).
 struct PresentParams {

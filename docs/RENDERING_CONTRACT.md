@@ -47,6 +47,8 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
 - A material with non-zero `emission` radiates that constant radiance from its **front side
   only** (decided with the original, unflipped `ng`: visible iff `dot(ng, wo) > 0`).
 - Emitters also scatter light according to their BRDF.
+- Rays that start at the camera pass through surfaces whose material is not `camera_visible`. All other rays, shadow rays
+  included, find them, and light samples aim at them as at any other lamp. The CUDA backend refuses such scenes.
 - A ray that leaves the scene receives the constant `environment` radiance plus, if there is one, that of the
   environment map in its direction `d`. The map is equirectangular, with its upper edge at `+y`:
   `u = 1/2 + atan2(d.x, -d.z) / (2 pi)`, `v = 1 - atan2(sqrt(d.x^2 + d.z^2), d.y) / pi`. The angle comes from both
@@ -281,12 +283,14 @@ stays the same; `a` is the strength times `2 sqrt(v (1 - v))`.
 Bloom, halation, vignetting and lateral chromatic aberration act on linear radiance before AgX and reach the 8-bit
 image only; `include/sora/shared/optics.h` defines them. All are off at strength 0. The CUDA backend refuses them.
 
+`standard` leaves out AgX: linear light is clipped to `[0, 1]` and encoded as sRGB. The rest of this section holds for it.
+
 ## 8. Fast mode
 
 `--mode fast` leaves out sections 3.5 to 3.8 and the light samples towards the environment map of section 2.2. Scenes
 that use them are drawn as if they did not: without layers, with rough glass as smooth glass and with panes that block
 shadow rays, and with the camera where it is at shutter open. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
-Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun and spots included, is supported on
+Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun, spots and `camera_visible` included, is supported on
 Metal. The CUDA backend
 refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:

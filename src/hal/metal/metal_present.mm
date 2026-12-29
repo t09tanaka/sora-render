@@ -7,6 +7,7 @@
 #include "hal/metal/metal_types.h"
 #include "present_shader.h"
 #include "sora/shared/optics.h"
+#include "sora/shared/tonemap.h"
 
 namespace sora::hal {
 
@@ -22,10 +23,16 @@ std::shared_ptr<SharedBuffers::Buffer> SharedBuffers::take(MetalContext& context
 }
 
 void Presenter::prepare() {
-    if (pipeline_) return;
+    if (library_) return;
     lut_ = context_.buffer(sizeof(Vec3), MTLResourceStorageModeShared);  // something to bind when there is none
     library_ = context_.compile(kPresentShader, MetalContext::Math::kStrict);
-    pipeline_ = context_.pipeline(library_, @"present");
+    present_[false] = displaying(@"present", false);
+}
+
+id<MTLComputePipelineState> Presenter::displaying(NSString* kernel, bool standard) {
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    [constants setConstantValue:&standard type:MTLDataTypeBool atIndex:kConstantStandard];
+    return context_.pipeline(library_, kernel, constants);
 }
 
 id<MTLBuffer> Presenter::allocate(std::uint32_t pixels) {
@@ -81,7 +88,9 @@ void Presenter::encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig&
         p.lut_min = lut->domain_min;
         p.lut_max = lut->domain_max;
     }
-    [encoder setComputePipelineState:pipeline_];
+    const bool standard = config.look.film == kFilmStandard;
+    if (!present_[standard]) present_[standard] = displaying(@"present", standard);
+    [encoder setComputePipelineState:present_[standard]];
     [encoder setBytes:&p length:sizeof p atIndex:0];
     [encoder setBuffer:film offset:0 atIndex:1];
     [encoder setBuffer:linear_->metal offset:0 atIndex:2];
@@ -98,12 +107,13 @@ void Presenter::encode(id<MTLComputeCommandEncoder> encoder, const RenderConfig&
 
 void Presenter::encode_optics(id<MTLComputeCommandEncoder> encoder, const RenderConfig& config,
                               const PresentParams& display, const CameraBasis& camera) {
-    if (!develop_) {
+    if (!extract_) {
         extract_ = context_.pipeline(library_, @"optics_extract");
         down_ = context_.pipeline(library_, @"optics_down");
         up_ = context_.pipeline(library_, @"optics_up");
-        develop_ = context_.pipeline(library_, @"develop");
     }
+    const bool standard = config.look.film == kFilmStandard;
+    if (!develop_[standard]) develop_[standard] = displaying(@"develop", standard);
     const Look& look = config.look;
     const bool glow = look.bloom > 0.0f || look.halation > 0.0f;
     const OpticsParams o{look.bloom,
@@ -149,7 +159,7 @@ void Presenter::encode_optics(id<MTLComputeCommandEncoder> encoder, const Render
     [encoder setBuffer:linear_->metal offset:0 atIndex:2];
     [encoder setBuffer:glow_ offset:0 atIndex:3];
     [encoder setBuffer:rgba_->metal offset:0 atIndex:4];
-    [encoder setComputePipelineState:develop_];
+    [encoder setComputePipelineState:develop_[standard]];
     [encoder dispatchThreads:MTLSizeMake(NSUInteger{config.width} * config.height, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kGroupSize, 1, 1)];
 }

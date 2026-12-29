@@ -61,7 +61,7 @@ std::string scene_json(const std::string& scene, const scene::SceneState& state,
                        const std::vector<scene::Camera>& cameras) {
     if (scene::features(state) != 0)
         throw std::runtime_error("scene export does not support textures, holes, glass, environment maps, fog, "
-                                 "layered materials, a sun, spots and motion blur");
+                                 "layered materials, a sun, spots, materials with camera_visible off and motion blur");
     std::string out = "{\"schema\":1,\"scene\":\"" + scene + "\"";  // built-in names need no escaping
     out += ",\"width\":" + std::to_string(config.width) + ",\"height\":" + std::to_string(config.height);
     out += ",\"max_bounces\":" + std::to_string(config.max_bounces);

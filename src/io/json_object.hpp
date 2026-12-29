@@ -46,6 +46,11 @@ public:
         if (!value) return {};
         return to_number(key, value);
     }
+    std::optional<double> real(const std::string& key) {  // for what single precision is too coarse
+        id value = take(key);
+        if (!value) return {};
+        return to_double(key, value);
+    }
     std::optional<std::uint32_t> integer(const std::string& key) {
         id value = take(key);
         if (!value) return {};

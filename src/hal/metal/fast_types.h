@@ -485,7 +485,7 @@ struct FastBindings {
     SORA_GPU_BUFFER(VeilHistory) veil_history;
     SORA_GPU_POINTER(VeilHistory) previous_veil_history;
 
-    SORA_GPU_POINTER(EmissionProfile) profiles;  // by material, read only in scenes with spots
+    SORA_GPU_POINTER(EmissionProfile) profiles;  // by material, read only in scenes with spots or kFeatureHidden
 };
 
 SORA_CONSTANT u32 kFastBufParams = 0u;

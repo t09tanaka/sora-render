@@ -884,7 +884,7 @@ static void cover_points(u32 i, thread metal::float4& x, thread metal::float4& y
 // kLightParts-th piece of kLightPiece pixels, from number `part` on.
 static void mark_outline(constant FastParams& f, constant FastBindings& r, u32 light, u32 k, u32 steps, u32 band,
                          u32 bands, u32 part) {
-    if ((kTextures || kCutouts || kSpots) && !is_plain_light(r, r.light_items[light].instance)) return;
+    if ((kTextures || kCutouts || kSpots || kHidden) && !is_plain_light(r, r.light_items[light].instance)) return;
     const float share = 1.0f / float(steps);
     const LightTriangle l = light_at(r, light, (float(k) + 0.5f) * share);
     const Vec3 v0 = light_corner(l) - f.camera.position;
