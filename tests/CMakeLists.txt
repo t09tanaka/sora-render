@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning ai_director temporal_check asset_cache scene_load)
+set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning ai_director temporal_check asset_cache scene_load image_qa)
 if(APPLE)
   list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes fast_cinema_parity memory_guard cinema layers scene_file gltf_loader camera_optics film_and_lens cinema_lighting motion_blur assets_mip_bevel scene_compose aov_and_exr gltf_extensions_refit sun_godrays manifold_nee studio)
 elseif(SORA_ENABLE_CUDA)

@@ -55,7 +55,7 @@ if fault and fault != "short":
     print("sora-cli: it broke\\nusage: a lot of text", file=sys.stderr)
     sys.exit(int(fault))
 seen = "".join(open(options[o]).read() for o in ("--shot-json", "--lut", "--lens-profile") if o in options)
-for option in ("--out", "--out-hdr", "--out-exr", "--out-albedo", "--out-normal"):
+for option in ("--out", "--out-hdr", "--out-exr", "--out-albedo", "--out-normal", "--out-clay"):
     if option in options:
         stem, suffix = os.path.splitext(options[option])
         for k in range(start, start + count - (fault == "short")):

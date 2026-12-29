@@ -127,6 +127,7 @@ add_library(sora STATIC
   src/io/contact_sheet.cpp
   src/io/exr_writer.cpp
   src/io/frame_writer.cpp
+  src/io/image_qa.cpp
   src/io/lut.cpp
   src/io/obj.cpp
   src/io/scene_file.cpp)

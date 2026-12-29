@@ -31,6 +31,7 @@
 #include "io/contact_sheet.hpp"
 #include "io/frame_writer.hpp"
 #include "io/gltf_loader.hpp"
+#include "io/image_qa.hpp"
 #include "io/io.hpp"
 #include "io/lut.hpp"
 #include "io/scene_file.hpp"
@@ -75,6 +76,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                the first surface, the normal in world space; default: off
   --out-albedo <file>          pt mode: those images on their own, raw float32 as --out-hdr, or EXR
   --out-normal <file>          (in R, G, B) if the name ends in .exr
+  --out-clay <file>            pt mode: a grey picture of the shapes, lit by fixed lights whatever the scene's
+                               lights and materials are; PNG, or QOI if the name ends in .qoi
   --tone-map <agx|film|standard>  display transform of --out and --out-qoi, default: agx. standard is plain
                                sRGB, cut off at 1: for drawings and pastels, whose colours it keeps
   --film-stock <name>          with --tone-map film: neutral (default), vision_500t, vision_250d,
@@ -167,7 +170,7 @@ struct FrameRange {
 
 struct Options {
     std::string scene, scene_file, gltf, backend = kDefaultBackend, out, out_qoi, out_hdr, diagnostics, shot,
-        export_scene, out_exr, out_albedo, out_normal;
+        export_scene, out_exr, out_albedo, out_normal, out_clay;
     bool strict = false, dry_run = false, exr_layers = false, oidn = false, denoise_none = false;
     sora::io::LookSettings look;
     std::optional<std::uint32_t> frame, frames;
@@ -360,6 +363,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--out-exr") o.out_exr = value;
         else if (flag == "--out-albedo") o.out_albedo = value;
         else if (flag == "--out-normal") o.out_normal = value;
+        else if (flag == "--out-clay") o.out_clay = value;
         else if (flag == "--aov") o.exr_layers = parse_switch(flag, value);
         else if (flag == "--lut") o.look.lut = value;
         else if (flag == "--grain") o.look.grain = parse_strength(flag, value);
@@ -421,15 +425,15 @@ Options parse(int argc, char** argv) {
     const bool quick = o.preview || !o.contact_sheet.empty();
     if (!o.contact_sheet.empty() &&
         !(o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
-          o.out_normal.empty() && o.export_scene.empty()))
+          o.out_normal.empty() && o.out_clay.empty() && o.export_scene.empty()))
         throw UsageError{"--contact-sheet writes its own image; ask for others in a run of their own"};
     if (quick) {
         // 16:9, whichever side is given.
         if (!width_given) o.config.width = height_given ? (o.config.height * 16 + 4) / 9 : 400;
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
-                              o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || o.manifold_nee ||
-                              o.texture_filter;
+                              o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
+                              o.manifold_nee || o.texture_filter;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -448,9 +452,9 @@ Options parse(int argc, char** argv) {
     if ((o.restir || o.denoise) && o.config.mode != sora::hal::RenderMode::kFast)
         throw UsageError{"--restir and --denoise need --mode fast"};
     if (o.exr_layers && o.out_exr.empty()) throw UsageError{"--aov on needs --out-exr"};
-    o.config.aov = o.exr_layers || o.oidn || !o.out_albedo.empty() || !o.out_normal.empty();
+    o.config.aov = o.exr_layers || o.oidn || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty();
     if (o.config.aov && o.config.mode == sora::hal::RenderMode::kFast)
-        throw UsageError{"--aov, --out-albedo, --out-normal and --denoise oidn need --mode pt"};
+        throw UsageError{"--aov, --out-albedo, --out-normal, --out-clay and --denoise oidn need --mode pt"};
     if (o.denoise_none && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--denoise none is for --mode pt; the fast mode takes on or off"};
     o.config.spp = o.spp.value_or(o.config.mode != sora::hal::RenderMode::kFast ? o.config.spp : quick ? 4u : 1u);
@@ -488,7 +492,8 @@ std::string numbered(const std::string& path, std::uint32_t frame) {
 sora::io::FrameWriter::Files output_files(const Options& o, std::uint32_t frame) {
     const auto name = [&](const std::string& path) { return path.empty() || !o.range ? path : numbered(path, frame); };
     sora::io::FrameWriter::Files files{name(o.out),        name(o.out_qoi),    name(o.out_hdr), name(o.out_exr),
-                                       name(o.out_albedo), name(o.out_normal), o.exr_layers};
+                                       name(o.out_albedo), name(o.out_normal), o.exr_layers,
+                                       name(o.out_clay)};
     if (std::filesystem::path(o.out).extension() == ".qoi") {
         files.qoi = files.png;
         files.png.clear();
@@ -714,7 +719,7 @@ int run(Options o, Report& report) {
         const auto snapshot = exported.session.commit(sora::scene::SceneDelta().set_camera(base));
         sora::io::write_text(o.export_scene, sora::io::scene_json(scene_name, *snapshot.state, o.config, cameras));
         if (o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
-            o.out_normal.empty() && o.diagnostics.empty())
+            o.out_normal.empty() && o.out_clay.empty() && o.diagnostics.empty())
             return 0;
     }
 
@@ -862,6 +867,7 @@ int run(Options o, Report& report) {
     const bool denoise_here = o.oidn && (!behind || sora::hal::oidn_uses_gpu());
     struct PostTimes {
         double denoise_ms = 0.0, develop_ms = 0.0, mean_luminance = 0.0;
+        sora::io::Exposure exposure;
     };
     std::vector<PostTimes> post(o.oidn ? range.count : 0);  // of the written frames; never resized while in use
     const auto denoise = [&](sora::hal::RenderOutput& output, std::uint32_t k) {
@@ -878,6 +884,7 @@ int run(Options o, Report& report) {
         if (k < range.first) return;
         post[k - range.first].develop_ms = ms_since(start);
         post[k - range.first].mean_luminance = output.stats.mean_luminance;
+        post[k - range.first].exposure = sora::io::exposure_of({output.rgba8.data(), output.rgba8.size()});
     };
     const auto check_frame = [&temporal](const sora::hal::RenderOutput& output, std::uint32_t k) {
         if (temporal)  // before the writer takes the images away
@@ -928,6 +935,12 @@ int run(Options o, Report& report) {
             continue;
         }
 
+        if (!o.oidn) {  // the denoised image is looked at when it is developed
+            const auto exposure = sora::io::exposure_of({output.rgba8.data(), output.rgba8.size()});
+            output.stats.clipped_white_pct = exposure.clipped_white_pct;
+            output.stats.crushed_black_pct = exposure.crushed_black_pct;
+        }
+
         frame_ms.push_back(elapsed_ms);
         info.total_ms = startup_ms + elapsed_ms;
         frames.push_back({info, output.stats});
@@ -958,6 +971,8 @@ int run(Options o, Report& report) {
             stats.post_ms += post[i].develop_ms;
             stats.render_ms += post[i].denoise_ms + post[i].develop_ms;  // which has all parts in it, as in the fast mode
             stats.mean_luminance = post[i].mean_luminance;
+            stats.clipped_white_pct = post[i].exposure.clipped_white_pct;
+            stats.crushed_black_pct = post[i].exposure.crushed_black_pct;
         }
         invalid += invalid_samples(frames[i].stats);
         frames[i].info.io_ms = io_ms[i];

@@ -517,10 +517,12 @@ class Images(unittest.TestCase):
     def test_exr_and_the_images_of_the_first_surface(self):
         names = "beauty.exr", "albedo.bin", "normal.exr"
         flags = "--out-exr", "--out-albedo", "--out-normal"
+        args_clay = "--out-clay", str(self.dir / "clay.png")
         args = [x for flag, name in zip(flags, names) for x in (flag, str(self.dir / name))]
-        run = self.run_cli(*EVERYTHING, *args, "--aov", "on", "--frames", "2")
+        run = self.run_cli(*EVERYTHING, *args, *args_clay, "--aov", "on", "--frames", "2")
         self.assertEqual(run.returncode, 0, run.stderr)
         for frame in ("0000", "0001"):
+            self.assertEqual((self.dir / f"clay_{frame}.png").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
             beauty = (self.dir / f"beauty_{frame}.exr").read_bytes()
             self.assertEqual(beauty[:4], b"\x76\x2f\x31\x01")
             for channel in (b"R\0", b"albedo.R\0", b"normal.Z\0"):
@@ -531,9 +533,29 @@ class Images(unittest.TestCase):
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertNotIn(b"albedo", (self.dir / "plain.exr").read_bytes())
 
+    def test_clay_and_exposure_without_a_beauty_file(self):
+        clay, report = self.dir / "clay.qoi", self.dir / "report.json"
+        for frames in ((), ("--frames", "2")):
+            run = self.run_cli("--out-clay", str(clay), "--diagnostics-json", str(report), *frames)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            data = json.loads(report.read_text())
+            for stats in data["frames"] if frames else [data]:
+                for key in ("clipped_white_pct", "crushed_black_pct"):
+                    self.assertTrue(0.0 <= stats[key] <= 100.0, key)
+        for name in ("clay.qoi", "clay_0000.qoi", "clay_0001.qoi"):
+            self.assertEqual((self.dir / name).read_bytes()[:4], b"qoif", name)
+        # Ten stops more or less clip or crush most of the picture.
+        for stops, key in (("10", "clipped_white_pct"), ("-20", "crushed_black_pct")):
+            shot = self.dir / "shot.json"
+            shot.write_text(json.dumps({"exposure_ev": float(stops)}))
+            run = self.run_cli("--shot-json", str(shot), "--diagnostics-json", str(report))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertGreater(json.loads(report.read_text())[key], 50.0, stops)
+
     def test_what_the_images_need(self):
         for args, message in ((("--aov", "on"), "--out-exr"),
                               (("--mode", "fast", "--out-albedo", "a.bin"), "--mode pt"),
+                              (("--mode", "fast", "--out-clay", "c.png"), "--mode pt"),
                               (("--mode", "fast", "--denoise", "oidn"), "--mode pt"),
                               (("--mode", "fast", "--denoise", "none"), "on or off"),
                               (("--mode", "fast", "--manifold-nee", "on"), "--mode pt"),

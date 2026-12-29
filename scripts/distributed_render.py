@@ -49,11 +49,12 @@ CHUNK_SIZES = 64, 256  # the least and the most that chunk_size() returns
 WARMUP = 8  # hidden frames before a chunk of the fast mode
 # Options of sora-cli that are set here, or that name files a node does not have.
 RESERVED_OPTIONS = {"--frame", "--frames", "--frame-range", "--warmup", "--out", "--out-qoi", "--out-hdr",
-                    "--out-exr", "--out-albedo", "--out-normal", "--diagnostics-json", "--export-scene-json", "--dry-run", "--shot-json", "--lut",
+                    "--out-exr", "--out-albedo", "--out-normal",
+                    "--out-clay", "--diagnostics-json", "--export-scene-json", "--dry-run", "--shot-json", "--lut",
                     "--lens-profile"}
 # Those that name a file with an image for every frame, and what it is called on the node.
 IMAGES = {"--out": "image", "--out-hdr": "linear", "--out-exr": "beauty", "--out-albedo": "albedo",
-          "--out-normal": "normal"}
+          "--out-normal": "normal", "--out-clay": "clay"}
 SWITCHES = {"--strict"}  # the options of sora-cli that take no value
 SCENE_OPTIONS = "--gltf", "--scene-file"  # these name a file, too
 # Where the time of a node goes. other_ms: launching sora-cli, its last files, and the way back.
@@ -455,6 +456,7 @@ def parse_args(argv=None):
                                                      "of the first surface")
     parser.add_argument("--out-albedo", type=Path, help="albedo of the first surface, .bin or .exr")
     parser.add_argument("--out-normal", type=Path, help="normal of the first surface, .bin or .exr")
+    parser.add_argument("--out-clay", type=Path, help="grey picture of the shapes, .png or .qoi")
     parser.add_argument("--local", type=not_negative, help="processes on this machine; default: 1, or 0 with --ssh")
     parser.add_argument("--ssh", type=SshNode, action="append", default=[], metavar="HOST[:PATH]",
                         help="a node and its sora-cli; repeat it for more nodes, or for two processes on one")
