@@ -3,22 +3,28 @@
 
     blender -b scene.blend --python-exit-code 1 -P scripts/export_blender_to_sora.py -- --out <dir>
 
-Writes <name>.glb (meshes, skins, animation, camera, PBR factors), <name>.sora_shot.json (for --shot-json)
-and <name>.export.json (frame range, fps, converted lights and everything that was left out). If images are connected to
-the base colour, roughness, metallic or normal of a Principled BSDF, they go to <name>_textures/, and <name>.scene.json
-(for --scene-file) puts them on the materials of the .glb.
+Writes <name>.glb (meshes, skins, shape keys, animation, camera, PBR factors), <name>.sora_shot.json (for --shot-json:
+exposure, frame rate and a camera that stands still), <name>.scene.json (for --scene-file: what the .glb has no place for)
+and <name>.export.json (frame range, fps, converted lights and everything that was left out). The scene file has
 
-Every light becomes an emissive mesh of the same power, which, unlike a Blender light, the camera can see. Images
-elsewhere, other nodes in between, morph targets and the world are not carried over.
+  - the images that are connected to the base colour, roughness, metallic or normal of a Principled BSDF; they go to
+    <name>_textures/,
+  - the world, if its background is one colour or a colour ramp over the height (Texture Coordinate, Generated, through
+    Separate XYZ, Z),
+  - "camera_visible": false for the lights, and the "standard" tone map if the view transform of the scene is Standard.
+
+Every light becomes an emissive mesh of the same power, which the camera does not see. Objects whose "disable in renders"
+is animated come and go in the .glb by KHR_node_visibility. Images elsewhere and other nodes in between are not carried
+over.
 """
 import argparse
 import json
 import math
 import re
+import struct
 import sys
 from pathlib import Path
 
-SORA_FPS = 24
 MIN_RADIUS = 0.05  # of the sphere that stands for a point or spot light
 MIN_AREA = 1e-12  # of an area light
 MIN_SUN_ANGLE = 0.05  # radians; a smaller sun would be found by next to no ray
@@ -133,8 +139,232 @@ def scene_bounds(bpy):
     return (low + high) / 2, max((high - low).length / 2, 1.0)
 
 
-def convert_lights(bpy, warnings):
-    """Adds an emissive mesh for every visible light; returns what was made."""
+def curves(data):
+    """The animation curves and drivers of a data-block, in all actions that it uses."""
+    animation = data.animation_data
+    if animation is None:
+        return []
+    actions = [animation.action] + [strip.action for track in animation.nla_tracks for strip in track.strips]
+    found = list(animation.drivers)
+    for action in filter(None, actions):
+        if hasattr(action, "layers"):
+            found += [c for layer in action.layers for strip in layer.strips for bag in strip.channelbags for c in bag.fcurves]
+        else:  # before Blender 4.4
+            found += action.fcurves
+    return found
+
+
+def changes(samples, fps):
+    """The first of a list of values, one per frame, and all that differ from the one before, with their times."""
+    return [(k / fps, v) for k, v in enumerate(samples) if k == 0 or v != samples[k - 1]]
+
+
+def take_visibility(bpy, start, end, fps):
+    """When objects are rendered whose hide_render is animated: name -> [(seconds, visible)]. From then on those that are
+    ever rendered are there all the time, because the glTF exporter looks at one frame only."""
+    switches = ("hide_render", "hide_viewport")
+    objects = [o for o in bpy.context.scene.objects
+               if o.type not in ("ARMATURE", "EMPTY", "CAMERA") and any(c.data_path == "hide_render" for c in curves(o))]
+    if not objects:
+        return {}
+    samples = {o.name: [] for o in objects}
+    for frame in range(start, end + 1):
+        bpy.context.scene.frame_set(frame)
+        for obj in objects:
+            samples[obj.name].append(not obj.hide_render)
+    for obj in objects:
+        for curve in curves(obj):
+            if curve.data_path in switches:
+                curve.mute = True
+        obj.hide_render = not any(samples[obj.name])
+        obj.hide_viewport = obj.hide_viewport and obj.hide_render
+    return {name: changes(s, fps) for name, s in samples.items() if any(s) and not all(s)}
+
+
+def finish_glb(path, tracks, warnings):
+    """Makes one animation of all those in a .glb, since a scene has one timeline and sora-cli plays one animation, and
+    adds the tracks of take_visibility() to it, for KHR_node_visibility."""
+    data = path.read_bytes()
+    size = struct.unpack_from("<I", data, 12)[0]
+    document = json.loads(data[20:20 + size])
+    if not tracks and len(document.get("animations", [])) < 2:
+        return
+    binary = bytearray(data[28 + size:28 + size + struct.unpack_from("<I", data, 20 + size)[0]])
+    nodes = document["nodes"]
+    channels, samplers, moved = [], [], set()
+    for animation in document.pop("animations", []):
+        for channel in animation["channels"]:
+            what = (channel["target"].get("node"), channel["target"]["path"])
+            if what not in moved:
+                moved.add(what)
+                channels.append({**channel, "sampler": channel["sampler"] + len(samplers)})
+        samplers += animation["samplers"]
+
+    def accessor(values, code, component_type, **more):
+        binary.extend(b"\0" * (-len(binary) % 4))
+        view = {"buffer": 0, "byteOffset": len(binary), "byteLength": struct.calcsize(f"<{len(values)}{code}")}
+        binary.extend(struct.pack(f"<{len(values)}{code}", *values))
+        document["bufferViews"].append(view)
+        document["accessors"].append({"bufferView": len(document["bufferViews"]) - 1, "componentType": component_type,
+                                      "count": len(values), "type": "SCALAR", **more})
+        return len(document["accessors"]) - 1
+
+    for name, track in tracks.items():
+        index = next((i for i, n in enumerate(nodes) if n.get("name") == name and "mesh" in n), None)
+        if index is None:
+            warnings.append(f"{name}: comes and goes, but the .glb has no mesh of that name")
+            continue
+        node = nodes[index]
+        if node.get("children"):  # which Blender goes on to draw, while glTF hides them, too
+            nodes.append({key: node.pop(key) for key in ("mesh", "skin", "weights") if key in node})
+            nodes[-1]["name"] = name
+            node["children"].append(len(nodes) - 1)
+            for channel in channels:
+                if channel["target"].get("node") == index and channel["target"]["path"] == "weights":
+                    channel["target"]["node"] = len(nodes) - 1
+            index, node = len(nodes) - 1, nodes[-1]
+        node.setdefault("extensions", {})["KHR_node_visibility"] = {"visible": track[0][1]}
+        times = [t for t, _ in track]
+        samplers.append({"input": accessor(times, "f", 5126, min=[struct.unpack("<f", struct.pack("<f", times[0]))[0]],
+                                           max=[struct.unpack("<f", struct.pack("<f", times[-1]))[0]]),
+                         "output": accessor([int(v) for _, v in track], "B", 5121), "interpolation": "STEP"})
+        pointer = f"/nodes/{index}/extensions/KHR_node_visibility/visible"
+        channels.append({"sampler": len(samplers) - 1,
+                         "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": pointer}}}})
+        used = document.setdefault("extensionsUsed", [])
+        used += [e for e in ("KHR_node_visibility", "KHR_animation_pointer") if e not in used]
+    if channels:
+        document["animations"] = [{"name": "scene", "channels": channels, "samplers": samplers}]
+    binary.extend(b"\0" * (-len(binary) % 4))
+    document["buffers"][0]["byteLength"] = len(binary)
+    text = json.dumps(document, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    path.write_bytes(struct.pack("<4sIIII", b"glTF", 2, 28 + len(text) + len(binary), len(text), 0x4E4F534A) + text +
+                     struct.pack("<II", len(binary), 0x004E4942) + binary)
+
+
+class ArmaturesOff:
+    """Without the armatures of an object, whose bones the .glb has instead."""
+    def __init__(self, obj):
+        self.shown = [(m, m.show_viewport) for m in obj.modifiers if m.type == "ARMATURE"]
+
+    def __enter__(self):
+        for modifier, _ in self.shown:
+            modifier.show_viewport = False
+
+    def __exit__(self, *_):
+        for modifier, shown in self.shown:
+            modifier.show_viewport = shown
+
+
+def evaluated_mesh(bpy, obj):
+    """A new mesh with the modifiers of an object applied."""
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+
+
+def replace_mesh(obj, mesh):
+    """Gives an object a mesh that has the effect of all its modifiers but the armatures."""
+    obj.data = mesh
+    for modifier in [m for m in obj.modifiers if m.type != "ARMATURE"]:
+        obj.modifiers.remove(modifier)
+
+
+def coordinates(points):
+    values = [0.0] * (3 * len(points))
+    points.foreach_get("co", values)
+    return values
+
+
+def key_values(bpy, objects, start, end):
+    """The values of the shape keys of objects in all frames: name -> key -> [value]."""
+    values = {o.name: {k.name: [] for k in o.data.shape_keys.key_blocks} for o in objects}
+    for frame in range(start, end + 1):
+        bpy.context.scene.frame_set(frame)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for obj in objects:
+            for key in obj.data.shape_keys.evaluated_get(depsgraph).key_blocks:
+                values[obj.name][key.name].append(key.value)
+    bpy.context.scene.frame_set(start)
+    return values
+
+
+def apply_to_shape_keys(bpy, obj, values, start, warnings):
+    """Applies the modifiers of an object to each of its shape keys on its own, and sets keyframes for `values`."""
+    old = obj.data.shape_keys.key_blocks
+    kept = [k for k in old if k == old[0] or not k.mute]
+    names, limits = [k.name for k in kept], {k.name: (k.slider_min, k.slider_max) for k in kept}
+    base = {k.name: k.relative_key.name for k in kept}
+    needed = [k.name for k in old if k in kept or k.name in base.values()]
+    pinned, index, meshes = obj.show_only_shape_key, obj.active_shape_key_index, {}
+    muted = {k.name: k.mute for k in old}
+    with ArmaturesOff(obj):
+        obj.show_only_shape_key = True
+        for name in needed:
+            old[name].mute = False
+            obj.active_shape_key_index = old.find(name)
+            meshes[name] = evaluated_mesh(bpy, obj)
+        obj.show_only_shape_key, obj.active_shape_key_index = pinned, index
+        for key in old:
+            key.mute = muted[key.name]
+    basis = meshes[names[0]]
+    if len({len(m.vertices) for m in meshes.values()}) > 1:
+        warnings.append(f"{obj.name}: its modifiers are lost, they make another mesh of every shape key")
+        for modifier in [m for m in obj.modifiers if m.type != "ARMATURE"]:
+            obj.modifiers.remove(modifier)
+        for mesh in meshes.values():
+            bpy.data.meshes.remove(mesh)
+        return
+    shapes = {name: coordinates(mesh.vertices) for name, mesh in meshes.items()}
+    replace_mesh(obj, basis)
+    for mesh in (m for m in meshes.values() if m != basis):
+        bpy.data.meshes.remove(mesh)
+    for name in names:
+        key = obj.shape_key_add(name=name, from_mix=False)
+        if name == names[0]:
+            continue
+        # Relative to the first one, whatever it was relative to.
+        key.data.foreach_set("co", [r + a - b for r, a, b in zip(shapes[names[0]], shapes[name], shapes[base[name]])])
+        key.slider_min, key.slider_max = limits[name]
+        key.value = values[name][0]
+        if any(v != values[name][0] for v in values[name]):
+            for k, v in enumerate(values[name]):
+                key.value = v
+                key.keyframe_insert("value", frame=start + k)
+
+
+def prepare_shape_keys(bpy, start, end, warnings):
+    """Sees to it that shape keys survive the export, which drops those of objects with modifiers when it applies them.
+    Returns whether it may still do that, for all other objects."""
+    drawn = [o for o in bpy.context.scene.objects if not o.hide_render]
+    shaped = [o for o in drawn if o.type == "MESH" and o.data.shape_keys and len(o.data.shape_keys.key_blocks) > 1]
+    for obj in shaped:
+        if not obj.data.shape_keys.use_relative:
+            warnings.append(f"{obj.name}: shape keys with absolute times are taken for relative ones")
+        if obj.show_only_shape_key:
+            warnings.append(f"{obj.name}: a single shape key is pinned, the export plays all of them")
+    modified = [o for o in shaped if any(m.type != "ARMATURE" for m in o.modifiers)]
+    values = key_values(bpy, modified, start, end) if modified else {}
+    for obj in modified:
+        apply_to_shape_keys(bpy, obj, values[obj.name], start, warnings)
+    if not any(o.modifiers for o in shaped):
+        return True
+    # An armature is left on one of them. Then nothing may be applied by the exporter, so the rest is done here.
+    for obj in drawn:
+        if obj in shaped or not any(m.type != "ARMATURE" for m in obj.modifiers):
+            continue
+        if obj.type == "MESH":
+            with ArmaturesOff(obj):
+                mesh = evaluated_mesh(bpy, obj)
+            replace_mesh(obj, mesh)
+        else:
+            warnings.append(f"{obj.name}: its modifiers are lost, as another object has shape keys and an armature")
+    return False
+
+
+def convert_lights(bpy, warnings, visibility):
+    """Adds an emissive mesh for every visible light, which takes over its track in `visibility`; returns what was made."""
     from mathutils import Vector
 
     lights = [o for o in bpy.context.scene.objects if o.type == "LIGHT" and not o.hide_render]
@@ -177,6 +407,8 @@ def convert_lights(bpy, warnings):
             radiance = sun_radiance(power, angle)
             follow = False
         mesh = emitter(bpy, f"sora_light_{obj.name}", vertices, faces, color, radiance)
+        if obj.name in visibility:
+            visibility[mesh.name] = visibility.pop(obj.name)
         if follow:
             mesh.parent = obj
             if light.type != "AREA":  # the size of a point light does not scale with the object
@@ -187,7 +419,8 @@ def convert_lights(bpy, warnings):
             mesh.location = center + rotation @ Vector((0, 0, distance))
             mesh.rotation_mode = "QUATERNION"
             mesh.rotation_quaternion = rotation
-        made.append({"name": obj.name, "type": light.type, "power": power, "radiance": radiance})
+        made.append({"name": obj.name, "type": light.type, "power": power, "radiance": radiance,
+                     "material": mesh.data.materials[0].name})
     return made
 
 
@@ -239,6 +472,85 @@ def principled(material):
         node, _ = source(output.inputs["Surface"])
         return node if node is not None and node.type == "BSDF_PRINCIPLED" else None
     return None
+
+
+def height_factor(socket):
+    """(scale, offset) if what feeds a socket is scale * z + offset for the direction z of the world's height, else None."""
+    node, output = source(socket)
+    if node is None:
+        return None
+    if node.type == "SEPXYZ":
+        coordinates_, vector = source(node.inputs[0])
+        return (1.0, 0.0) if output.name == "Z" and coordinates_ is not None and coordinates_.type == "TEX_COORD" \
+            and vector.name == "Generated" else None
+    if node.type == "MAP_RANGE" and node.data_type == "FLOAT" and node.interpolation_type == "LINEAR":
+        inner, limits = height_factor(node.inputs[0]), node.inputs[1:5]
+        if inner is None or any(s.is_linked for s in limits):
+            return None
+        from_min, from_max, to_min, to_max = (s.default_value for s in limits)
+        if from_min == from_max:
+            return None
+        slope = (to_max - to_min) / (from_max - from_min)
+        return slope * inner[0], to_min + slope * (inner[1] - from_min)
+    if node.type == "MATH" and node.operation in ("ADD", "MULTIPLY") and not node.use_clamp:
+        for moving, fixed in ((0, 1), (1, 0)):
+            inner = height_factor(node.inputs[moving])
+            if inner is not None and not node.inputs[fixed].is_linked:
+                value = node.inputs[fixed].default_value
+                return (inner[0], inner[1] + value) if node.operation == "ADD" else (inner[0] * value, inner[1] * value)
+    return None
+
+
+def ramp_gradient(stops, factor):
+    """The gradient of a scene file for a colour ramp, as [(position, colour)], over scale * z + offset."""
+    (low, bottom), (high, top) = stops[0], stops[-1]
+    scale, offset = factor
+    ends = sorted([((low - offset) / scale, bottom), ((high - offset) / scale, top)], key=lambda e: e[0])
+    (z0, bottom), (z1, top) = ends
+
+    def at(z):
+        t = min(max((z - z0) / (z1 - z0), 0.0), 1.0)
+        return [a + (b - a) * t for a, b in zip(bottom, top)]
+    # There is nothing above the zenith and below the nadir.
+    from_z, to_z = min(max(z0, -1.0), 1.0), min(max(z1, -1.0), 1.0)
+    if from_z >= to_z:
+        return None
+    return {"top": at(to_z), "bottom": at(from_z), "from_deg": math.degrees(math.asin(from_z)),
+            "to_deg": math.degrees(math.asin(to_z))}
+
+
+def world_light(world, warnings):
+    """What a scene file says about the light of a world: a uniform one, a gradient or nothing."""
+    if world is None:
+        return {}
+    for data in (world, world.node_tree):
+        if data is not None and data.animation_data and data.animation_data.action:
+            warnings.append("the animation of the world is lost, it stays as in the first frame")
+    if world.node_tree is None:
+        return {"environment": list(world.color)}
+    outputs = sorted((n for n in world.node_tree.nodes if n.type == "OUTPUT_WORLD"), key=lambda n: not n.is_active_output)
+    node, _ = source(outputs[0].inputs["Surface"]) if outputs else (None, None)
+    if node is None:
+        return {"environment": [0.0, 0.0, 0.0]}
+    if node.type != "BACKGROUND" or node.inputs["Strength"].is_linked:
+        warnings.append("the world is left out, only a plain Background node is supported")
+        return {}
+    strength = node.inputs["Strength"].default_value
+    ramp, _ = source(node.inputs["Color"])
+    if ramp is None:
+        return {"environment": [c * strength for c in node.inputs["Color"].default_value[:3]]}
+    factor = height_factor(ramp.inputs[0]) if ramp.type == "VALTORGB" else None
+    gradient = None
+    if factor is not None and factor[0] != 0:
+        stops = [(e.position, [c * strength for c in e.color[:3]]) for e in ramp.color_ramp.elements]
+        if len(stops) > 1 and stops[0][0] < stops[-1][0]:
+            gradient = ramp_gradient(stops, factor)
+        if gradient and (len(stops) > 2 or ramp.color_ramp.interpolation != "LINEAR"):
+            warnings.append("the world is a gradient between the first and the last colour of its ramp only")
+    if gradient is None:
+        warnings.append("the world is left out, only one colour or a colour ramp over the height (Generated, Z) is supported")
+        return {}
+    return {"environment_map": {"gradient": gradient}}
 
 
 def usable_image(node, what, warnings):
@@ -411,14 +723,13 @@ def export(args):
     name = args.name or Path(bpy.data.filepath).stem or "scene"
     args.out.mkdir(parents=True, exist_ok=True)
     warnings = []
-    if abs(fps - SORA_FPS) > 1e-3:
-        warnings.append(f"the scene runs at {fps:g} fps; sora-cli shows time k / {SORA_FPS} s for frame k")
     if scene.camera is None:
         warnings.append("no active camera")
     elif scene.camera.data.type != "PERSP":
         warnings.append("only perspective cameras are supported")
     elif scene.camera.data.shift_x or scene.camera.data.shift_y:
         warnings.append("the shift of the camera's lens is lost")
+    visibility = take_visibility(bpy, start, end, fps)
     hide_unrendered(bpy)
     # sora-cli takes the first camera of the file, so the others must not be in it.
     for obj in [o for o in scene.objects if o.type == "CAMERA" and o != scene.camera]:
@@ -426,38 +737,46 @@ def export(args):
     scene.frame_set(start)
     camera, camera_moves = camera_shot(bpy, start, end)
     fill_materials(bpy)
-    lights = convert_lights(bpy, warnings)
-    if not lights:
+    apply = prepare_shape_keys(bpy, start, end, warnings)
+    scene.frame_set(start)
+    lights = convert_lights(bpy, warnings, visibility)
+    light = world_light(scene.world, warnings)
+    if not lights and not light:
         warnings.append("no light; emissive materials, or else a uniform environment, light the scene")
 
     textures, materials = export_textures(bpy, args.out / f"{name}_textures", warnings)
+    materials.update((lamp["material"], {"camera_visible": False}) for lamp in lights)
 
     glb = args.out / f"{name}.glb"
     options = {
         "filepath": str(glb), "export_format": "GLB", "use_renderable": True, "export_cameras": True,
-        "export_lights": False, "export_yup": True, "export_apply": True, "export_skins": True,
-        "export_morph": False, "export_animations": True, "export_animation_mode": "SCENE",
+        "export_lights": False, "export_yup": True, "export_apply": apply, "export_skins": True,
+        "export_morph": True, "export_morph_normal": True, "export_morph_animation": True,
+        "export_animations": True, "export_animation_mode": "SCENE",
         "export_frame_range": True, "export_force_sampling": True, "export_anim_slide_to_zero": True,
         "export_image_format": "NONE",
     }
     known = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
     bpy.ops.export_scene.gltf(**{k: v for k, v in options.items() if k in known})
+    drawn = {o.name for o in scene.objects if not o.hide_render}
+    finish_glb(glb, {thing: track for thing, track in visibility.items() if thing in drawn}, warnings)
 
     # Values in a shot file win on every frame, so a moving camera stays out of it.
-    shot = {"exposure_ev": scene.view_settings.exposure}
+    shot = {"exposure_ev": scene.view_settings.exposure, "fps": fps}
     if camera and not camera_moves:
         shot["camera"] = camera
     (args.out / f"{name}.sora_shot.json").write_text(json.dumps(shot, indent=2) + "\n")
     scene_file = args.out / f"{name}.scene.json"
-    if materials:
-        document = {"gltf": glb.name, "textures": textures, "materials": materials}
+    look = {"look": {"tone_map": "standard"}} if scene.view_settings.view_transform == "Standard" else {}
+    document = {"gltf": glb.name, **light, **look, "textures": textures, "materials": materials}
+    document = {key: value for key, value in document.items() if value}
+    if len(document) > 1:
         scene_file.write_text(json.dumps(document, indent=2) + "\n")
     else:
         scene_file.unlink(missing_ok=True)  # of an export before
     report = {
-        "glb": glb.name, "scene_file": scene_file.name if materials else None, "textures": len(textures),
-        "fps": fps, "frame_start": start, "frame_end": end,
-        "sora_frames": int(math.floor((end - start) / fps * SORA_FPS + 1e-6)) + 1,
+        "glb": glb.name, "scene_file": scene_file.name if len(document) > 1 else None, "textures": len(textures),
+        "fps": fps, "frame_start": start, "frame_end": end, "sora_frames": end - start + 1,
         "width": scene.render.resolution_x * scene.render.resolution_percentage // 100,
         "height": scene.render.resolution_y * scene.render.resolution_percentage // 100,
         "camera_animated": camera_moves, "lights": lights, "warnings": warnings,
@@ -465,7 +784,7 @@ def export(args):
     (args.out / f"{name}.export.json").write_text(json.dumps(report, indent=2) + "\n")
     for warning in warnings:
         print(f"export_blender_to_sora.py: {warning}", file=sys.stderr)
-    scene_option = f"--scene-file {scene_file}" if materials else f"--gltf {glb}"
+    scene_option = f"--scene-file {scene_file}" if len(document) > 1 else f"--gltf {glb}"
     print(f"render with: sora-cli {scene_option} --shot-json {args.out / f'{name}.sora_shot.json'} "
           f"--frames {report['sora_frames']} --width {report['width']} --height {report['height']} "
           f"--out <dir>/{name}.png")
