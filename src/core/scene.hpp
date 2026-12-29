@@ -82,6 +82,14 @@ struct SkyDesc {
 };
 TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width = 512, std::uint32_t height = 256);
 
+// The backdrop of a studio, as an environment map: one colour turns into another between two elevations, evenly with the
+// height of the direction (the sine of the elevation), and goes on unchanged beyond them.
+struct GradientDesc {
+    Vec3 top{1, 1, 1}, bottom{0, 0, 0};
+    float from_deg = -90.0f, to_deg = 90.0f;  // elevations of `bottom` and `top`; 0 is the horizon
+};
+TextureDesc make_gradient(const GradientDesc& gradient);
+
 using MaterialDesc = sora::Material;
 MaterialDesc make_material(Vec3 base_color, float roughness = 0.5f, float metallic = 0.0f,
                            float specular = 1.0f, float ior = 1.5f);
@@ -140,6 +148,10 @@ struct Instance {
     bool visible = true;
     friend bool operator==(const Instance&, const Instance&) = default;
 };
+
+// Is there anything of it to be drawn? A transform that flattens it, such as a scale of zero, has no inverse, which rays
+// need, and leaves nothing to be seen. If either key does that, the instance is left out like one that is not visible.
+bool is_drawn(const Instance& instance);
 
 struct CameraPose {
     Vec3 position, target, up;
@@ -349,7 +361,7 @@ struct Program {
     std::function<SceneDelta(float t)> evaluate;
 };
 
-// Flattened, backend-neutral view of what a snapshot renders. Hidden instances are dropped.
+// Flattened, backend-neutral view of what a snapshot renders. Instances that are not drawn are dropped.
 struct DrawInstance {
     std::uint32_t mesh;      // slot index
     std::uint32_t material;  // slot index

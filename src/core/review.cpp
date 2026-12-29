@@ -105,7 +105,7 @@ std::vector<std::uint32_t> subject_of(const SceneState& state, const Camera& cam
     if (chosen.empty()) return subject_instances(state, camera);
     std::vector<std::uint32_t> visible;
     for (std::uint32_t k : chosen)
-        if (state.instances[k].value && state.instances[k].value->visible) visible.push_back(k);
+        if (state.instances[k].value && is_drawn(*state.instances[k].value)) visible.push_back(k);
     return visible;
 }
 
@@ -176,7 +176,7 @@ std::vector<std::uint32_t> subject_instances(const SceneState& state, const Came
     std::vector<std::uint32_t> solid, behind, sheets, all;
     for (std::uint32_t k = 0; k < state.instances.size(); ++k) {
         const auto& slot = state.instances[k].value;
-        if (!slot || !slot->visible) continue;
+        if (!slot || !is_drawn(*slot)) continue;
         all.push_back(k);
         if (emits(state, *slot)) continue;
         const Bounds b = bounds_of(state, {k});
@@ -267,7 +267,7 @@ std::array<View, 6> review_views(const SceneState& state, float aspect, std::spa
         v.camera.vfov_deg = kFov;
         for (std::uint32_t k = 0; k < state.instances.size(); ++k) {
             const auto& slot = state.instances[k].value;
-            if (!slot || !slot->visible || emits(state, *slot) || std::count(subject.begin(), subject.end(), k)) continue;
+            if (!slot || !is_drawn(*slot) || emits(state, *slot) || std::count(subject.begin(), subject.end(), k)) continue;
             const Mesh& mesh = mesh_of(state, *slot);
             const std::size_t face = largest_face(mesh);
             if (!flat(mesh) || face == mesh.indices.size()) continue;

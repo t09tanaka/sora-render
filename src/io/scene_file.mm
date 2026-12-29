@@ -164,8 +164,9 @@ private:
         auto o = root.object("environment_map");
         if (!o) return radiance.has_value();
         const auto image = o->string("image");
-        auto sky = o->object("sky");
-        if (image.has_value() == sky.has_value()) o->fail("image", "or \"sky\" is needed, and not both");
+        auto sky = o->object("sky"), gradient = o->object("gradient");
+        if (image.has_value() + sky.has_value() + gradient.has_value() != 1)
+            o->fail("image", "or \"sky\" or \"gradient\" is needed, and only one of them");
         const std::optional<Vec3> scale = o->scale("scale");
         const auto scaled = [&scale](TextureDesc map) {
             if (!scale) return map;
@@ -182,6 +183,19 @@ private:
             char variant[96] = "environment";
             if (scale) std::snprintf(variant, sizeof variant, "environment %a %a %a", scale->x, scale->y, scale->z);
             map = cached_image(path, variant, [&] { return scaled(load_image(path, true)); });
+        } else if (gradient) {
+            GradientDesc d;
+            for (const char* key : {"top", "bottom"}) {
+                const auto color = gradient->scale(key);
+                if (!color) gradient->fail(key, "is missing");
+                (key[0] == 't' ? d.top : d.bottom) = *color;
+            }
+            assign(d.from_deg, gradient->number("from_deg"));
+            assign(d.to_deg, gradient->number("to_deg"));
+            if (!(d.from_deg >= -90.0f && d.from_deg < d.to_deg && d.to_deg <= 90.0f))
+                gradient->fail("from_deg", "must be below to_deg, and both from -90 to 90");
+            gradient->finish();
+            map = std::make_shared<const TextureDesc>(scaled(make_gradient(d)));
         } else {
             SkyDesc d;
             assign(d.zenith, sky->triple("zenith"));

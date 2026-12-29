@@ -15,7 +15,7 @@ namespace {
 float scene_radius(const SceneState& state) {
     Vec3 low = vec3(INFINITY), high = vec3(-INFINITY);
     for (const auto& slot : state.instances) {
-        if (!slot.value || !slot.value->visible) continue;
+        if (!slot.value || !is_drawn(*slot.value)) continue;
         const Affine m = lerp(slot.value->transform.open, slot.value->transform.close, 0.5f);
         for (Vec3 p : state.meshes[slot.value->mesh.index].value->data->positions) {
             const Vec3 q = transform_point(m, p);

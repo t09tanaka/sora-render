@@ -198,6 +198,11 @@ Affine operator*(const Affine& a, const Affine& b) {
 }
 MotionTransform still(const Affine& m) { return {m, m}; }
 
+bool is_drawn(const Instance& in) {
+    const auto has_inverse = [](const Affine& m) { return std::isfinite(1.0f / dot(m.c0, cross(m.c1, m.c2))); };
+    return in.visible && has_inverse(in.transform.open) && has_inverse(in.transform.close);
+}
+
 // The negated comparisons also reject cameras that are not finite.
 void validate(const Camera& c) {
     for (const CameraPose& p : {pose_of(c), c.end.value_or(pose_of(c))}) {
@@ -627,7 +632,7 @@ std::uint32_t features(const SceneState& state) {
     if (state.environment_map) bits |= kFeatureEnvironmentMap;
     if (state.sun.enabled && !is_black(state.sun.radiance)) bits |= kFeatureSun;
     for (const auto& slot : state.instances) {
-        if (!slot.value || !slot.value->visible) continue;
+        if (!slot.value || !is_drawn(*slot.value)) continue;
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
         if (state.hidden_from_camera.contains(slot.value->material.index)) bits |= kFeatureHidden;
@@ -649,7 +654,7 @@ std::uint32_t features(const SceneState& state) {
 bool same_lighting(const SceneState& a, const SceneState& b) {
     if (!(a.environment == b.environment && a.sun == b.sun && a.spots == b.spots)) return false;
     const auto emission = [](const SceneState& s, std::size_t slot) {
-        const bool drawn = slot < s.instances.size() && s.instances[slot].value && s.instances[slot].value->visible;
+        const bool drawn = slot < s.instances.size() && s.instances[slot].value && is_drawn(*s.instances[slot].value);
         return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
     };
     // The image that colours the light, or null.
@@ -671,7 +676,7 @@ bool same_lighting(const SceneState& a, const SceneState& b) {
 bool same_light_samples(const SceneState& a, const SceneState& b) {
     if (&a != &b && !(a.materials == b.materials && a.spots == b.spots)) return false;
     const auto light = [](const SceneState& s, std::size_t slot) -> const Instance* {
-        if (slot >= s.instances.size() || !s.instances[slot].value || !s.instances[slot].value->visible) return nullptr;
+        if (slot >= s.instances.size() || !s.instances[slot].value || !is_drawn(*s.instances[slot].value)) return nullptr;
         const Instance& in = *s.instances[slot].value;
         return is_black(s.materials[in.material.index].value->emission) ? nullptr : &in;
     };
@@ -691,7 +696,7 @@ DrawList build_draw_list(const SceneState& state) {
     std::vector<double> weights;
     for (std::uint32_t index = 0; index < state.instances.size(); ++index) {
         const auto& slot = state.instances[index];
-        if (!slot.value || !slot.value->visible) continue;
+        if (!slot.value || !is_drawn(*slot.value)) continue;
         const Instance& in = *slot.value;
         DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index,
                        !state.hidden_from_camera.contains(in.material.index)};

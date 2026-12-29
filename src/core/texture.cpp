@@ -77,4 +77,20 @@ TextureDesc make_sky(const SkyDesc& sky, std::uint32_t width, std::uint32_t heig
     return map;
 }
 
+TextureDesc make_gradient(const GradientDesc& g) {
+    if (!(g.from_deg >= -90.0f && g.from_deg < g.to_deg && g.to_deg <= 90.0f))
+        throw std::invalid_argument("a gradient needs elevations with -90 <= from_deg < to_deg <= 90");
+    // Nothing changes along the horizon. The rows are close enough for a gradient across a narrow view.
+    constexpr std::uint32_t kWidth = 4, kHeight = 1024;
+    const float low = std::sin(g.from_deg * kPi / 180.0f), high = std::sin(g.to_deg * kPi / 180.0f);
+    TextureDesc map{kWidth, kHeight, {}, {}};
+    map.linear.reserve(std::size_t{kWidth} * kHeight * 4);
+    for (std::uint32_t y = 0; y < kHeight; ++y) {
+        const float height = equirect_direction({0.5f, 1.0f - (static_cast<float>(y) + 0.5f) / static_cast<float>(kHeight)}).y;
+        const Vec3 c = lerp(g.bottom, g.top, std::clamp((height - low) / (high - low), 0.0f, 1.0f));
+        for (std::uint32_t x = 0; x < kWidth; ++x) map.linear.insert(map.linear.end(), {c.x, c.y, c.z, 1.0f});
+    }
+    return map;
+}
+
 }  // namespace sora::scene
