@@ -30,9 +30,10 @@ SORA_HD float pixel_spread(CameraBasis c, Vec3 direction, u32 height) {
     return 2.0f * length(c.up) / (float)height * dot(direction, c.forward);
 }
 // The width of the cone behind a scattering event, in units of the root of the solid angle that its density suggests:
-// well inside the lobe, so that nothing visible is lost.
+// well inside the lobe, so that nothing visible is lost. In the path tracing mode that is BrdfSample::filter_pdf and never
+// the density that the ray was drawn with, which may change without changing the image.
 SORA_CONSTANT float kBounceCone = 0.25f;
-SORA_HD float bounce_spread(float pdf) { return pdf > 0.0f ? kBounceCone / f_sqrt(pdf) : 0.0f; }
+SORA_HD float bounce_spread(float filter_pdf) { return filter_pdf > 0.0f ? kBounceCone / f_sqrt(filter_pdf) : 0.0f; }
 
 // Two sides of a parallelogram around the point that is looked up.
 struct TextureFootprint {

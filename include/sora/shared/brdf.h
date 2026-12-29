@@ -61,6 +61,10 @@ struct BrdfSample {
     Vec3 wi;
     Vec3 weight;  // f * cos / pdf
     float pdf;    // zero when the sample is invalid
+    // The density that texture filters take for the width of the lobe, see bounce_spread(). It belongs to the image that
+    // is estimated, not to the estimator: that of drawing wi as this version does, whatever draws it. A sampler that takes
+    // another density for `pdf` leaves this one as it is, or textures would be blurred differently.
+    float filter_pdf;
 };
 
 SORA_HD float ggx_alpha(float roughness) { return f_max(roughness * roughness, 0.002f); }
@@ -156,7 +160,7 @@ SORA_HD BrdfSample sample_brdf(Material m, Vec3 wo, float u_lobe, Sample2 u) {
     BrdfSample s;
     s.wi = vec3(0.0f, 0.0f, 1.0f);
     s.weight = vec3(0.0f);
-    s.pdf = 0.0f;
+    s.pdf = s.filter_pdf = 0.0f;
     if (wo.z <= 0.0f) return s;
     if (u_lobe < specular_probability(m, wo.z)) {
         Vec3 h = sample_ggx_vndf(wo, ggx_alpha(m.roughness), u);
@@ -167,7 +171,7 @@ SORA_HD BrdfSample sample_brdf(Material m, Vec3 wo, float u_lobe, Sample2 u) {
     if (s.wi.z <= 0.0f) return s;
     BrdfEval e = eval_brdf(m, wo, s.wi);
     if (e.pdf <= 0.0f) return s;
-    s.pdf = e.pdf;
+    s.pdf = s.filter_pdf = e.pdf;
     s.weight = e.f * (s.wi.z / e.pdf);
     return s;
 }

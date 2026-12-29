@@ -11,6 +11,11 @@ Speed is measured in separate renders that write no images, with --profile off; 
 builds take turns, without it the candidate is compared with the time that was locked. Speed decides the exit
 code only with --min-speedup.
 
+A run with fewer samples than the baseline gets --texture-filter-spp with those of the baseline: textures are blurred
+the less the more samples there are, so it would otherwise be scored on another image than the baseline was.
+Options of --cli-args that begin with --texture-filter win over that: a build that does not know the option yet needs
+--cli-args='--texture-filter on'.
+
 Exit codes: 0 pass, 1 quality (or speed) gate failed, 2 the gate could not run or could not judge.
 Everything is written under bench/pt_gate/<scene>/ (not tracked). Needs numpy.
 """
@@ -219,13 +224,16 @@ class Gate:
         if not 0 <= args.seed <= bench.GOLDEN_SEED - frames:
             raise bench.BenchError(
                 f"--seed must be in [0, {bench.GOLDEN_SEED - frames}] to stay apart from the golden")
-        builds = {"candidate": (self.cli, args.cli_args)}
+        cli_args = list(args.cli_args)
+        if spp != baseline["spp"] and not any(a.startswith("--texture-filter") for a in cli_args):
+            cli_args += ["--texture-filter-spp", str(baseline["spp"])]
+        builds = {"candidate": (self.cli, cli_args)}
         if args.baseline_cli:
             builds["baseline"] = (self.binary(args.baseline_cli), args.baseline_cli_args)
         with bench.staging(runs) as stage:
             out = stage / "run"
             out.mkdir()
-            images, counters, exposure, exit_code = self.render(out, size, frames, spp, args.seed, args.cli_args)
+            images, counters, exposure, exit_code = self.render(out, size, frames, spp, args.seed, cli_args)
             if exposure != manifest["exposure_ev"]:
                 raise bench.BenchError(f"exposure_ev is {exposure}, the golden's {manifest['exposure_ev']}: --lock --force")
             metrics = {**score(images, reference, exposure), **counters}
@@ -247,7 +255,7 @@ class Gate:
                 gates["speedup"] = bench.at_least(speedup, args.min_speedup)
             record = {
                 "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                "label": args.label, "git": bench.git_revision(), "cli_args": args.cli_args,
+                "label": args.label, "git": bench.git_revision(), "cli_args": cli_args,
                 "spp": spp, "seed": args.seed, "resolution": list(size), "frames": frames,
                 "steady_ms_per_frame": steady, "compared_with_ms": against,
                 "compared_with": "--baseline-cli, in turns" if args.baseline_cli else "locked baseline",

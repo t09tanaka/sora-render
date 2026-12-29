@@ -698,6 +698,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     Sample2 lobe = path_random(frame, wave, path, dim + kDimLobeAndRoulette);
     Vec3 wi, next_origin = origin;
     float pdf, way = kNoStraightWay;
+    float filter_pdf;  // what texture filters take for it, see BrdfSample
     MirrorPath mirrored;
     mirrored.density = vec3(0.0f);
     mirrored.receiver = receiver ? 1 : 0;
@@ -706,7 +707,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         const GlassSample s =
             sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
         wi = s.wi;
-        pdf = kDeltaPdf;
+        pdf = filter_pdf = kDeltaPdf;
         if (kMirrors && mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi)) {
             mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
             way = 0.0f;  // light samples by way of this mirror go on through panes
@@ -731,6 +732,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         if (behind ? height >= 0.0f : height <= 0.0f) return out;
         throughput = throughput * s.weight;
         pdf = s.pdf;
+        filter_pdf = s.filter_pdf;
         if (mirror > 0.0f && !behind) mirror_pdf = pdf;
         if (behind) mirrored.receiver = 0;
         if (behind) next_origin = origin_behind;
@@ -744,6 +746,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         if (dot(normals.geometric, wi) <= 0.0f) return out;
         throughput = throughput * s.weight;
         pdf = kGlass ? s.pdf * (1.0f - material.transmission) : s.pdf;
+        filter_pdf = kGlass ? s.filter_pdf * (1.0f - material.transmission) : s.filter_pdf;
         if (mirror > 0.0f) mirror_pdf = pdf;
         if (medium == kNoMedium) way = 0.0f;
     }
@@ -758,7 +761,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         mirrors->paths[path] = mirrored;
     }
     if (kTextures) {
-        if (!(way > 0.0f)) cone.spread += frame.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
+        if (!(way > 0.0f)) cone.spread += frame.cone_scale * bounce_spread(filter_pdf);  // unless straight on through a pane
         cones[path] = cone;
     }
     if (kPanes) straight[path] = way;

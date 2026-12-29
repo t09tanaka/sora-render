@@ -296,14 +296,14 @@ SORA_HD BrdfSample sample_surface(Material m, Vec3 wo, float eta, float u_lobe, 
     BrdfSample s;
     s.wi = vec3(0.0f, 0.0f, 1.0f);
     s.weight = vec3(0.0f);
-    s.pdf = 0.0f;
+    s.pdf = s.filter_pdf = 0.0f;
     if (wo.z <= 0.0f) return s;
     s.wi = u_lobe < m.transmission
                ? sample_rough_glass(m, wo, eta, u_lobe / m.transmission, u)
                : sample_layers(m, wo, (u_lobe - m.transmission) / (1.0f - m.transmission), u);
     ScatterEval e = eval_surface(m, wo, s.wi, eta);
     if (!(e.pdf > 0.0f)) return s;
-    s.pdf = e.pdf;
+    s.pdf = s.filter_pdf = e.pdf;
     // Where the smooth glass has been chosen instead, the caller deals with it, so only the rest is weighed here.
     s.weight = e.value / e.pdf;
     return s;

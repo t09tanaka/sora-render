@@ -37,6 +37,7 @@ void validate(const RenderConfig& c) {
         throw std::invalid_argument("albedo and normal images need the path tracing mode");
     if (c.manifold_nee && c.mode != RenderMode::kPathTrace)
         throw std::invalid_argument("light samples by way of mirrors need the path tracing mode");
+    if (c.texture_filter_spp > (1u << 20)) throw std::invalid_argument("the texture filter takes at most 1048576 spp");
     if (c.sampler > kSamplerBlueNoise) throw std::invalid_argument("unknown sampler");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
     if (c.max_wave_rays == 0 || c.max_wave_rays > kMaxWaveRays)
@@ -96,7 +97,8 @@ FrameParams make_frame_params(const RenderConfig& c, const scene::SceneState& st
     f.environment_tex = state.environment_map ? scene::kEnvironmentView : kNoTexture;
     // Samples share the pixel, so each stands for less of it the more there are, and the image converges to the
     // unfiltered one.
-    if (c.texture_filter) f.cone_scale = 1.0f / std::sqrt(static_cast<float>(std::max(c.spp, c.image_spp)));
+    const std::uint32_t filter_spp = c.texture_filter_spp > 0 ? c.texture_filter_spp : std::max(c.spp, c.image_spp);
+    if (c.texture_filter) f.cone_scale = 1.0f / std::sqrt(static_cast<float>(filter_spp));
     f.lens = scene::camera_lens(camera);
     // The fast mode is a plain pinhole, without distortion.
     if (c.mode == RenderMode::kPathTrace) f.optics = scene::camera_optics(camera);

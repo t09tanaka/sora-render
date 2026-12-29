@@ -555,10 +555,69 @@ void test_fast_mode() {
 
 }  // namespace
 
+// The density that sets the width of texture filters is a part of the image, so the chances of the lobes and what they are
+// for are copied here. Neither may follow when sample_surface() learns to draw directions in another way.
+double filter_density(const Material& m, Vec3 wo, Vec3 wi, float eta) {
+    const double coat = coat_fresnel(m, wo.z), rim = m.sheen * std::pow(1.0 - wo.z, 3), base = (1 - coat) * (1 - rim);
+    const double below = base * (1.0 - m.metallic) * (1.0 - fresnel_dielectric(m, wo.z));
+    const double inside = below * m.subsurface * luminance(m.subsurface_color);
+    const bool sheet = m.thin != 0 && m.subsurface > 0;
+    double chance[4] = {coat, base * luminance(fresnel_specular(m, wo.z)),
+                        below * (1.0 - m.subsurface) * luminance(m.base_color) + (sheet ? 0 : inside) + (1 - coat) * rim,
+                        sheet ? inside : 0};  // coat, specular, diffuse, back
+    const double least = 0.1 * (chance[0] + chance[1] + chance[2] + chance[3]);
+    double sum = 0;
+    for (double& c : chance) sum += c = c > 0 ? std::max(c, least) : 0;
+    double density = chance[wi.z < 0 ? 3 : 2] / sum * std::abs(wi.z) / kPi;
+    if (wi.z > 0) {
+        const Vec3 h = normalize(wo + wi);
+        const Widths wide = ggx_widths(m);
+        const float a = ggx_alpha(m.clearcoat_roughness);
+        density += chance[1] / sum * ggx_d(h, wide) / (4.0 * wo.z * (1.0 + ggx_lambda(wo, wide)));
+        density += chance[0] / sum * ggx_d(h, a) / (4.0 * wo.z * (1.0 + ggx_lambda(wo, a)));
+    }
+    density *= 1.0 - m.transmission;
+    if (!rough_glass(m)) return density;
+    const bool reflected = wi.z > 0;
+    Vec3 h = normalize(reflected ? wo + wi : wo * eta + wi);
+    if (h.z < 0) h = -h;
+    const float a = ggx_alpha(m.transmission_roughness);
+    const double cos_o = dot(wo, h), cos_i = dot(wi, h), mirrored = fresnel_refraction(dot(wo, h), eta).reflectance;
+    if (cos_o <= 0 || (reflected ? cos_i <= 0 : cos_i >= 0)) return density;  // no microfacet sends light that way
+    const double normal = ggx_d(h, a) * cos_o / ((1.0 + ggx_lambda(wo, a)) * wo.z);
+    return density + m.transmission * normal * (reflected ? mirrored / (4 * cos_o)
+                                                          : (1 - mirrored) * -cos_i / std::pow(eta * cos_o + cos_i, 2));
+}
+
+void test_texture_filter_density() {
+    std::vector<Named> list = white_materials();
+    for (Named& n : list) n.m.base_color = {0.9f, 0.5f, 0.1f}, n.m.subsurface_color = {0.2f, 0.7f, 0.3f};
+    MaterialDesc mixed = list.back().m;
+    mixed.transmission = 0.4f;
+    mixed.transmission_roughness = 0.5f;
+    list.push_back({"mixed with frosted glass", mixed});
+    for (float roughness : {0.45f, 0.7f, 1.0f}) list.push_back({"frosted glass", frosted(roughness)});
+    double worst = 0;
+    for (const Named& n : list)
+        for (float eta : {1 / n.m.ior, n.m.ior})
+            for (int i = 0; i < 400; ++i) {
+                Vec3 wo = direction();
+                wo = normalize(vec3(wo.x, wo.y, std::abs(wo.z) + 0.05f));
+                const BrdfSample s = sample_surface(n.m, wo, eta, uniform(), uniform2());
+                if (s.pdf <= 0) continue;
+                const double expected = filter_density(n.m, wo, s.wi, eta), off = std::abs(s.filter_pdf - expected) / expected;
+                if (off > 1e-3) std::printf("  %s: %g, expected %g\n", n.name, s.filter_pdf, expected);
+                worst = std::max(worst, off);
+            }
+    std::printf("density for texture filters off by %.2e at most\n", worst);
+    CHECK(worst < 1e-3);
+}
+
 int main() {
     metal = hal::make_metal_backend();
     cpu = hal::make_cpu_backend();
     test_lobes();
+    test_texture_filter_density();
     test_split();
     test_albedo_fit();
     test_normals();

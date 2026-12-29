@@ -781,13 +781,14 @@ private:
         Sample2 lobe = random(w, path, dim + kDimLobeAndRoulette);
         Vec3 wi, next_origin = origin;
         float pdf, way = kNoStraightWay;
+        float filter_pdf;  // what texture filters take for it, see BrdfSample
         MirrorPath mirrored{vec3(0.0f), receiver ? 1u : 0u};
         float mirror_pdf = 0.0f;  // chance of this scattering, if light samples may have come by it
         if (has(kFeatureGlass) && lobe.x < material.transmission && !rough_glass(material)) {
             const GlassSample s =
                 sample_glass(normals.geometric, normals.shading, wo, eta, lobe.x / material.transmission);
             wi = s.wi;
-            pdf = kDeltaPdf;
+            pdf = filter_pdf = kDeltaPdf;
             if (mirror < 0.0f && !s.refracted && mirrors_at(normals.shading, wo, wi)) {
                 mirror_pdf = material.transmission * fresnel_refraction(f_min(dot(normals.shading, wo), 1.0f), eta).reflectance;
                 way = 0.0f;  // light samples by way of this mirror go on through panes
@@ -811,6 +812,7 @@ private:
             if (behind ? height >= 0.0f : height <= 0.0f) return;
             throughput = throughput * s.weight;
             pdf = s.pdf;
+            filter_pdf = s.filter_pdf;
             if (mirror > 0.0f && !behind) mirror_pdf = pdf;
             if (behind) {
                 mirrored.receiver = 0u;
@@ -826,6 +828,7 @@ private:
             if (dot(normals.geometric, wi) <= 0.0f) return;
             throughput = throughput * s.weight;
             pdf = has(kFeatureGlass) ? s.pdf * (1.0f - material.transmission) : s.pdf;
+            filter_pdf = has(kFeatureGlass) ? s.filter_pdf * (1.0f - material.transmission) : s.filter_pdf;
             if (mirror > 0.0f) mirror_pdf = pdf;
             if (medium == kNoMedium) way = 0.0f;
         }
@@ -840,7 +843,7 @@ private:
             mirror_paths_[path] = mirrored;
         }
         straight_[path] = way;
-        if (!(way > 0.0f)) cone.spread += frame_.cone_scale * bounce_spread(pdf);  // unless straight on through a pane
+        if (!(way > 0.0f)) cone.spread += frame_.cone_scale * bounce_spread(filter_pdf);  // unless straight on through a pane
         cones_[path] = cone;
         next.push({next_origin, 1e30f, wi, path});
     }

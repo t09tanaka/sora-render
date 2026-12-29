@@ -275,6 +275,22 @@ void test_parts() {
     hal::RenderOutput out;
     hal::render_in_steps(recorder, p.session, settings(4, 64, 1), 8, [](float, float) { return SceneDelta{}; }, out);
     CHECK(recorder.scales == std::vector<float>(8, 0.125f));
+
+    // The number of samples that the filter reckons with can be held still, at less and at more than there are.
+    hal::RenderConfig c = settings(4, 64, 1);
+    const auto scale = [&](std::uint32_t spp, std::uint32_t filter_spp) {
+        c.spp = spp;
+        c.texture_filter_spp = filter_spp;
+        return hal::make_frame_params(c, *recorder.state, 0).cone_scale;
+    };
+    CHECK(scale(16, 0) == 0.25f && scale(64, 0) == 0.125f && scale(64, 64) == 0.125f);
+    for (std::uint32_t spp : {1u, 7u, 16u, 1024u}) CHECK(scale(spp, 16) == 0.25f);
+    recorder.scales.clear();
+    c.spp = 64;
+    hal::render_in_steps(recorder, p.session, c, 8, [](float, float) { return SceneDelta{}; }, out);
+    CHECK(recorder.scales == std::vector<float>(8, 0.25f));
+    c.texture_filter = false;
+    CHECK(scale(64, 16) == 0.0f);
 }
 
 Program floor_scene(bool pattern, bool bumpy) {
