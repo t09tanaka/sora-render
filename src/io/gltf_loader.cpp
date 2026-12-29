@@ -707,10 +707,6 @@ public:
             warn(std::string(key) + ": a texture without a PNG or JPEG image is not supported");
             return kNoTexture;
         }
-        if (!can_decode_images()) {
-            warn("images are only supported on macOS, textures are left out");
-            return kNoTexture;
-        }
         const Coordinates coordinates = load_coordinates(*info);
         if (!(uv.value_or(coordinates) == coordinates))
             warn("the textures of a material must share their texture coordinates, only one set is used");

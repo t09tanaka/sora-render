@@ -1,9 +1,13 @@
 // Scene files: JSON that names meshes, textures and materials and places them. Format: docs/SCENE_FILE.md.
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "core/bevel.hpp"
 #include "core/builtin_scenes.hpp"
@@ -518,9 +522,9 @@ private:
 }  // namespace
 
 SceneFile load_scene_file(const std::string& path) {
-    @autoreleasepool {
-        return Reader(path).load(JsonObject::load(path, "scene JSON"));
-    }
+    std::optional<SceneFile> file;
+    in_memory_pool([&] { file = Reader(path).load(JsonObject::load(path, "scene JSON")); });
+    return std::move(*file);
 }
 
 scene::Program load_scene(const std::string& path) { return std::move(load_scene_file(path).scene.program); }
