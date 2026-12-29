@@ -207,6 +207,8 @@ public:
     SceneDelta& set_material(Handle<MaterialDesc> h, MaterialDesc material);
     // Materials refer to a texture by the index of its handle.
     SceneDelta& set_texture(Handle<TextureDesc> h, TextureDesc texture);
+    // The same, of an image that others hold as well.
+    SceneDelta& share_texture(Handle<TextureDesc> h, std::shared_ptr<const TextureDesc> texture);
     SceneDelta& set_instance(Handle<Instance> h, Instance instance);
     // Attribute edits; the target must already exist.
     SceneDelta& set_points(Handle<Mesh> h, std::vector<Vec3> positions, std::vector<Vec3> normals = {});
@@ -218,6 +220,7 @@ public:
     SceneDelta& set_environment(Vec3 radiance);
     // Equirectangular; added to the uniform environment.
     SceneDelta& set_environment_map(TextureDesc map);
+    SceneDelta& share_environment_map(std::shared_ptr<const TextureDesc> map);
     SceneDelta& remove_environment_map();
     SceneDelta& set_fog(FogDesc fog);
     // Shines on top of the environment. A scene has no sun until it gets one.

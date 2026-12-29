@@ -1,4 +1,5 @@
 #include "io/gltf_loader.hpp"
+#include "core/asset_cache.hpp"
 #include "core/builtin_scenes.hpp"
 #include "io/io.hpp"
 
@@ -265,6 +266,15 @@ std::string percent_decode(std::string_view uri) {
     return out;
 }
 
+// The file that a "uri" other than a data URI stands for.
+std::filesystem::path uri_path(const std::string& uri, const std::filesystem::path& directory) {
+    // A model file must not make the renderer read files elsewhere.
+    const std::filesystem::path relative = percent_decode(uri);
+    if (relative.is_absolute() || std::find(relative.begin(), relative.end(), "..") != relative.end())
+        fail("uri must stay below the directory of the file: " + uri);
+    return directory / relative;
+}
+
 // The bytes behind the "uri" of a buffer or an image.
 Bytes read_uri(const std::string& uri, const std::filesystem::path& directory) {
     if (uri.starts_with("data:")) {
@@ -273,11 +283,7 @@ Bytes read_uri(const std::string& uri, const std::filesystem::path& directory) {
             fail("only base64 data URIs are supported");
         return base64(std::string_view(uri).substr(comma + 1));
     }
-    // A model file must not make the renderer read files elsewhere.
-    const std::filesystem::path relative = percent_decode(uri);
-    if (relative.is_absolute() || std::find(relative.begin(), relative.end(), "..") != relative.end())
-        fail("uri must stay below the directory of the file: " + uri);
-    return read_file(directory / relative);
+    return read_file(uri_path(uri, directory));
 }
 
 std::vector<Bytes> load_buffers(const Json& root, const std::filesystem::path& directory, std::optional<Bytes> bin) {
@@ -610,7 +616,7 @@ public:
         const auto [it, inserted] = known_.try_emplace({*image, read}, kNoTexture);
         if (inserted) {
             const auto handle = session_->reserve_texture();
-            delta_->set_texture(handle, load(*image, read));
+            delta_->share_texture(handle, load(*image, read));
             it->second = handle.index;
         }
         return it->second;
@@ -618,17 +624,26 @@ public:
 
 private:
     void warn(const std::string& what) { warn_once(*warnings_, what); }
-    scene::TextureDesc load(std::size_t index, Read read) const {
+    // An image in a file of its own is shared by the renders of a process; one inside the glTF file is not.
+    std::shared_ptr<const scene::TextureDesc> load(std::size_t index, Read read) const {
         const Json& image = doc_->root.list("images")[index];
         const Json* uri = image.find("uri");
+        if (uri && !uri->string.starts_with("data:")) {
+            const std::filesystem::path path = uri_path(uri->string, doc_->directory);
+            return scene::cached_image(path.string(), "gltf " + std::to_string(static_cast<int>(read)),
+                                       [&] { return decode(read_file(path), index, read); });
+        }
         Bytes file;
         std::span<const std::uint8_t> bytes;
         if (uri) bytes = file = read_uri(uri->string, doc_->directory);
         else bytes = doc_->view(image);
+        return std::make_shared<const scene::TextureDesc>(decode(bytes, index, read));
+    }
+    static scene::TextureDesc decode(std::span<const std::uint8_t> bytes, std::size_t index, Read read) {
         scene::TextureDesc t = decode_image(bytes, read != Read::Data, "glTF image " + std::to_string(index));
         if (read == Read::OpaqueColor) {
-            for (auto* bytes : {&t.srgb8, &t.unorm8})
-                for (std::size_t i = 3; i < bytes->size(); i += 4) (*bytes)[i] = 255;
+            for (auto* channels : {&t.srgb8, &t.unorm8})
+                for (std::size_t i = 3; i < channels->size(); i += 4) (*channels)[i] = 255;
             for (std::size_t i = 3; i < t.linear.size(); i += 4) t.linear[i] = 1.0f;
         }
         return t;

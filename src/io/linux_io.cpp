@@ -175,4 +175,58 @@ LensProfile load_lens_profile(const std::string& path) {
     return p;
 }
 
+void in_memory_pool(const std::function<void()>& work) { work(); }
+
+std::vector<BatchJob> load_batch(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("cannot read " + path);
+    const std::string text(std::istreambuf_iterator<char>(file), {});
+    std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(json_tokener_new(), json_tokener_free);
+    if (!parser) throw std::bad_alloc();
+    json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT);
+    std::unique_ptr<json_object, decltype(&json_object_put)> root(
+        json_tokener_parse_ex(parser.get(), text.c_str(), -1), json_object_put);
+    if (json_tokener_get_error(parser.get()) != json_tokener_success ||
+        !json_object_is_type(root.get(), json_type_array) || json_object_array_length(root.get()) == 0 ||
+        text.find('\0') != std::string::npos || text.find("\\u0000") != std::string::npos)
+        throw std::runtime_error("batch JSON: the root must be an array of jobs");
+    std::vector<BatchJob> jobs;
+    for (std::size_t i = 0; i < json_object_array_length(root.get()); ++i) {
+        const std::string where = "batch JSON: job " + std::to_string(i) + ": ";
+        json_object* item = json_object_array_get_idx(root.get(), i);
+        if (!json_object_is_type(item, json_type_object)) throw std::runtime_error(where + "must be an object");
+        BatchJob job;
+        std::vector<std::string> extra;
+        json_object_object_foreach(item, name, value) {
+            const std::string key(name);
+            const auto string = [&](json_object* v) -> std::string {
+                if (!json_object_is_type(v, json_type_string)) throw std::runtime_error(where + key + " must be a string");
+                return json_object_get_string(v);
+            };
+            if (key == "extra_args") {
+                if (!json_object_is_type(value, json_type_array))
+                    throw std::runtime_error(where + "extra_args must be an array of strings");
+                for (std::size_t k = 0; k < json_object_array_length(value); ++k)
+                    extra.push_back(string(json_object_array_get_idx(value, k)));
+                continue;
+            }
+            const bool is_number = key == "frames" || key == "width" || key == "height" || key == "spp" ||
+                                   key == "seed" || key == "warmup";
+            if (!is_number && key != "scene" && key != "scene_file" && key != "gltf" && key != "out" &&
+                key != "frame_range" && key != "mode")
+                throw std::runtime_error(where + key + " is not a known key");
+            std::string flag = "--" + key;
+            for (char& c : flag)
+                if (c == '_') c = '-';
+            job.args.push_back(flag);
+            if (is_number && !json_object_is_type(value, json_type_int) && !json_object_is_type(value, json_type_double))
+                throw std::runtime_error(where + key + " must be a number");
+            job.args.push_back(is_number ? std::string(json_object_get_string(value)) : string(value));
+        }
+        job.args.insert(job.args.end(), extra.begin(), extra.end());
+        jobs.push_back(std::move(job));
+    }
+    return jobs;
+}
+
 }  // namespace sora::io

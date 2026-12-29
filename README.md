@@ -110,6 +110,8 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--frames <n>` | frames 0 to n - 1; adds `_0000` and so on to file names |
 | `--frame-range <start>:<n>` | the same for `n` frames from `start` on, see [below](#long-sequences-and-several-machines) |
 | `--warmup <n>` | `fast` mode: up to `n` frames before the first one are rendered, but not written |
+| `--check-temporal`, `--freeze-frames <n>` | look for flashes, frozen runs and broken frames while a sequence is rendered |
+| `--batch <jobs.json>`, `--cache-mib <n>` | several shots in one process, see [below](#long-sequences-and-several-machines) |
 | `--export-scene-json` | scene, materials and camera track for other renderers |
 | `--diagnostics-json` | statistics file; the same JSON always goes to stdout |
 | `--profile on` | time every stage (`pt`) or kernel (`fast`), which makes the frame a little slower |
@@ -263,7 +265,9 @@ An agent that writes scenes gets what it needs without reading this file:
 # what is wrong with the meshes, and where the subject is in each frame; exit 4 if it is not good enough
 ./build/sora-cli --scene-file scene.json --dry-run --strict --lint --check-framing --frames 48
 
-# flashes, frozen runs and blank frames in a finished sequence or video; video needs ffmpeg and ffprobe
+# the same as the next command, on the frames as they are rendered: "temporal_qa" in the JSON, exit 4 with --strict
+./build/sora-cli --scene-file scene.json --frames 48 --check-temporal --strict --out out/seq/f.qoi
+# flashes, frozen runs and blank frames in a finished sequence (PNG or QOI) or video; video needs ffmpeg and ffprobe
 python3 scripts/temporal_qa.py out/seq --strict
 # CC0 HDRIs, models and textures of Poly Haven, with the snippet of scene.json that uses them
 python3 scripts/polyhaven.py search rock --type models
@@ -286,6 +290,20 @@ python3 scripts/distributed_render.py --local 1 --ssh user@node-1 --ssh node-2:/
   --frame-range 0:1024 --out out/frame.qoi --baseline bench/blender_baseline.json \
   -- --scene multilight --mode fast --spp 1
 ```
+
+Several shots in one process, which decodes and mipmaps each image file only once, however many shots use it:
+
+```sh
+cat > jobs.json <<'JSON'
+[{"scene_file": "examples/still_life.json", "out": "out/a/f.qoi", "frames": 48, "mode": "fast", "warmup": 8},
+ {"scene_file": "examples/sun_shafts.json", "out": "out/b/f.qoi", "frames": 48, "extra_args": ["--spp", "64"]}]
+JSON
+./build/sora-cli --batch jobs.json --check-temporal --strict
+```
+
+`sora-cli spec motion` lists the keys of a job and what comes out. The images are kept in host memory, up to
+`--cache-mib` (default 2048); every job still has a renderer of its own, so GPU memory and `SORA_MAX_GPU_MIB` are as
+for a single run. Images inside a `.glb` or a data URI are not shared.
 
 The fast mode lives on its history. A sequence that starts without one takes 64 samples per pixel for its first
 frame; `--warmup` replaces that frame, wherever the sequence has earlier ones, by cheap ones that nobody sees, 16

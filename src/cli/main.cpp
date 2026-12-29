@@ -1,6 +1,6 @@
 // sora-cli: headless front end. Exit codes: 0 success, 1 runtime failure, 2 usage error,
 // 3 rendered but the result contains NaN / Inf samples or inconsistent ray times, 4 refused by --strict before
-// rendering.
+// rendering, or after it because of --check-temporal.
 // `sora-cli spec [topic]` describes all of it briefly, for programs that drive this one.
 #include <algorithm>
 #include <array>
@@ -21,8 +21,10 @@
 #include <vector>
 
 #include "cli/spec.hpp"
+#include "core/asset_cache.hpp"
 #include "core/builtin_scenes.hpp"
 #include "core/review.hpp"
+#include "core/temporal_qa.hpp"
 #include "hal/denoise.hpp"
 #include "hal/render_backend.hpp"
 #include "io/contact_sheet.hpp"
@@ -46,6 +48,7 @@ constexpr auto kDefaultBackend = "cpu";
 constexpr double kGltfFps = 24.0;
 
 constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file <file.json> | --gltf <file>) [options]
+       sora-cli --batch <jobs.json> [--strict] [--check-temporal] [--freeze-frames n] [--cache-mib n]
        sora-cli spec [scene|camera|film|lighting|motion|qa]   a short description for agents
   --scene <furnace|cornell|multilight|moving_shadow|cinema_rain>
   --scene-file <file.json>     a scene of your own instead, see docs/SCENE_FILE.md; may contain a glTF file
@@ -109,6 +112,10 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --frame-range <start>:<n>    n frames from `start` on, numbered likewise: part of a long sequence
   --warmup <n>                 fast mode: renders up to n frames before the first one, but does not
                                write them; a part of a sequence needs them to begin with a history
+  --check-temporal             with --frames or --frame-range: flashes, frozen runs and broken frames, looked for
+                               as the frames are rendered, in "temporal_qa" of the JSON; with --strict, exit 4
+                               after they have been written
+  --freeze-frames <n>          identical frames in a row that --check-temporal calls frozen, default: 15
   --export-scene-json <file>   scene, materials and the whole camera track; renders nothing
                                unless an image or diagnostics output is also requested
   --diagnostics-json <file>    machine-readable statistics
@@ -119,6 +126,11 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                off is for unfiltered references with many samples
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
+  --batch <jobs.json>          renders the shots of an array of jobs in one process, one after another, and keeps
+                               the images of their files between them. Keys of a job: scene, scene_file, gltf, out,
+                               frames, frame_range, width, height, mode, spp, seed, warmup, extra_args (any other
+                               flags). Prints one JSON summary; exit status that of the first job that failed
+  --cache-mib <n>              host memory that --batch keeps images in, default: 2048; 0 keeps none
   --strict                     render nothing and exit with code 4 if the mode leaves out something that
                                the scene has, or if it needs more GPU memory than SORA_MAX_GPU_MIB allows
   --dry-run                    render nothing; report what would be left out and an estimate of the
@@ -157,7 +169,8 @@ struct Options {
     std::optional<std::uint32_t> frame, frames;
     std::optional<FrameRange> range;  // also set by `frames`; output names are numbered
     std::uint32_t warmup = 0;
-    bool preview = false, lint = false, check_framing = false;
+    bool preview = false, lint = false, check_framing = false, check_temporal = false;
+    std::optional<std::uint32_t> freeze_frames;
     bool auto_mode = false;  // of a preview: fast, unless the scene turns out to need pt
     std::string contact_sheet;
     std::vector<std::string> subject;
@@ -305,6 +318,10 @@ Options parse(int argc, char** argv) {
             (flag == "--strict" ? o.strict : o.dry_run) = true;
             continue;
         }
+        if (flag == "--check-temporal") {
+            o.check_temporal = true;
+            continue;
+        }
         if (flag == "--preview" || flag == "--lint" || flag == "--check-framing") {
             (flag == "--preview" ? o.preview : flag == "--lint" ? o.lint : o.check_framing) = true;
             continue;
@@ -318,6 +335,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--width") o.config.width = parse_count(flag, value), width_given = true;
         else if (flag == "--height") o.config.height = parse_count(flag, value), height_given = true;
         else if (flag == "--contact-sheet") o.contact_sheet = value;
+        else if (flag == "--freeze-frames") o.freeze_frames = parse_count(flag, value);
         else if (flag == "--subject") add_names(o.subject, flag, value);
         else if (flag == "--safe") rules().safe = parse_safe(flag, value);
         else if (flag == "--min-fill") rules().min_fill = parse_strength(flag, value);
@@ -435,6 +453,10 @@ Options parse(int argc, char** argv) {
     if (o.range && o.range->count > UINT32_MAX - o.range->first) throw UsageError{"frame numbers must fit in 32 bits"};
     if (!o.contact_sheet.empty() && o.range && o.range->count > 1) throw UsageError{"--contact-sheet shows one frame"};
     if (o.warmup > 0 && o.config.mode != sora::hal::RenderMode::kFast) throw UsageError{"--warmup needs --mode fast"};
+    if (o.check_temporal && (!o.range || !o.contact_sheet.empty()))
+        throw UsageError{"--check-temporal needs --frames or --frame-range"};
+    if (o.freeze_frames && !o.check_temporal) throw UsageError{"--freeze-frames needs --check-temporal"};
+    if (o.freeze_frames && *o.freeze_frames < 2) throw UsageError{"--freeze-frames must be at least 2"};
     return o;
 }
 
@@ -507,7 +529,16 @@ std::string json_list(const std::vector<double>& values) {
     return "[" + list + "]";
 }
 
-int run(Options o) {
+// What a run has to say: the JSON goes to standard output, or to whoever runs several.
+struct Report {
+    bool keep = false;
+    std::string temporal_qa;  // the object, if it was asked for
+    void print(const std::string& json) const {
+        if (!keep) std::fputs(json.c_str(), stdout);
+    }
+};
+
+int run(Options o, Report& report) {
     using Clock = std::chrono::steady_clock;
     const auto ms_since = [](Clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -542,7 +573,7 @@ int run(Options o) {
         if (!o.lint) throw;
         const std::string json = sora::io::load_failure_json(e.what(), o.strict);
         if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
-        std::fputs(json.c_str(), stdout);
+        report.print(json);
         std::fprintf(stderr, "sora-cli: %s\n", e.what());
         return o.strict ? 4 : 1;
     }
@@ -747,7 +778,7 @@ int run(Options o) {
         info.config = o.config;
         const std::string json = sora::io::preflight_json(info, preflight, refused);
         if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
-        std::fputs(json.c_str(), stdout);
+        report.print(json);
         if (refused) std::fprintf(stderr, "sora-cli: refused by --strict, see the diagnostics\n");
         return refused ? 4 : 0;
     }
@@ -779,7 +810,7 @@ int run(Options o) {
         info.config = config;
         const std::string json = sora::io::preflight_json(info, preflight, false, "contact_sheet");
         if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
-        std::fputs(json.c_str(), stdout);
+        report.print(json);
         return bad > 0 ? 3 : 0;
     }
 
@@ -794,6 +825,8 @@ int run(Options o) {
                                              [](const sora::io::GltfSkinned& s) { return s.animated; });
     const auto sequence_start = Clock::now();
     sora::io::FrameWriter writer;
+    std::optional<sora::scene::TemporalQa> temporal;
+    if (o.check_temporal) temporal.emplace(o.freeze_frames.value_or(15));
     for (std::uint32_t k = begin; k < range.first + range.count; ++k) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
@@ -845,6 +878,9 @@ int run(Options o) {
         frames.push_back({info, output.stats});
         info.initial_upload = {};
         info.setup_ms = info.warmup_ms = startup_ms = 0.0;
+        if (temporal)  // before the writer takes the images away
+            temporal->add(k, output.width, output.height, {output.rgba8.data(), output.rgba8.size()},
+                          {output.linear.data(), output.linear.size()}, invalid_samples(output.stats) > 0);
         writer.submit(std::move(output), output_files(o, k));
     }
     const std::vector<double> io_ms = writer.finish();
@@ -861,21 +897,126 @@ int run(Options o) {
     // frame_ms is camera upload + render. Files are written meanwhile, so io_ms is not part of it, and
     // sequence_ms, which covers everything from the first frame, hidden or not, to the last file, may be
     // below the sum.
+    if (temporal) report.temporal_qa = temporal->json();
+    const std::string temporal_member = temporal ? "\"temporal_qa\": " + report.temporal_qa + ",\n" : "";
     const std::string json = o.range
                                  ? "{\n\"first_frame\": " + std::to_string(range.first) + ",\n\"frame_ms\": " +
                                        json_list(frame_ms) + ",\n\"io_ms\": " + json_list(io_ms) +
                                        ",\n\"sequence_ms\": " + std::to_string(sequence_ms) + ",\n" +
-                                       sora::io::preflight_members(preflight) + ",\n\"frames\": [\n" +
+                                       sora::io::preflight_members(preflight) + ",\n" + temporal_member + "\"frames\": [\n" +
                                        frame_json + "]\n}\n"
                                  : frame_json;
     if (!o.diagnostics.empty()) sora::io::write_text(o.diagnostics, json);
-    std::fputs(json.c_str(), stdout);
+    report.print(json);
 
     if (invalid > 0) {
         std::fprintf(stderr, "sora-cli: invalid samples were found, see the diagnostics\n");
         return 3;
     }
+    if (o.strict && temporal && !temporal->ok()) {
+        std::fprintf(stderr, "sora-cli: --check-temporal found something, see \"temporal_qa\"\n");
+        return 4;
+    }
     return 0;
+}
+
+std::string json_string(const std::string& text) {
+    std::string out = "\"";
+    for (const char c : text) {
+        if (c == '"' || c == '\\') out += '\\', out += c;
+        else if (static_cast<unsigned char>(c) < 0x20) {
+            char escape[8];
+            std::snprintf(escape, sizeof escape, "\\u%04x", c);
+            out += escape;
+        } else out += c;
+    }
+    return out + "\"";
+}
+
+Options parse_args(std::vector<std::string> args) {
+    std::string program = "sora-cli";
+    std::vector<char*> argv{program.data()};
+    for (std::string& a : args) argv.push_back(a.data());
+    return parse(static_cast<int>(argv.size()), argv.data());
+}
+
+int run_batch(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms_since = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    std::string file;
+    std::vector<std::string> common;  // flags of every job
+    std::uint32_t cache_mib = 2048;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        if (flag == "--strict" || flag == "--check-temporal") {
+            common.emplace_back(flag);
+            continue;
+        }
+        if (flag != "--batch" && flag != "--freeze-frames" && flag != "--cache-mib")
+            throw UsageError{"--batch takes only --strict, --check-temporal, --freeze-frames and --cache-mib; " +
+                             std::string(flag) + " belongs in the jobs"};
+        if (i + 1 >= argc) throw UsageError{"missing value: " + std::string(flag)};
+        const char* value = argv[++i];
+        if (flag == "--batch") file = value;
+        else if (flag == "--cache-mib") cache_mib = parse_count(flag, value);
+        else common.insert(common.end(), {"--freeze-frames", value});
+    }
+
+    const auto start = Clock::now();
+    const std::vector<sora::io::BatchJob> jobs = sora::io::load_batch(file);
+    // Every job is read before the first one is rendered, so that a mistake in the last one does not cost the others.
+    std::vector<Options> options;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        std::vector<std::string> args = jobs[i].args;
+        args.insert(args.end(), common.begin(), common.end());
+        try {
+            for (const std::string& a : args)
+                if (a == "--help" || a == "-h" || a == "--batch") throw UsageError{a + " cannot be part of a job"};
+            options.push_back(parse_args(std::move(args)));
+        } catch (const UsageError& e) {
+            throw UsageError{"job " + std::to_string(i) + ": " + e.message};
+        }
+    }
+
+    sora::scene::AssetCache cache(std::uint64_t{cache_mib} << 20);
+    sora::scene::AssetCache::install(&cache);
+    std::string list;
+    int exit_code = 0;
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        std::fprintf(stderr, "sora-cli: job %zu of %zu\n", i + 1, options.size());
+        Report report{true, {}};
+        std::string error;
+        int code = 1;
+        const auto job_start = Clock::now();
+        try {
+            sora::io::in_memory_pool([&] { code = run(std::move(options[i]), report); });
+        } catch (const UsageError& e) {
+            code = 2, error = e.message;
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        if (!error.empty()) std::fprintf(stderr, "sora-cli: %s\n", error.c_str());
+        if (exit_code == 0) exit_code = code;
+        list += std::string(i > 0 ? ",\n" : "") + "{\"index\": " + std::to_string(i) +
+                ", \"ok\": " + (code == 0 ? "true" : "false") + ", \"exit_code\": " + std::to_string(code) +
+                ", \"ms\": " + std::to_string(ms_since(job_start));
+        if (!error.empty()) list += ", \"error\": " + json_string(error);
+        if (!report.temporal_qa.empty()) list += ", \"temporal_qa\": " + report.temporal_qa;
+        list += "}";
+    }
+    sora::scene::AssetCache::install(nullptr);
+    const sora::scene::AssetCache::Stats& s = cache.stats();
+    const auto number = [](std::uint64_t n) { return std::to_string(n); };
+    std::printf("{\n\"ok\": %s,\n\"total_ms\": %f,\n\"cache\": {%s},\n\"jobs\": [\n%s\n]\n}\n",
+                exit_code == 0 ? "true" : "false", ms_since(start),
+                ("\"image_hits\": " + number(s.image_hits) + ", \"image_misses\": " + number(s.image_misses) +
+                 ", \"bake_hits\": " + number(s.bake_hits) + ", \"bake_misses\": " + number(s.bake_misses) +
+                 ", \"evictions\": " + number(s.evictions) + ", \"bytes\": " + number(s.bytes))
+                    .c_str(),
+                list.c_str());
+    return exit_code;
 }
 
 }  // namespace
@@ -888,7 +1029,10 @@ int main(int argc, char** argv) {
             std::fwrite(text->data(), 1, text->size(), stdout);
             return 0;
         }
-        return run(parse(argc, argv));
+        for (int i = 1; i < argc; ++i)
+            if (std::string_view(argv[i]) == "--batch") return run_batch(argc, argv);
+        Report report;
+        return run(parse(argc, argv), report);
     } catch (const UsageError& e) {
         std::fprintf(stderr, "sora-cli: %s\n%s", e.message.c_str(), kUsage);
         return 2;

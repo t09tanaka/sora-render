@@ -200,6 +200,72 @@ scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, c
 }
 bool can_decode_images() { return true; }
 
+void in_memory_pool(const std::function<void()>& work) {
+    std::exception_ptr error;
+    @autoreleasepool {
+        try {
+            work();
+        } catch (...) {
+            error = std::current_exception();  // leaving the pool by an exception would not drain it
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
+std::vector<BatchJob> load_batch(const std::string& path) {
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:path_string(path)];
+        if (!data) throw std::runtime_error("cannot read " + path);
+        NSError* error = nil;
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+        if (!root) throw std::runtime_error("batch JSON: " + std::string(error.localizedDescription.UTF8String));
+        if (![root isKindOfClass:[NSArray class]] || [root count] == 0)
+            throw std::runtime_error("batch JSON: the root must be an array of jobs");
+        std::vector<BatchJob> jobs;
+        for (id item in (NSArray*)root) {
+            const std::string where = "batch JSON: job " + std::to_string(jobs.size()) + ": ";
+            if (![item isKindOfClass:[NSDictionary class]]) throw std::runtime_error(where + "must be an object");
+            NSDictionary* object = item;
+            BatchJob job;
+            std::vector<std::string> extra;
+            for (NSString* name in [[object allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+                const std::string key = name.UTF8String;
+                id value = object[name];
+                const auto text = [&](id v) -> std::string {
+                    if (![v isKindOfClass:[NSString class]] ||
+                        std::strlen([v UTF8String]) != [v lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+                        throw std::runtime_error(where + key + " must be a string");
+                    return [v UTF8String];
+                };
+                if (key == "extra_args") {
+                    if (![value isKindOfClass:[NSArray class]])
+                        throw std::runtime_error(where + "extra_args must be an array of strings");
+                    for (id v in (NSArray*)value) extra.push_back(text(v));
+                    continue;
+                }
+                const bool number = key == "frames" || key == "width" || key == "height" || key == "spp" ||
+                                    key == "seed" || key == "warmup";
+                if (!number && key != "scene" && key != "scene_file" && key != "gltf" && key != "out" &&
+                    key != "frame_range" && key != "mode")
+                    throw std::runtime_error(where + key + " is not a known key");
+                std::string flag = "--" + key;
+                std::replace(flag.begin(), flag.end(), '_', '-');
+                job.args.push_back(flag);
+                if (!number) {
+                    job.args.push_back(text(value));
+                    continue;
+                }
+                if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+                    throw std::runtime_error(where + key + " must be a number");
+                job.args.push_back([value stringValue].UTF8String);  // the command line says what it accepts
+            }
+            job.args.insert(job.args.end(), extra.begin(), extra.end());
+            jobs.push_back(std::move(job));
+        }
+        return jobs;
+    }
+}
+
 Shot load_shot(const std::string& path) {
     @autoreleasepool {
         JsonObject root = JsonObject::load(path, "shot JSON");
