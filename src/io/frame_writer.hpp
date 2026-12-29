@@ -1,9 +1,10 @@
-// Writes finished frames on a background thread, so that the GPU can start on the next one meanwhile.
+// Finishes and writes frames on a background thread, so that the GPU can start on the next one meanwhile.
 #pragma once
 
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,31 +29,38 @@ public:
         bool exr_layers = false;  // the two are also layers of `exr`
     };
 
-    FrameWriter();
+    // `pending`: images that exist at once at most, from 2 to kImages. With 2, rendering is one frame ahead.
+    explicit FrameWriter(std::uint32_t pending = kImages);
     // Writes what is still waiting. Errors are lost here: call finish() to see them.
     ~FrameWriter();
     FrameWriter(const FrameWriter&) = delete;
     FrameWriter& operator=(const FrameWriter&) = delete;
 
-    // An output to render into. If files take longer than frames, this waits until fewer than kPending of
+    // An output to render into. If files take longer than frames, this waits until fewer than `pending` of
     // them are left. Throws the first error of the writing thread.
     hal::RenderOutput acquire();
-    // Lets go of an image as soon as it is written, or at once if no file wants it, so that a backend can
+    // Work on an image before its files are written, such as denoising. It runs on the writing thread, one frame
+    // after another in the order of submit(), and what it throws is an error of that thread. All that it uses has
+    // to outlive the writer.
+    using Prepare = std::function<void(hal::RenderOutput&)>;
+    // Lets go of an image as soon as it is written, or at once if nothing wants it, so that a backend can
     // render the next frame into the same memory.
-    void submit(hal::RenderOutput output, Files files);
-    // Waits for all files and returns the milliseconds that each submitted frame took, in order. Throws
-    // the first error of the writing thread.
+    void submit(hal::RenderOutput output, Files files, Prepare prepare = {});
+    // Waits for all files and returns the milliseconds that writing each submitted frame took, in order.
+    // Throws the first error of the writing thread.
     std::vector<double> finish();
 
 private:
     struct Job {
         hal::RenderOutput output;
         Files files;
+        Prepare prepare;
     };
 
     void run();
     void check() const;
 
+    const std::size_t pending_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<Job> jobs_;  // the first one is being written

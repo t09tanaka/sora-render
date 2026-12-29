@@ -853,9 +853,41 @@ int run(Options o, Report& report) {
 
     const bool deforms = gltf && gltf->data->deforms();
     const auto sequence_start = Clock::now();
-    sora::io::FrameWriter writer;
     std::optional<sora::scene::TemporalQa> temporal;
     if (o.check_temporal) temporal.emplace(o.freeze_frames.value_or(15));
+    // In a sequence of the path tracing mode, what follows the rendering of a frame happens on the writing thread
+    // while the GPU is at the next one. A denoiser that wants the GPU itself stays here, so that the two do not
+    // compete for it and its memory.
+    const bool behind = o.config.mode == sora::hal::RenderMode::kPathTrace && range.count > 1;
+    const bool denoise_here = o.oidn && (!behind || sora::hal::oidn_uses_gpu());
+    struct PostTimes {
+        double denoise_ms = 0.0, develop_ms = 0.0, mean_luminance = 0.0;
+    };
+    std::vector<PostTimes> post(o.oidn ? range.count : 0);  // of the written frames; never resized while in use
+    const auto denoise = [&](sora::hal::RenderOutput& output, std::uint32_t k) {
+        if (k < range.first) return sora::hal::denoise_oidn(output);  // a hidden frame: nobody asks what it took
+        const auto start = Clock::now();
+        sora::hal::denoise_oidn(output);
+        post[k - range.first].denoise_ms = ms_since(start);
+    };
+    // The displayed image again, from the denoised linear one.
+    const auto develop = [&](sora::hal::RenderOutput& output, std::uint32_t k, const sora::hal::RenderConfig& config,
+                             const sora::CameraBasis& camera) {
+        const auto start = Clock::now();
+        sora::hal::develop(config, camera, output);
+        if (k < range.first) return;
+        post[k - range.first].develop_ms = ms_since(start);
+        post[k - range.first].mean_luminance = output.stats.mean_luminance;
+    };
+    const auto check_frame = [&temporal](const sora::hal::RenderOutput& output, std::uint32_t k) {
+        if (temporal)  // before the writer takes the images away
+            temporal->add(k, output.width, output.height, {output.rgba8.data(), output.rgba8.size()},
+                          {output.linear.data(), output.linear.size()}, invalid_samples(output.stats) > 0);
+    };
+    // Denoising or checking behind the renderer may take longer than a frame does. Then the renderer is one frame ahead and
+    // waits, instead of piling up images.
+    const bool prepares = behind && (o.oidn || temporal);
+    sora::io::FrameWriter writer(prepares ? 2 : sora::io::FrameWriter::kImages);  // after all that its thread uses
     for (std::uint32_t k = begin; k < range.first + range.count; ++k) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
@@ -884,16 +916,10 @@ int run(Options o, Report& report) {
                 return std::exchange(delta, {});
             },
             output, deforms ? sora::hal::PartOrder::kMiddleFirst : sora::hal::PartOrder::kByTime);
-        if (o.oidn) {  // the displayed image again, from the denoised linear one
-            const auto denoise_start = Clock::now();
-            sora::hal::denoise_oidn(output);
-            output.stats.denoise_ms = ms_since(denoise_start);
-            const auto post_start = Clock::now();
-            const auto& state = *program.session.current().state;
-            sora::hal::develop(info.config, sora::hal::make_frame_params(info.config, state, 0).camera, output);
-            output.stats.post_ms += ms_since(post_start);
-            output.stats.render_ms += ms_since(denoise_start);  // which has all parts in it, as in the fast mode
-        }
+        sora::CameraBasis basis{};
+        if (o.oidn) basis = sora::hal::make_frame_params(info.config, *program.session.current().state, 0).camera;
+        if (denoise_here) denoise(output, k);
+        if (o.oidn && !behind) develop(output, k, info.config, basis);
         const double elapsed_ms = ms_since(frame_start);
         if (info.config.hidden) {
             hidden_invalid += invalid_samples(output.stats);
@@ -907,10 +933,18 @@ int run(Options o, Report& report) {
         frames.push_back({info, output.stats});
         info.initial_upload = {};
         info.setup_ms = info.warmup_ms = startup_ms = 0.0;
-        if (temporal)  // before the writer takes the images away
-            temporal->add(k, output.width, output.height, {output.rgba8.data(), output.rgba8.size()},
-                          {output.linear.data(), output.linear.size()}, invalid_samples(output.stats) > 0);
-        writer.submit(std::move(output), output_files(o, k));
+        sora::io::FrameWriter::Prepare prepare;
+        if (prepares)  // the session moves on, so the camera and the config go along by value
+            prepare = [&, k, basis, config = info.config](sora::hal::RenderOutput& image) {
+                sora::io::in_memory_pool([&] {
+                    if (o.oidn && !denoise_here) denoise(image, k);
+                    if (o.oidn) develop(image, k, config, basis);
+                    check_frame(image, k);
+                });
+            };
+        else
+            check_frame(output, k);  // nothing to do in a sequence that neither denoises nor checks
+        writer.submit(std::move(output), output_files(o, k), std::move(prepare));
     }
     const std::vector<double> io_ms = writer.finish();
     const double sequence_ms = ms_since(sequence_start);
@@ -918,6 +952,13 @@ int run(Options o, Report& report) {
     std::uint64_t invalid = hidden_invalid;
     std::string frame_json;
     for (std::size_t i = 0; i < frames.size(); ++i) {
+        if (o.oidn) {  // known only now that the writing thread is done
+            sora::hal::RenderStats& stats = frames[i].stats;
+            stats.denoise_ms = post[i].denoise_ms;
+            stats.post_ms += post[i].develop_ms;
+            stats.render_ms += post[i].denoise_ms + post[i].develop_ms;  // which has all parts in it, as in the fast mode
+            stats.mean_luminance = post[i].mean_luminance;
+        }
         invalid += invalid_samples(frames[i].stats);
         frames[i].info.io_ms = io_ms[i];
         frame_json += (i > 0 ? "," : "") + sora::io::diagnostics_json(frames[i].info, frames[i].stats, o.range ? nullptr : &preflight);
@@ -925,7 +966,8 @@ int run(Options o, Report& report) {
     // One frame keeps the plain diagnostics document; a sequence wraps them with per-frame times.
     // frame_ms is camera upload + render. Files are written meanwhile, so io_ms is not part of it, and
     // sequence_ms, which covers everything from the first frame, hidden or not, to the last file, may be
-    // below the sum.
+    // below the sum. In a sequence of the path tracing mode the writing thread also denoises and tone-maps, so
+    // those are not part of frame_ms either, only of denoise_ms, post_ms and render_ms.
     if (temporal) report.temporal_qa = temporal->json();
     const std::string temporal_member = temporal ? "\"temporal_qa\": " + report.temporal_qa + ",\n" : "";
     const std::string json = o.range

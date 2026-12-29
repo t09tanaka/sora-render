@@ -20,7 +20,7 @@ void write_aov(const std::string& path, const hal::RenderOutput& o, const hal::P
 
 }  // namespace
 
-FrameWriter::FrameWriter() : thread_([this] { run(); }) {}
+FrameWriter::FrameWriter(std::uint32_t pending) : pending_(pending), thread_([this] { run(); }) {}
 
 FrameWriter::~FrameWriter() {
     {
@@ -37,17 +37,17 @@ void FrameWriter::check() const {
 
 hal::RenderOutput FrameWriter::acquire() {
     std::unique_lock lock(mutex_);
-    changed_.wait(lock, [this] { return jobs_.size() < kPending || error_; });
+    changed_.wait(lock, [this] { return jobs_.size() < pending_ || error_; });
     check();
     return {};
 }
 
-void FrameWriter::submit(hal::RenderOutput output, Files files) {
-    if (files.png.empty() && files.qoi.empty()) output.rgba8 = {};
-    if (files.hdr.empty() && files.exr.empty()) output.linear = {};
+void FrameWriter::submit(hal::RenderOutput output, Files files, Prepare prepare) {
+    if (!prepare && files.png.empty() && files.qoi.empty()) output.rgba8 = {};
+    if (!prepare && files.hdr.empty() && files.exr.empty()) output.linear = {};
     {
         const std::lock_guard lock(mutex_);
-        jobs_.push_back({std::move(output), std::move(files)});
+        jobs_.push_back({std::move(output), std::move(files), std::move(prepare)});
     }
     changed_.notify_all();
 }
@@ -64,11 +64,13 @@ void FrameWriter::run() {
     for (;;) {
         changed_.wait(lock, [this] { return !jobs_.empty() || stop_; });
         if (jobs_.empty()) return;
-        const Job& job = jobs_.front();  // submit() only appends, which leaves this one in place
+        Job& job = jobs_.front();  // submit() only appends, which leaves this one in place
         lock.unlock();
-        const auto start = std::chrono::steady_clock::now();
+        auto start = std::chrono::steady_clock::now();
         std::exception_ptr error;
         try {
+            if (job.prepare) job.prepare(job.output);
+            start = std::chrono::steady_clock::now();
             const hal::RenderOutput& o = job.output;
             if (!job.files.png.empty()) write_png(job.files.png, o.width, o.height, o.rgba8);
             if (!job.files.qoi.empty()) write_qoi(job.files.qoi, o.width, o.height, o.rgba8);
