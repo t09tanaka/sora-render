@@ -392,6 +392,40 @@ class Sequences(unittest.TestCase):
         self.assertEqual((self.dir / "a.png").read_bytes(), single)
         self.assertEqual((self.dir / "b.png").read_bytes(), single)
 
+    def test_an_unlit_gltf_file_renders(self):
+        chunks = [struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0), struct.pack("<6f", 0, 0, 1, 0, 0, 1)]
+        material = {"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.4, 0.2, 1]},
+                    "extensions": {"KHR_materials_unlit": {}}}
+        document = {
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_unlit"], "extensionsRequired": ["KHR_materials_unlit"],
+            "buffers": [{"byteLength": 60, "uri": "data:;base64," + base64.b64encode(b"".join(chunks)).decode()}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                            {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                          {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}],
+            "materials": [material],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+            "nodes": [{"mesh": 0}]}
+        def render(expected):
+            (self.dir / "u.gltf").write_text(json.dumps(document))
+            lint = self.cli("--gltf", "u.gltf", "--lint", "--strict", *EVERYTHING, *self.size)
+            self.assertNotIn("KHR_", json.dumps(json.loads(lint.stdout)["warnings"]))
+            for mode in ("pt", "fast") if MACOS else ("pt",):
+                self.cli("--gltf", "u.gltf", "--mode", mode, "--strict", *EVERYTHING, *self.size, "--out-hdr", "u.bin")
+                image = struct.unpack(f"<{48 * 27 * 3}f", (self.dir / "u.bin").read_bytes())
+                middle = image[3 * (13 * 48 + 24):][:3]  # on the triangle, lit by the uniform environment of 0.8
+                for value, wanted in zip(middle, expected):
+                    self.assertAlmostEqual(value, wanted, delta=2e-3, msg=f"{mode}: {middle}")
+
+        render((0.64, 0.32, 0.16))
+        if MACOS:  # images are only decoded there
+            (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30) * 4)))
+            document.update(images=[{"uri": "t.png"}], textures=[{"source": 0}])
+            material["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
+            linear = lambda v: ((v / 255 + 0.055) / 1.055) ** 2.4
+            render([0.8 * linear(v) for v in (200, 60, 30)])
+
     def png(self, width, height, rgb):
         chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
         rows = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))

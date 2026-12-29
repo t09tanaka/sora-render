@@ -137,6 +137,10 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
   is ignored. Programs that export 683 lumens per watt need a lower `exposure_ev`, by about 9.4 stops.
   A `sun` in the scene file replaces that of the glTF file, animation included.
 - `KHR_materials_emissive_strength` and `KHR_materials_ior` do what they say.
+- `KHR_materials_unlit` becomes a matte surface without reflections (`roughness` 1, `metallic` and `specular` 0) with the
+  base color, its texture and the alpha of the file; everything else of that material is left out. Unlike in a viewer
+  without lights, it takes light and shadows of the scene and does not light anything itself. A file without a light of its
+  own gets the uniform environment described above and looks close to flat. Vertex colors (`COLOR_0`) are not read.
 
 `--export-scene-json` does not take such scenes. `distributed_render.py` renders them with local processes; SSH nodes refuse
 them, as all scenes in more than one file.

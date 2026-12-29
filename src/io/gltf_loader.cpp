@@ -418,8 +418,9 @@ private:
 
 // The extensions that the loader reads.
 constexpr std::string_view kExtensions[] = {
-    "KHR_lights_punctual",    "KHR_materials_clearcoat",    "KHR_materials_emissive_strength", "KHR_materials_ior",
-    "KHR_materials_sheen",    "KHR_materials_transmission", "KHR_texture_transform"};
+    "KHR_lights_punctual",   "KHR_materials_clearcoat",    "KHR_materials_emissive_strength", "KHR_materials_ior",
+    "KHR_materials_sheen",   "KHR_materials_transmission", "KHR_materials_unlit",
+    "KHR_texture_transform"};
 bool supported(const Json& extension) {
     return std::find(std::begin(kExtensions), std::end(kExtensions), extension.string) != std::end(kExtensions);
 }
@@ -719,13 +720,21 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
         ior = 1.5;
     }
     const auto unit = [](double v) { return static_cast<float>(std::clamp(v, 0.0, 1.0)); };
+    // An unlit material has a base color and alpha and nothing else. It is drawn as a matte surface without reflections that
+    // takes the light of the scene: as an emitter it would light its surroundings and be black from behind.
+    const Json* extensions = m.find("extensions");
+    const bool unlit = extensions && extensions->find("KHR_materials_unlit");
+    const Vec3 color = vec3(unit(base[0]), unit(base[1]), unit(base[2]));
     scene::MaterialDesc out =
-        scene::make_material(vec3(unit(base[0]), unit(base[1]), unit(base[2])),
-                             unit(number_or(pbr, "roughnessFactor", 1.0)), unit(number_or(pbr, "metallicFactor", 1.0)),
-                             1.0f, static_cast<float>(std::max(ior, 1.0)));
-    out.emission = vec3(std::max(emissive[0], 0.0f), std::max(emissive[1], 0.0f), std::max(emissive[2], 0.0f)) *
-                   static_cast<float>(std::max(strength, 0.0));
-    load_layers(m, out, warnings);
+        unlit ? scene::make_material(color, 1.0f, 0.0f, 0.0f)
+              : scene::make_material(color, unit(number_or(pbr, "roughnessFactor", 1.0)),
+                                     unit(number_or(pbr, "metallicFactor", 1.0)), 1.0f,
+                                     static_cast<float>(std::max(ior, 1.0)));
+    if (!unlit) {
+        out.emission = vec3(std::max(emissive[0], 0.0f), std::max(emissive[1], 0.0f), std::max(emissive[2], 0.0f)) *
+                       static_cast<float>(std::max(strength, 0.0));
+        load_layers(m, out, warnings);
+    }
 
     const Json* mode = m.find("alphaMode");
     const std::string alpha = mode ? mode->string : "OPAQUE";
@@ -740,6 +749,7 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
     std::optional<Coordinates> uv;
     out.base_color_tex =
         textures.texture(pbr, "baseColorTexture", holes ? Textures::Read::Color : Textures::Read::OpaqueColor, uv);
+    if (unlit) return {out, uv.value_or(Coordinates{})};
     // One image for both: roughness is its green channel and metallic the blue one.
     out.roughness_tex = out.metallic_tex = textures.texture(pbr, "metallicRoughnessTexture", Textures::Read::Data, uv);
     out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv);
