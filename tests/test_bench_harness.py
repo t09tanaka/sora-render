@@ -853,8 +853,33 @@ class PtGate(unittest.TestCase):
         self.stub(self.dir, "new", noisier)
         code, output = self.gate()
         self.assertEqual(code, 1, output)
-        self.assertLessEqual({"psnr_db", "rel_mse", "temporal_flicker", "worst_tile_psnr_db"}, self.failed(), output)
+        self.assertLessEqual({"psnr_db", "trimmed_rel_mse", "temporal_flicker", "worst_tile_psnr_db"}, self.failed(), output)
         self.assertIsNone(self.record()["speedup"])
+
+    def test_a_band_with_next_to_no_pixels_is_not_judged(self):
+        reference = [np.full((100, 100, 3), 0.5, np.float32)]
+        reference[0][0, :2] = 0.0
+        shares = pt_gate.band_shares(reference)
+        self.assertEqual(shares, [0.0002, 0.0, 0.9998, 0.0])
+        locked = json.loads((self.locked / "baseline.json").read_text())
+        metrics = {**locked, "sample_nan_count": 0, "tile_mse": locked["tile_mse"]}
+        bias = locked["band_bias_max"]
+        for band, passes in ((0, True), (2, False)):
+            worse = [b + (0.5 if i == band else 0.0) for i, b in enumerate(bias)]
+            gates = pt_gate.gates_of({**metrics, "band_bias_max": worse}, locked, shares)
+            self.assertEqual(gates["band_bias_excess"][0], passes, band)
+
+    def test_a_few_fireflies_do_not_decide_rel_mse(self):
+        speckled = [g.copy() for g in Synthetic.rendered(self.golden, 1)]
+        for image in speckled:
+            image[100, 40:44] = 500.0  # 4 of 27200 pixels
+        self.stub(self.dir, "new", speckled)
+        code, output = self.gate()
+        record = self.record()
+        self.assertGreater(record["rel_mse"], 100 * record["trimmed_rel_mse"], output)
+        self.assertEqual(self.failed() & {"trimmed_rel_mse", "worst_frame_trimmed_rel_mse"}, set(), output)
+        self.assertIn("exposure_bias", self.failed(), output)  # but they do not go unseen
+        self.assertEqual(code, 1, output)
 
     def test_invalid_samples_fail(self):
         self.stub(self.dir, "new", Synthetic.rendered(self.golden, 1), exit_code=3, time_mismatch_count=1)
@@ -1016,7 +1041,7 @@ class Cli(unittest.TestCase):
         self.assertGreater(run["frames"][0]["mean_spp"], 32)  # a first frame has no history to rely on
 
     def test_behind_ms_completes_frame_ms_with_a_denoiser(self):
-        command = [str(CLI), "--scene", "multilight", "--width", str(self.width), "--height", str(self.height),
+        command = [str(CLI), "--scene", "multilight", "--width", "640", "--height", "360",  # denoising takes long
                    "--spp", "4", "--frames", "3", "--denoise", "oidn"]
         run = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "SORA_OIDN_DEVICE": "cpu"})
         if "has no OpenImageDenoise" in run.stderr:
@@ -1027,6 +1052,8 @@ class Cli(unittest.TestCase):
             self.assertGreaterEqual(behind, frame["denoise_ms"])
             self.assertLessEqual(behind, frame["denoise_ms"] + frame["post_ms"] + 0.01)
             self.assertGreaterEqual(total, frame["render_ms"] * 0.99)
+            # Counted twice, the denoiser would be in what is over.
+            self.assertLess(total - frame["sync_ms"] - frame["render_ms"], 0.5 * frame["denoise_ms"])
 
     def test_profile_times_the_stages(self):
         stages = ("raygen", "trace", "shade", "shadow", "accumulate", "tonemap")

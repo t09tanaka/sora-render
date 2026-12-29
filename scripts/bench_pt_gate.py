@@ -37,10 +37,47 @@ RESERVED_OPTIONS = bench.RESERVED_OPTIONS | {"--scene-file", "--gltf", "--profil
 # A scene in fog at a few samples is far from the golden whatever renders it, so there is no absolute floor of
 # SSIM as against Cycles, only the distance from the baseline.
 SSIM_DROP = 0.015
+# The bias of a band of brightness is noise when the golden has next to no pixels in it: in cinema_rain 2 of
+# 230400 are darker than 0.02, and their bias goes from 0.5 to 1.8 with the seed.
+MIN_BAND_SHARE = 1e-3
+# A few fireflies make rel_mse of one build differ threefold between seeds (0.08 to 0.24 at 16 spp on
+# cinema_rain), so its gates leave out the worst 0.1% of the pixels, which holds it within 2%. More fireflies
+# than the baseline has raise the mean, so the gates of exposure and of the bands of brightness see them.
+TRIM_SHARE = 1e-3
 
 
-def gates_of(metrics, baseline):
+def band_shares(reference):
+    """Share of the golden's pixels in each of bench.BANDS."""
+    luma = np.stack([sora_image.luma(frame) for frame in reference])
+    return [float(((luma >= low) & (luma < high)).mean()) for low, high in zip(bench.BANDS, bench.BANDS[1:])]
+
+
+def trimmed_rel_mse(images, reference):
+    """rel_mse of each frame without its worst pixels."""
+    values = []
+    for image, truth in zip(images, reference):
+        x, r = image.astype(np.float64), truth.astype(np.float64)
+        errors = ((x - r) ** 2 / (r ** 2 + 1e-2)).mean(axis=-1).ravel()  # as sora_image.rel_mse
+        kept = errors.size - int(errors.size * TRIM_SHARE)
+        values.append(float(np.partition(errors, kept - 1)[:kept].mean()))  # NaN sorts last: the counters see it
+    return values
+
+
+def score(images, reference, exposure):
+    trimmed = trimmed_rel_mse(images, reference)
+    return {**bench.score(images, reference, exposure),
+            "trimmed_rel_mse": float(np.mean(trimmed)), "worst_frame_trimmed_rel_mse": float(np.max(trimmed))}
+
+
+def gates_of(metrics, baseline, shares):
     gates = bench.quality_gates(metrics, baseline)
+    excess = np.subtract(metrics["band_bias_max"], baseline["band_bias_max"])
+    counted = [e for e, share in zip(excess, shares) if share >= MIN_BAND_SHARE]
+    gates["band_bias_excess"] = bench.at_most(float(np.max(counted)), 0.02)  # keeps NaN
+    del gates["rel_mse"], gates["worst_frame_rel_mse"]
+    gates["trimmed_rel_mse"] = bench.at_most(metrics["trimmed_rel_mse"], baseline["trimmed_rel_mse"] * 1.25)
+    gates["worst_frame_trimmed_rel_mse"] = bench.at_most(metrics["worst_frame_trimmed_rel_mse"],
+                                                         baseline["worst_frame_trimmed_rel_mse"] * 1.5)
     gates["ssim"] = bench.at_least(metrics["ssim"], baseline["ssim"] - SSIM_DROP)
     return gates
 
@@ -125,7 +162,7 @@ class Gate:
                 raise bench.BenchError(f"the golden has invalid samples: {counters}")
             print(f"baseline: {args.spp} spp", flush=True)
             images, counters, _, exit_code = self.render(stage / "run", size, frames, args.spp, BASELINE_SEED)
-            metrics = {**bench.score(images, reference, exposure), **counters}
+            metrics = {**score(images, reference, exposure), **counters}
             if exit_code or any(counters.values()):
                 raise bench.BenchError(f"the baseline has invalid samples: {counters}")
             times, problems = self.time_rounds(stage, {"baseline": (self.cli, [])}, size, frames, args.spp)
@@ -182,8 +219,8 @@ class Gate:
             out = stage / "run"
             out.mkdir()
             images, counters, exposure, exit_code = self.render(out, size, frames, spp, args.seed, args.cli_args)
-            metrics = {**bench.score(images, reference, exposure), **counters}
-            gates = gates_of(metrics, baseline)
+            metrics = {**score(images, reference, exposure), **counters}
+            gates = gates_of(metrics, baseline, band_shares(reference))
             gates["renderer_exit_code"] = bench.at_most(exit_code, 0)
             passed = all(g[0] for g in gates.values())
 
@@ -228,7 +265,7 @@ class Gate:
 
 def report(record, baseline, gates):
     print(f"\n{'':22}{'baseline':>16}{'candidate':>16}")
-    for key, digits in (("psnr_db", 2), ("worst_frame_psnr_db", 2), ("ssim", 4), ("rel_mse", 5),
+    for key, digits in (("psnr_db", 2), ("worst_frame_psnr_db", 2), ("ssim", 4), ("rel_mse", 5), ("trimmed_rel_mse", 5),
                         ("worst_tile_psnr_db", 2), ("temporal_flicker", 5)):
         print(f"{key:22}{baseline[key]:16.{digits}f}{record[key]:16.{digits}f}")
     print(f"{'ms per frame':22}{record['compared_with_ms']:16.1f}{record['steady_ms_per_frame']:16.1f}"

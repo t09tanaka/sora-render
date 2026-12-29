@@ -420,15 +420,20 @@ python3 scripts/bench_pt_gate.py --label my_change      # exit 0 only if quality
 python3 scripts/bench_pt_gate.py --label my_change --baseline-cli old/sora-cli --min-speedup 1.2
 ```
 
-`--lock` renders a golden (8 frames of 360x640 at 1024 spp, about a quarter of an hour on an M2 Max)
-and a baseline at 16 spp, and keeps both under `bench/pt_gate/<scene>/`. A candidate is scored against
+`--lock` renders a golden (8 frames of 360x640 at 1024 spp, about 7 minutes on an M2 Max)
+and a baseline at 16 spp, and keeps both under `bench/pt_gate/<scene>/`. The noise of the golden is 1/64
+of such a candidate's; raise `--golden-spp` along with `--spp`. A candidate is scored against
 the golden with the gates of the Blender benchmark (PSNR, worst frame, `rel_mse`, worst 64x64 tile,
 bias by brightness, temporal flicker, NaN / Inf / negative / time-mismatch counts), with the baseline in
 the place of Cycles; SSIM only has to stay within 0.015 of the baseline's, as a scene in fog at few
-samples is far from the golden whatever renders it. Speed is measured in renders of their own with
+samples is far from the golden whatever renders it, and a band of brightness with less than 0.1% of the
+golden's pixels is not judged. The gates of `rel_mse` leave out the worst 0.1% of the pixels: a few
+fireflies move the plain value threefold from seed to seed (it is still reported). Added fireflies raise
+the mean, so the gates of exposure and bias still see them. Speed is measured in renders of their own with
 `--profile off`. With `--baseline-cli` the two builds take turns (`--rounds`, default 3), without it
 the candidate is compared with the time that was locked. It decides the exit code only with
-`--min-speedup`; on a busy machine that is exit 2 unless `--allow-contended`. Exit codes are as above.
+`--min-speedup`. Decide on speed with `--baseline-cli`: the time that was locked moves with whatever
+else runs on the machine (the same build measured 1.0x to 1.3x against it). On a busy machine that is exit 2 unless `--allow-contended`. Exit codes are as above.
 `--scene-file` gates a scene of your own; the files that it refers to are not checked for changes.
 
 ## Design
