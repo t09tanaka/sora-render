@@ -630,6 +630,8 @@ class Bench:
         passed = all(g[0] for g in gates.values())
 
         frame_ms = diagnostics["frame_ms"]
+        if "oidn" in args.cli_args:  # denoised behind the renderer, which frame_ms of a sequence leaves out
+            frame_ms = [t + f["denoise_ms"] + f["post_ms"] for t, f in zip(frame_ms, diagnostics["frames"])]
         steady = float(np.mean(frame_ms[1:]))
         problems = timing_problems(shared, frame_ms) + [f"baseline: {p}" for p in baseline["timing_problems"]]
         timing_valid = not problems and baseline["TIMING_VALID"]

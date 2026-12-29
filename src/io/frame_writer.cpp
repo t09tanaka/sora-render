@@ -20,7 +20,7 @@ void write_aov(const std::string& path, const hal::RenderOutput& o, const hal::P
 
 }  // namespace
 
-FrameWriter::FrameWriter() : thread_([this] { run(); }) {}
+FrameWriter::FrameWriter(std::uint32_t pending) : pending_(pending), thread_([this] { run(); }) {}
 
 FrameWriter::~FrameWriter() {
     {
@@ -37,7 +37,7 @@ void FrameWriter::check() const {
 
 hal::RenderOutput FrameWriter::acquire() {
     std::unique_lock lock(mutex_);
-    changed_.wait(lock, [this] { return jobs_.size() < kPending || error_; });
+    changed_.wait(lock, [this] { return jobs_.size() < pending_ || error_; });
     check();
     return {};
 }

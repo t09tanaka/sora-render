@@ -884,7 +884,10 @@ int run(Options o, Report& report) {
             temporal->add(k, output.width, output.height, {output.rgba8.data(), output.rgba8.size()},
                           {output.linear.data(), output.linear.size()}, invalid_samples(output.stats) > 0);
     };
-    sora::io::FrameWriter writer;  // after all that its thread uses
+    // Denoising or checking behind the renderer may take longer than a frame does. Then the renderer is one frame ahead and
+    // waits, instead of piling up images.
+    const bool prepares = behind && (o.oidn || temporal);
+    sora::io::FrameWriter writer(prepares ? 2 : sora::io::FrameWriter::kImages);  // after all that its thread uses
     for (std::uint32_t k = begin; k < range.first + range.count; ++k) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
@@ -931,7 +934,7 @@ int run(Options o, Report& report) {
         info.initial_upload = {};
         info.setup_ms = info.warmup_ms = startup_ms = 0.0;
         sora::io::FrameWriter::Prepare prepare;
-        if (behind)  // the session moves on, so the camera and the config go along by value
+        if (prepares)  // the session moves on, so the camera and the config go along by value
             prepare = [&, k, basis, config = info.config](sora::hal::RenderOutput& image) {
                 sora::io::in_memory_pool([&] {
                     if (o.oidn && !denoise_here) denoise(image, k);
@@ -940,7 +943,7 @@ int run(Options o, Report& report) {
                 });
             };
         else
-            check_frame(output, k);
+            check_frame(output, k);  // nothing to do in a sequence that neither denoises nor checks
         writer.submit(std::move(output), output_files(o, k), std::move(prepare));
     }
     const std::vector<double> io_ms = writer.finish();

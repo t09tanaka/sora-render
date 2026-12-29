@@ -29,13 +29,14 @@ public:
         bool exr_layers = false;  // the two are also layers of `exr`
     };
 
-    FrameWriter();
+    // `pending`: images that exist at once at most, from 2 to kImages. With 2, rendering is one frame ahead.
+    explicit FrameWriter(std::uint32_t pending = kImages);
     // Writes what is still waiting. Errors are lost here: call finish() to see them.
     ~FrameWriter();
     FrameWriter(const FrameWriter&) = delete;
     FrameWriter& operator=(const FrameWriter&) = delete;
 
-    // An output to render into. If files take longer than frames, this waits until fewer than kPending of
+    // An output to render into. If files take longer than frames, this waits until fewer than `pending` of
     // them are left. Throws the first error of the writing thread.
     hal::RenderOutput acquire();
     // Work on an image before its files are written, such as denoising. It runs on the writing thread, one frame
@@ -59,6 +60,7 @@ private:
     void run();
     void check() const;
 
+    const std::size_t pending_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<Job> jobs_;  // the first one is being written

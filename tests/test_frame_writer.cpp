@@ -1,9 +1,11 @@
 // The background writer: every frame arrives complete and in order, images are let go of as soon as they
 // are not needed, errors surface.
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -162,6 +164,34 @@ void frames_are_prepared_in_order(const fs::path& dir) {
     }
 }
 
+// With room for two images, the renderer gets one frame ahead of what is being prepared and no further.
+void rendering_is_one_frame_ahead(const fs::path& dir) {
+    std::promise<void> go;
+    const std::shared_future<void> gate = go.get_future().share();
+    std::atomic<bool> third{false};
+    io::FrameWriter writer(2);
+    const auto submit = [&](int k) {
+        hal::RenderOutput out;
+        paint(out, k);
+        writer.submit(std::move(out), {"", name(dir, 500 + k, ".qoi"), ""},
+                      [gate](hal::RenderOutput&) { gate.wait(); });
+    };
+    writer.acquire();
+    submit(0);
+    writer.acquire();  // does not wait: this is the frame ahead
+    submit(1);
+    std::thread renderer([&] {
+        writer.acquire();
+        third = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!third);
+    go.set_value();
+    renderer.join();
+    CHECK(third);
+    CHECK(writer.finish().size() == 2);
+}
+
 void errors_of_preparing_surface(const fs::path& dir) {
     io::FrameWriter writer;
     hal::RenderOutput out = writer.acquire();
@@ -200,6 +230,7 @@ int main() {
     images_are_let_go_of(dir);
     errors_surface(dir);
     frames_are_prepared_in_order(dir);
+    rendering_is_one_frame_ahead(dir);
     errors_of_preparing_surface(dir);
     fs::remove_all(dir);
     return test::finish();
