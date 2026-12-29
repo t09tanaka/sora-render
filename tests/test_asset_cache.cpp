@@ -1,4 +1,6 @@
 // AssetCache: one decoding per file and reading, one baking per use, and no more bytes than it was given.
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -19,7 +21,7 @@ TextureDesc load() {
 }
 
 std::string file(const std::string& name, const std::string& content) {
-    const auto path = std::filesystem::temp_directory_path() / ("sora_asset_cache_" + name);
+    const auto path = std::filesystem::temp_directory_path() / ("sora_asset_cache_" + std::to_string(getpid()) + "_" + name);
     std::ofstream(path, std::ios::binary) << content;
     return path.string();
 }
@@ -70,5 +72,6 @@ void keeps_to_its_limit() {
 int main() {
     shares_what_was_read();
     keeps_to_its_limit();
+    for (const char* name : {"a", "b", "c"}) std::filesystem::remove(file(name, ""));
     return test::finish();
 }

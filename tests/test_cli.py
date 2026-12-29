@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 CLI = Path(os.environ.get("SORA_CLI", Path(__file__).resolve().parent.parent / "build" / "sora-cli"))
@@ -366,6 +367,36 @@ class Sequences(unittest.TestCase):
             single = (self.dir / "one" / name).read_bytes()
             self.assertEqual((self.dir / "a" / name).read_bytes(), single)
             self.assertEqual((self.dir / "b" / name).read_bytes(), single)
+
+    @unittest.skipUnless(MACOS, "images are only decoded on macOS")
+    def test_batch_shares_the_image_files_of_gltf(self):
+        (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30, 40, 180, 60, 20, 40, 220, 90, 90, 90))))
+        chunks = [struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0), struct.pack("<6f", 0, 0, 1, 0, 0, 1)]
+        (self.dir / "m.gltf").write_text(json.dumps({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 60, "uri": "data:;base64," + base64.b64encode(b"".join(chunks)).decode()}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                            {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                          {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}],
+            "images": [{"uri": "t.png"}], "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+            "cameras": [{"type": "perspective", "perspective": {"yfov": 0.6, "znear": 0.1}}],
+            "nodes": [{"mesh": 0}, {"camera": 0, "translation": [0, 0, 5]}]}))
+        job = {"gltf": "m.gltf", "width": 48, "height": 27, "spp": 4}
+        result = json.loads(self.batch([{**job, "out": "a.png"}, {**job, "out": "b.png"}]).stdout)
+        self.assertEqual((result["cache"]["image_hits"], result["cache"]["bake_hits"]), (1, 1))
+        self.cli("--gltf", "m.gltf", "--width", "48", "--height", "27", "--spp", "4", "--out", "one.png")
+        single = (self.dir / "one.png").read_bytes()
+        self.assertEqual((self.dir / "a.png").read_bytes(), single)
+        self.assertEqual((self.dir / "b.png").read_bytes(), single)
+
+    def png(self, width, height, rgb):
+        chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        rows = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
     def test_batch_goes_on_after_a_job_that_fails(self):
         small = {"scene": "cornell", "width": 16, "height": 9, "spp": 1, "extra_args": [*EVERYTHING]}
