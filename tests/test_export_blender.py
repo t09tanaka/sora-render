@@ -206,6 +206,13 @@ fading.hide_viewport = True
 _, inputs = plate("glowing", 1.1)
 inputs["Emission Color"].default_value = (2, 1, 0, 1)
 key(inputs["Emission Strength"], (1, 0.0), (11, 5.0))
+spare, inputs = plate("written", 9)  # its material is that of a text
+key(inputs["Alpha"], (1, 1.0), (11, 0.5))
+text = bpy.data.objects.new("text", bpy.data.curves.new("text", "FONT"))
+text.data.body, text.location = "a", (9, 0, 0)
+text.data.materials.append(bpy.data.materials["written"])
+scene.collection.objects.link(text)
+bpy.data.objects.remove(spare)
 camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
 camera.location, camera.rotation_euler = (0, -6, 0), (1.5707963, 0, 0)
 scene.collection.objects.link(camera)
@@ -741,6 +748,14 @@ class Procedural(unittest.TestCase):
             self.setUp()
             self.shader.link(name, node, output)
             self.assertEqual(self.inputs(), [name], (name, node.type, output))
+        # Images that something moves on the surface.
+        for node, output, baked in (("MAPPING", "Vector", True), ("TEX_COORD", "Generated", True), ("TEX_COORD", "UV", False),
+                                    ("UVMAP", "UV", False)):
+            self.setUp()
+            image = self.image()
+            image.link("Vector", Node(node), output)
+            self.shader.link("Base Color", image)
+            self.assertEqual(self.inputs(), ["Base Color"] if baked else [], (node, output))
         self.setUp()
         self.shader.link("Metallic", Node("TEX_NOISE"), "Fac")  # alone, it does not make a material bake
         self.assertEqual(self.inputs(), [])
@@ -829,7 +844,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((material["emissiveFactor"], material["extensions"]["KHR_materials_emissive_strength"]),
                          ([1, 0.5, 0], {"emissiveStrength": 0}))
         tracks = animated(document, binary)
-        self.assertEqual(len(tracks), 2)
+        self.assertEqual(len(tracks), 3)
+        self.assertIn(f"/materials/{names.index('written')}/pbrMetallicRoughness/baseColorFactor", tracks)
         times, colors = tracks[f"/materials/{fading}/pbrMetallicRoughness/baseColorFactor"]
         alpha = colors[3::4]
         # It rests until frame 4 and from frame 8 on: the first, the last, and the frames in between.

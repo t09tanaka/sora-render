@@ -27,6 +27,7 @@ bakes with Cycles what else feeds Base Color, Roughness or Normal (noise, ramps,
 without UVs within [0, 1] gets new ones by Smart UV Project. A material is baked once per mesh; objects that share a mesh,
 without modifiers or materials of their own, share the images, too, and with them whatever differs between objects
 (Object Info, object and world coordinates).
+The .blend file stays as it is; the scene in memory does not, so do not save it after running this within Blender.
 """
 import argparse
 import contextlib
@@ -211,7 +212,11 @@ def take_material_tracks(bpy, start, end, fps, warnings):
     """The animated Alpha and Emission Strength of the Principled BSDFs that are drawn:
     name -> {"alpha": [(seconds, alpha)], "emission": (colour, [(seconds, strength)])}, for finish_glb()."""
     moving = []  # (material, input)
-    for material in drawn_materials(bpy, []).values():  # its warnings are export_textures()' to give
+    materials = drawn_materials(bpy, [])  # its warnings are export_textures()' to give
+    for obj in bpy.context.scene.objects:  # text and curves become meshes in the .glb
+        if obj.type != "MESH" and not obj.hide_render:
+            materials.update((m.name, m) for m in used_materials(obj))
+    for material in materials.values():
         shader = principled(material)
         if shader is None:
             continue
@@ -810,6 +815,14 @@ PROCEDURAL_INPUTS = ("Base Color", "Roughness", "Normal")
 BAKED_INPUTS = ("Base Color", "Roughness", "Metallic", "Normal")
 
 
+def plain_image(node):
+    """Whether an image can be written and lies on the mesh by its UVs alone."""
+    if node is None or node.type != "TEX_IMAGE" or not usable_image(node, "", []):
+        return False
+    mapping, output = source(node.inputs["Vector"])
+    return mapping is None or mapping.type == "UVMAP" or (mapping.type == "TEX_COORD" and output.name == "UV")
+
+
 def writable_image(shader, name):
     """Whether material_images() writes what is connected to an input of a Principled BSDF."""
     node, output = source(shader.inputs[name])
@@ -819,13 +832,13 @@ def writable_image(shader, name):
         if node.type != "NORMAL_MAP" or node.space != "TANGENT":
             return False
         node, _ = source(node.inputs["Color"])
-        return node is not None and node.type == "TEX_IMAGE" and usable_image(node, name, [])
+        return plain_image(node)
     channel = IMAGE_INPUTS[name][3]
     if node.type in ("SEPARATE_COLOR", "SEPRGB") and channel is not None:
         if output.name not in (channel, channel[0]):
             return False
         node, output = source(node.inputs[0])
-    return node is not None and node.type == "TEX_IMAGE" and output.name == "Color" and usable_image(node, name, [])
+    return plain_image(node) and output.name == "Color"
 
 
 def procedural_inputs(material):
@@ -966,7 +979,8 @@ def connect_image(material, name, image, carries_alpha):
 
 def bake_mesh(bpy, obj, wanted, resolution, unwrap, warnings):
     """Bakes `wanted` (material name -> inputs) of an object and connects the images; returns the names of the
-    materials. With `unwrap` the mesh gets new UVs, which replace all others. Nothing changes if that fails."""
+    materials. With `unwrap` the mesh gets new UVs, which replace all others. If that fails, the nodes and UVs
+    stay as they are, though another UV map may be active and hidden faces may be shown."""
     import numpy as np
 
     mesh = obj.data

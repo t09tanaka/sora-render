@@ -171,7 +171,7 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
 scene file and shot file. Keyframes and drivers of `Alpha` and `Emission Strength` of a Principled BSDF become
 `KHR_animation_pointer`, if nothing is connected to these inputs. Of the nodes behind a material, only images come along.
 
-`--bake-procedural` bakes noise, ramps, mixes, bumps and whatever else is connected to `Base Color`, `Roughness` or `Normal`
+`--bake-procedural` bakes noise, ramps, mixes, bumps, images behind a Mapping node and whatever else is connected to `Base Color`, `Roughness` or `Normal`
 with Cycles into square images of `--bake-res` pixels (default 1024) in `<name>_textures/`, and the scene file refers to them.
 A mesh without UVs within 0 and 1 gets new ones by Smart UV Project. What such nodes do over time is not baked: the images show
 one frame. `<name>.export.json` lists the baked materials under `baked`, and what was left out under `warnings`.
