@@ -112,6 +112,9 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --focus-distance <d>         distance of the sharp plane, default: that of the camera target
   --aperture-blades <n>        shape of the bokeh: 0 (default) round, 5 to 9 a polygon
   --seed <n>                   sampler seed, default: 1
+  --sampler <pcg|sobol|blue-noise>  pt mode: where the random numbers come from, default: sobol. blue-noise is
+                               Sobol points shared out among neighbouring pixels, which at 1 or 2 spp leaves less
+                               noise after a blur; pcg is plain independent noise
   --frame <k>                  frame k of the camera track (uses seed + k)
   --frames <n>                 frames 0..n-1 of the track in one process; output names get _0000
   --frame-range <start>:<n>    n frames from `start` on, numbered likewise: part of a long sequence
@@ -184,6 +187,7 @@ struct Options {
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
     std::optional<bool> restir, denoise, texture_filter, manifold_nee;
+    std::optional<std::uint32_t> sampler;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
@@ -315,6 +319,13 @@ void set_look(sora::hal::RenderConfig& config, const sora::io::LookSettings& fla
         config.look.lut = std::make_shared<sora::hal::Lut3d>(sora::io::load_cube(lut));
 }
 
+std::uint32_t parse_sampler(std::string_view text) {
+    if (text == "pcg") return sora::kSamplerPcg;
+    if (text == "sobol") return sora::kSamplerSobol;
+    if (text == "blue-noise") return sora::kSamplerBlueNoise;
+    throw UsageError{"--sampler expects pcg, sobol or blue-noise, got '" + std::string(text) + "'"};
+}
+
 sora::hal::RenderMode parse_mode(std::string_view text) {
     if (text == "pt") return sora::hal::RenderMode::kPathTrace;
     if (text == "fast") return sora::hal::RenderMode::kFast;
@@ -393,6 +404,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
         else if (flag == "--manifold-nee") o.manifold_nee = parse_switch(flag, value);
         else if (flag == "--texture-filter") o.texture_filter = parse_switch(flag, value);
+        else if (flag == "--sampler") o.sampler = parse_sampler(value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
         else if (flag == "--diagnostics-json") o.diagnostics = value;
         else if (flag == "--shot-json") o.shot = value;
@@ -433,7 +445,7 @@ Options parse(int argc, char** argv) {
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
                               o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
-                              o.manifold_nee || o.texture_filter;
+                              o.manifold_nee || o.texture_filter || o.sampler;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -463,6 +475,8 @@ Options parse(int argc, char** argv) {
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--texture-filter needs --mode pt"};
     o.config.texture_filter = o.texture_filter.value_or(true);
+    if (o.sampler && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--sampler needs --mode pt"};
+    o.config.sampler = o.sampler.value_or(o.config.sampler);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)

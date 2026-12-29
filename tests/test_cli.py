@@ -560,11 +560,24 @@ class Images(unittest.TestCase):
                               (("--mode", "fast", "--denoise", "none"), "on or off"),
                               (("--mode", "fast", "--manifold-nee", "on"), "--mode pt"),
                               (("--manifold-nee", "maybe"), "--manifold-nee"),
+                              (("--mode", "fast", "--sampler", "blue-noise"), "--mode pt"),
+                              (("--sampler", "halton"), "expects pcg, sobol or blue-noise"),
                               (("--denoise", "on"), "--mode fast"),
                               (("--denoise", "sharpen"), "expects on, off, none or oidn")):
             run = self.run_cli(*args)
             self.assertEqual(run.returncode, 2, args)
             self.assertIn(message, run.stderr, args)
+
+    def test_samplers(self):
+        images = {}
+        for args in ((), ("--sampler", "sobol"), ("--sampler", "blue-noise"), ("--sampler", "pcg")):
+            out = self.dir / "sampled.bin"
+            run = self.run_cli(*args, "--out-hdr", str(out))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["sampler"], args[1] if args else "sobol")
+            images[args] = out.read_bytes()
+        self.assertEqual(images[()], images["--sampler", "sobol"])
+        self.assertEqual(len(set(images.values())), 3)
 
     def test_oidn_runs_or_says_why_not(self):
         out = self.dir / "denoised.png"

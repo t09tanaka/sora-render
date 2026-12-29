@@ -37,7 +37,7 @@ struct RenderConfig {
     std::uint32_t spp = 16;
     std::uint32_t max_bounces = 8;  // scattering events per path
     std::uint32_t seed = 1;
-    std::uint32_t sampler = kSamplerSobol;
+    std::uint32_t sampler = kSamplerSobol;    // path tracing mode only, which knows all three
     float exposure_ev = 0.0f;                    // display only
     Look look;                                   // display only
     std::uint32_t max_wave_rays = kMaxWaveRays;  // batch capacity, at most kMaxWaveRays

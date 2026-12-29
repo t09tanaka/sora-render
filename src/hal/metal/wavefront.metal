@@ -24,6 +24,7 @@ constant bool kMirrors = (kFeatures & kFeatureMirrors) != 0;  // see manifold.me
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 constant bool kAov [[function_constant(kConstantAov)]];
+constant bool kBlueNoise [[function_constant(kConstantBlueNoise)]];
 
 // What kernels know about the scene.
 struct World {
@@ -40,7 +41,10 @@ static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
 }
 
 static Sample2 path_random(FrameParams frame, WaveParams wave, u32 path, u32 dimension) {
-    return sample_2d(frame.sampler, frame.seed, wave_pixel(wave, path), wave_sample(wave, path), dimension);
+    // Compiled apart, so that the other samplers do not pay for it.
+    const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path);
+    if (kBlueNoise) return sample_2d_pixel(kSamplerBlueNoise, frame.seed, pixel, frame.width, sample, dimension);
+    return sample_2d(frame.sampler, frame.seed, pixel, sample, dimension);
 }
 
 struct Triangle {

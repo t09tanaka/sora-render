@@ -47,7 +47,27 @@ int main() {
     gpu->render(c, out);
     CHECK(std::any_of(out.linear.begin(), out.linear.end(), [](Vec3 v) { return v.x > 0; }));
 
-    gpu->upload_snapshot(scene::make_builtin_scene("cornell").session.current());
+    const auto cornell = scene::make_builtin_scene("cornell").session.current();
+    gpu->upload_snapshot(cornell);
+    {
+        // The paths of the blue-noise sampler are those of the CPU.
+        auto cpu = hal::make_cpu_backend();
+        cpu->upload_snapshot(cornell);
+        hal::RenderConfig pt = c;
+        pt.max_bounces = 4;
+        pt.sampler = kSamplerBlueNoise;
+        gpu->render(pt, out);
+        hal::RenderOutput reference;
+        cpu->render(pt, reference);
+        const test::Image a = test::to_image(out), b = test::to_image(reference);
+        double difference = 0, total = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            difference += std::abs(a[i] - b[i]);
+            total += b[i];
+        }
+        std::printf("blue noise against the CPU: relative L1 %.2e\n", difference / total);
+        CHECK(a.size() == b.size() && difference < 0.01 * total);
+    }
     c.mode = hal::RenderMode::kFast;
     c.spp = 1;
     c.hidden = true;

@@ -57,28 +57,30 @@ int main() {
         const auto snapshot = name == "tumbling" ? tumbling() : scene::make_builtin_scene(name).session.current();
         gpu->upload_snapshot(snapshot);
         cpu->upload_snapshot(snapshot);
-        for (std::uint32_t sampler : {kSamplerSobol, kSamplerPcg}) {
+        for (std::uint32_t sampler : {kSamplerSobol, kSamplerPcg, kSamplerBlueNoise}) {
             config.sampler = sampler;
             const double error = relative_l1(render(*gpu, config), render(*cpu, config));
-            std::printf("%-14s %-5s relative L1 %.2e\n", name.c_str(), sampler == kSamplerSobol ? "sobol" : "pcg", error);
+            const char* label = sampler == kSamplerSobol ? "sobol" : sampler == kSamplerPcg ? "pcg" : "blue-noise";
+            std::printf("%-14s %-10s relative L1 %.2e\n", name.c_str(), label, error);
             CHECK(error < 0.01);
         }
     }
 
     // Splitting the frame into many small batches (tiles and sample ranges) changes nothing.
-    config.sampler = kSamplerSobol;
-    for (hal::RenderBackend* backend : {gpu.get(), cpu.get()}) {
-        std::uint32_t waves = 0;
-        const auto whole = render(*backend, config, &waves);
-        CHECK(waves == 1);
-        for (std::uint32_t capacity : {1000u, 10000u}) {
-            hal::RenderConfig split = config;
-            split.max_wave_rays = capacity;
-            const double error = relative_l1(render(*backend, split, &waves), whole);
-            std::printf("%s split into %u waves: relative L1 %.2e\n", backend->name(), waves, error);
-            CHECK(waves > 1);
-            CHECK(error < 1e-5);
+    for (hal::RenderBackend* backend : {gpu.get(), cpu.get()})
+        for (std::uint32_t sampler : {kSamplerSobol, kSamplerBlueNoise}) {
+            config.sampler = sampler;
+            std::uint32_t waves = 0;
+            const auto whole = render(*backend, config, &waves);
+            CHECK(waves == 1);
+            for (std::uint32_t capacity : {1000u, 10000u}) {
+                hal::RenderConfig split = config;
+                split.max_wave_rays = capacity;
+                const double error = relative_l1(render(*backend, split, &waves), whole);
+                std::printf("%s split into %u waves: relative L1 %.2e\n", backend->name(), waves, error);
+                CHECK(waves > 1);
+                CHECK(error < 1e-5);
+            }
         }
-    }
     return test::finish();
 }

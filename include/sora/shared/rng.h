@@ -9,6 +9,7 @@ namespace sora {
 
 SORA_CONSTANT u32 kSamplerPcg = 0u;
 SORA_CONSTANT u32 kSamplerSobol = 1u;
+SORA_CONSTANT u32 kSamplerBlueNoise = 2u;  // only for sample_2d_pixel()
 
 struct Sample2 {
     float x, y;
@@ -121,6 +122,15 @@ SORA_HD Sample2 sample_2d_screen(u32 seed, u32 code, u32 sample_index, u32 dimen
     r.y = unit_float(reverse_bits32(owen_scramble_reversed(sobol_dim1_reversed(place), h.z) ^
                                     owen_scramble_reversed(sobol_dim1_reversed(step), k.z)));
     return r;
+}
+
+// sample_2d() for the pixel `pixel` of an image `width` wide, by any of the samplers. With kSamplerBlueNoise neighbours
+// get samples that complement each other, so that at 1 or 2 samples a filter leaves less noise; each pixel alone converges as with
+// kSamplerSobol.
+SORA_HD Sample2 sample_2d_pixel(u32 sampler, u32 seed, u32 pixel, u32 width, u32 sample_index, u32 dimension) {
+    if (sampler == kSamplerBlueNoise)
+        return sample_2d_screen(seed, morton_code(pixel % width, pixel / width), sample_index, dimension);
+    return sample_2d(sampler, seed, pixel, sample_index, dimension);
 }
 
 // k-th point of an R2 set (Roberts 2018) that starts at `u`: cheap, well spread points around one

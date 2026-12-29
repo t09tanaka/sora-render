@@ -112,6 +112,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--focus-distance <d>` | distance of the sharp plane, default that of the camera target |
 | `--aperture-blades <n>` | shape of the bokeh: 0 (default) round, 5 to 9 a polygon |
 | `--seed` | sampler seed, default 1 |
+| `--sampler` | `sobol` (default), `blue-noise` or `pcg`: `pt` only, see [below](#samplers) |
 | `--frame <k>` | frame `k` of the camera track, which goes back and forth without end; uses seed + k |
 | `--frames <n>` | frames 0 to n - 1; adds `_0000` and so on to file names |
 | `--fps <rate>` | frames per second of the animation, 1 to 1000, default 24; may be a fraction, such as 29.97 |
@@ -129,6 +130,27 @@ python3 examples/make_night_drive.py out/night_drive.glb
 Bloom, halation, vignetting and chromatic aberration work with Metal and the CPU, not with CUDA, and change only
 the displayed image, as LUT and grain do. The lens changes what is rendered, so it shows in every output; the fast
 mode and `--export-scene-json` do not have it.
+
+### Samplers
+
+`--sampler` says where `pt` takes its random numbers from. All three are unbiased and the same with every backend.
+
+- `sobol`, the default: Owen-scrambled Sobol points, on their own for every pixel.
+- `blue-noise`: Sobol points that neighbouring pixels share out among themselves, so that their errors tend to cancel.
+- `pcg`: independent random numbers.
+
+`blue-noise` is for images of very few samples that will be blurred or scaled down. Its noise is as strong as that of
+`sobol` in each pixel, and only lies differently. Error of `blue-noise` compared with `sobol`, as RMSE of the displayed
+image against 4096 spp, mean of 8 seeds at 320 x 180; negative is better:
+
+| scene | spp | as rendered | blurred (Gaussian, sigma 1.5) | scaled to half size | `--denoise oidn` |
+|---|---|---|---|---|---|
+| `cornell` | 1 | 0% | -3% | -10% | -10% |
+| `cornell` | 2 | 0% | -2% | -6% | -4% |
+| `examples/still_life.json` | 1 | 0% | -8% | -23% | +2% |
+| `examples/still_life.json` | 2 | 0% | -10% | -21% | +4% |
+
+At 4 and 16 spp no difference could be measured, blurred or denoised, so there is no reason to use it there.
 
 ### Caustics
 

@@ -31,5 +31,8 @@ int main() {
     test::compare("metal vs layer A (shared headers, CPU)", kSize, kSize, metal, cpu);
     test::compare("metal vs layer B (independent oracle)", kSize, kSize, metal, reference);
     test::compare("layer A vs layer B", kSize, kSize, cpu, reference);
+    config.sampler = kSamplerBlueNoise;
+    test::compare("metal with blue noise vs with sobol", kSize, kSize,
+                  test::replicate_backend(*metal_backend, config, kReplicates, 300), metal);
     return test::finish();
 }
