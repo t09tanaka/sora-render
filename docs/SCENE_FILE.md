@@ -13,7 +13,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `gltf` | a glTF 2.0 file with its animation, to which everything else here is added, see [below](#a-gltf-file-in-a-scene) |
 | `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9); motion blur, see below |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
-| `environment_map` | `image` (equirectangular, for example Radiance HDR) or `sky`, and `scale`. Added to `environment` |
+| `environment_map` | `image` (equirectangular, for example Radiance HDR) `sky` or `gradient`, and `scale`. Added to `environment` |
 | `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0) |
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
@@ -28,6 +28,10 @@ Where a colour is expected, a single number stands for three equal ones, except 
   the camera track decides about the motion instead of the `_end` keys.
 - **sky**: `zenith`, `horizon`, `ground`, `sun_direction`, `sun_glow`, and `overcast` from 0 to 1. The glow has no disc in
   it; add a `sun` in the same direction for that.
+- **gradient**: `top` and `bottom`, two colours for a studio backdrop that lights the scene as well. `from_deg` (-90) and
+  `to_deg` (90) are the elevations at which the one starts and the other is reached; in between, the colour is linear in the
+  height of the direction, the sine of its elevation. A view that is 30 degrees high sees only a quarter of the whole range,
+  so set them to -15 and 15 to have both colours in the picture. For one colour, `environment` is enough.
 - **sun**: a white surface that faces it reflects its `radiance` times `(angular_diameter_deg / 114.6)^2`. At the default size
   that is 1 / 47,000, so useful values are around 100,000.
 - **materials**: `base_color`, `roughness`, `metallic`, `specular`, `ior`, `emission`, `transmission`, `absorption`,
@@ -41,6 +45,8 @@ Where a colour is expected, a single number stands for three equal ones, except 
   - `multiscatter`: 1 gives back the light that rough metals lose.
   - `transmission_roughness`: frosted glass. `"thin": 1` on smooth glass is for window panes, which then let the light of
     lamps through without noise. Not for lenses or water.
+  - `camera_visible` (true): with `false`, the camera looks through surfaces of this material, while they light the scene,
+    cast shadows and show in mirrors and behind glass as before. For lamps in the picture; Metal and CPU.
 - **spot** in a material with `emission`: makes its lamps shine unevenly. Its light leaves along the front
   normal of the mesh, which is +y for a `quad`.
   - `beam_angle_deg` and `falloff_angle_deg`: full angles of the cones of full brightness and of any light at all. One
@@ -57,7 +63,8 @@ Where a colour is expected, a single number stands for three equal ones, except 
   parts of an OBJ file that have different materials stay sharp.
 - **transform**: `scale`, then `rotate_deg` around x, y and z in this order, then `translate`; or `columns`, the four
   columns of the matrix. `transform_close` is the transform at the end of the shutter interval, for motion blur,
-  whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only.
+  whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only. An instance
+  that its `transform` makes flat or a point, as with a `scale` of 0, is left out.
 
 Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
 
@@ -101,8 +108,9 @@ Ready-made assets come with `scripts/polyhaven.py fetch`, which prints the keys 
 }
 ```
 
-`"gltf": "car.glb"` is the short form. Shapes, skins, the animation and, unless the scene file has one, the camera come from
-the glTF file; light, air, further objects and the look come from the scene file. Frame `k` shows the time k / 24 s, and
+`"gltf": "car.glb"` is the short form. Shapes, skins, morph targets, the animation and, unless the scene file has one, the camera come from
+the glTF file; light, air, further objects and the look come from the scene file. Frame `k` shows the time k / 24 s, or
+k / `--fps` (`fps` in a shot file), and
 `--frame`, `--frames`, `--shutter-angle` and `--shutter-steps` do what they do with `--gltf`.
 [examples/evening_drive.json](../examples/evening_drive.json) is a whole one.
 
@@ -123,6 +131,10 @@ the glTF file; light, air, further objects and the look come from the scene file
 
 This holds for `--gltf` as well. What a file asks for and does not get is reported as a warning.
 
+- Morph targets, the shape keys of Blender, move positions and normals by their `weights`, animated or not, before the skin
+  does its part. Their tangents and colours are not read.
+- `KHR_node_visibility` hides a node and those below it, and `KHR_animation_pointer` lets it come and go; other pointers are
+  not followed. Nodes with a scale of 0 are left out as well. Neither fades with motion blur: what jumps does not blur.
 - `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.
 - `KHR_materials_transmission` becomes `transmission`, with the roughness of the surface as `transmission_roughness` and, as
   the extension means thin sheets, `"thin": 1`, or 0 if `KHR_materials_volume` gives it a thickness. The mesh has to be
