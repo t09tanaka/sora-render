@@ -33,6 +33,7 @@ ROOT = bench.ROOT
 SCHEMA = 1  # bump when the baseline's metrics or its render settings change meaning
 MAX_BOUNCES = 8
 BASELINE_SEED = 1
+LOCK_SPP = 16
 RESERVED_OPTIONS = bench.RESERVED_OPTIONS | {"--scene-file", "--gltf", "--profile", "--batch"}
 # A scene in fog at a few samples is far from the golden whatever renders it, so there is no absolute floor of
 # SSIM as against Cycles, only the distance from the baseline.
@@ -42,8 +43,10 @@ SSIM_DROP = 0.015
 MIN_BAND_SHARE = 1e-3
 # A few fireflies make rel_mse of one build differ threefold between seeds (0.08 to 0.24 at 16 spp on
 # cinema_rain), so its gates leave out the worst 0.1% of the pixels, which holds it within 2%. More fireflies
-# than the baseline has raise the mean, so the gates of exposure and of the bands of brightness see them.
+# that add light raise the mean, so the gates of exposure and of the bands of brightness see them; those that
+# only spread the same light more unevenly are left to the loose limit on the plain value.
 TRIM_SHARE = 1e-3
+REL_MSE_FACTOR = 5.0  # of the baseline's plain rel_mse; seeds alone reached 2.9
 
 
 def band_shares(reference):
@@ -74,7 +77,8 @@ def gates_of(metrics, baseline, shares):
     excess = np.subtract(metrics["band_bias_max"], baseline["band_bias_max"])
     counted = [e for e, share in zip(excess, shares) if share >= MIN_BAND_SHARE]
     gates["band_bias_excess"] = bench.at_most(float(np.max(counted)), 0.02)  # keeps NaN
-    del gates["rel_mse"], gates["worst_frame_rel_mse"]
+    del gates["worst_frame_rel_mse"]
+    gates["rel_mse"] = bench.at_most(metrics["rel_mse"], baseline["rel_mse"] * REL_MSE_FACTOR)
     gates["trimmed_rel_mse"] = bench.at_most(metrics["trimmed_rel_mse"], baseline["trimmed_rel_mse"] * 1.25)
     gates["worst_frame_trimmed_rel_mse"] = bench.at_most(metrics["worst_frame_trimmed_rel_mse"],
                                                          baseline["worst_frame_trimmed_rel_mse"] * 1.5)
@@ -151,6 +155,7 @@ class Gate:
         if (self.dir / "baseline.json").is_file() and not args.force:
             print(f"{self.dir} is already locked (--force locks it again)")
             return
+        spp = args.spp or LOCK_SPP
         size, frames = (args.width, args.height), args.frames
         with bench.staging(self.dir) as stage:
             (stage / "golden").mkdir()
@@ -160,20 +165,20 @@ class Gate:
                 stage / "golden", size, frames, args.golden_spp, bench.GOLDEN_SEED)
             if exit_code or any(counters.values()):
                 raise bench.BenchError(f"the golden has invalid samples: {counters}")
-            print(f"baseline: {args.spp} spp", flush=True)
-            images, counters, _, exit_code = self.render(stage / "run", size, frames, args.spp, BASELINE_SEED)
+            print(f"baseline: {spp} spp", flush=True)
+            images, counters, _, exit_code = self.render(stage / "run", size, frames, spp, BASELINE_SEED)
             metrics = {**score(images, reference, exposure), **counters}
             if exit_code or any(counters.values()):
                 raise bench.BenchError(f"the baseline has invalid samples: {counters}")
-            times, problems = self.time_rounds(stage, {"baseline": (self.cli, [])}, size, frames, args.spp)
+            times, problems = self.time_rounds(stage, {"baseline": (self.cli, [])}, size, frames, spp)
             bench.write_json(stage / "golden" / "manifest.json", {
                 "schema": SCHEMA, "width": args.width, "height": args.height, "frames": frames,
-                "spp": args.golden_spp, "seed": bench.GOLDEN_SEED, "scene_sha256": self.scene_hash(),
+                "spp": args.golden_spp, "seed": bench.GOLDEN_SEED, "scene_sha256": self.scene_hash(), "exposure_ev": exposure,
                 "git": bench.git_revision(), "sora_cli_sha256": bench.sha256(self.cli),
                 "files": {p.name: bench.sha256(p) for p in sorted((stage / "golden").glob("*.bin"))}})
             manifest = bench.read_json(stage / "golden" / "manifest.json")
             bench.write_json(stage / "baseline.json", {
-                "schema": SCHEMA, "golden_files": manifest["files"], "spp": args.spp, "seed": BASELINE_SEED,
+                "schema": SCHEMA, "golden_files": manifest["files"], "spp": spp, "seed": BASELINE_SEED,
                 "git": bench.git_revision(), "sora_cli_sha256": bench.sha256(self.cli),
                 "steady_ms_per_frame": float(np.median(times["baseline"])), "timing_problems": problems,
                 "TIMING_VALID": not problems, **metrics})
@@ -209,6 +214,8 @@ class Gate:
         manifest, baseline, reference = self.load()
         size, frames = (manifest["width"], manifest["height"]), manifest["frames"]
         spp = args.spp or baseline["spp"]
+        if spp > baseline["spp"]:  # more samples would hide a build that does worse with each
+            raise bench.BenchError(f"--spp {spp} is more than the baseline's {baseline['spp']}: --lock --force --spp")
         if not 0 <= args.seed <= bench.GOLDEN_SEED - frames:
             raise bench.BenchError(
                 f"--seed must be in [0, {bench.GOLDEN_SEED - frames}] to stay apart from the golden")
@@ -219,6 +226,8 @@ class Gate:
             out = stage / "run"
             out.mkdir()
             images, counters, exposure, exit_code = self.render(out, size, frames, spp, args.seed, args.cli_args)
+            if exposure != manifest["exposure_ev"]:
+                raise bench.BenchError(f"exposure_ev is {exposure}, the golden's {manifest['exposure_ev']}: --lock --force")
             metrics = {**score(images, reference, exposure), **counters}
             gates = gates_of(metrics, baseline, band_shares(reference))
             gates["renderer_exit_code"] = bench.at_most(exit_code, 0)
@@ -309,8 +318,6 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not args.lock and args.label is None:
         parser.error("pass --lock and / or --label")
-    if args.lock and args.spp is None:
-        args.spp = 16
     if args.spp is not None and args.spp < 1 or args.rounds < 1:
         parser.error("--spp and --rounds must be at least 1")
     if args.frames < 2:

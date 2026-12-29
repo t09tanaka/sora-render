@@ -758,7 +758,6 @@ class BlenderScript(unittest.TestCase):
                 frames(selected, seed)
 
 
-@unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
 class FrameTimes(unittest.TestCase):
     # A frame of 100 ms of rendering, 40 of denoising and 5 of tone mapping, as sora-cli reports it.
     FRAMES = [{"denoise_ms": 40.0, "post_ms": 7.0}] * 2
@@ -881,6 +880,25 @@ class PtGate(unittest.TestCase):
         self.assertIn("exposure_bias", self.failed(), output)  # but they do not go unseen
         self.assertEqual(code, 1, output)
 
+    def test_locking_again_does_not_change_the_samples_under_test(self):
+        code, output = self.main(self.dir, "--lock", "--force", "--spp", "8", "--width", "200", "--height", "136")
+        self.assertEqual(code, 0, output)
+        code, output = self.main(self.dir, "--lock", "--label", "run")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.record()["spp"], 8)
+        code, output = self.gate("--spp", "4")
+        self.assertEqual(self.record()["spp"], 4)
+        code, output = self.gate("--spp", "16")
+        self.assertEqual(code, 2, output)
+        self.assertIn("more than the baseline's 8", output)
+
+    def test_another_exposure_is_refused(self):
+        manifest = self.locked / "golden" / "manifest.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "exposure_ev": 1.0}))
+        code, output = self.gate()
+        self.assertEqual(code, 2, output)
+        self.assertIn("exposure_ev", output)
+
     def test_invalid_samples_fail(self):
         self.stub(self.dir, "new", Synthetic.rendered(self.golden, 1), exit_code=3, time_mismatch_count=1)
         code, output = self.gate()
@@ -931,6 +949,7 @@ class PtGate(unittest.TestCase):
         self.assertIn("scene file differs", output)
 
 
+@unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
 class Cli(unittest.TestCase):
     width, height = 64, 36
     gpu = "metal" if sys.platform == "darwin" else "cuda"

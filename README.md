@@ -420,16 +420,18 @@ python3 scripts/bench_pt_gate.py --label my_change      # exit 0 only if quality
 python3 scripts/bench_pt_gate.py --label my_change --baseline-cli old/sora-cli --min-speedup 1.2
 ```
 
-`--lock` renders a golden (8 frames of 360x640 at 1024 spp, about 7 minutes on an M2 Max)
+Both builds have to report `behind_ms`, so neither can be older than this gate. `--lock` renders a golden (8 frames of 360x640 at 1024 spp, about 7 minutes on an M2 Max)
 and a baseline at 16 spp, and keeps both under `bench/pt_gate/<scene>/`. The noise of the golden is 1/64
-of such a candidate's; raise `--golden-spp` along with `--spp`. A candidate is scored against
+of such a candidate's; raise `--golden-spp` along with `--spp`. A candidate may take fewer samples than
+the baseline, not more. A candidate is scored against
 the golden with the gates of the Blender benchmark (PSNR, worst frame, `rel_mse`, worst 64x64 tile,
 bias by brightness, temporal flicker, NaN / Inf / negative / time-mismatch counts), with the baseline in
 the place of Cycles; SSIM only has to stay within 0.015 of the baseline's, as a scene in fog at few
 samples is far from the golden whatever renders it, and a band of brightness with less than 0.1% of the
 golden's pixels is not judged. The gates of `rel_mse` leave out the worst 0.1% of the pixels: a few
-fireflies move the plain value threefold from seed to seed (it is still reported). Added fireflies raise
-the mean, so the gates of exposure and bias still see them. Speed is measured in renders of their own with
+fireflies move the plain value threefold from seed to seed, so it only has to stay within 5 times the
+baseline's. Fireflies that add light raise the mean, which the gates of exposure and bias see; a change
+that only makes the noise more uneven, in less than 0.1% of the pixels, can pass. Speed is measured in renders of their own with
 `--profile off`. With `--baseline-cli` the two builds take turns (`--rounds`, default 3), without it
 the candidate is compared with the time that was locked. It decides the exit code only with
 `--min-speedup`. Decide on speed with `--baseline-cli`: the time that was locked moves with whatever
