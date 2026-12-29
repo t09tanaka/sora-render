@@ -1,6 +1,6 @@
-// Linux counterparts of the ImageIO and Foundation entry points.
+// Linux counterparts of the entry points in apple_io.mm.
 #include "io/io.hpp"
-#include "io/scene_file.hpp"
+#include "io/portable_image.hpp"
 
 #include <json-c/json.h>
 #include <png.h>
@@ -64,19 +64,12 @@ Vec3 triple(const std::string& key, json_object* obj) {
 
 }  // namespace
 
-scene::TextureDesc load_image(const std::string& path, bool) {
-    throw std::runtime_error("cannot read " + path + ": image textures are only supported on macOS");
-}
+scene::TextureDesc load_image(const std::string& path, bool srgb) { return portable::load_image(path, srgb); }
 
-scene::TextureDesc decode_image(std::span<const std::uint8_t>, bool, const std::string& name) {
-    throw std::runtime_error("cannot read " + name + ": image textures are only supported on macOS");
+scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, const std::string& name) {
+    return portable::decode_image(file, srgb, name);
 }
-bool can_decode_images() { return false; }
-
-SceneFile load_scene_file(const std::string& path) {
-    throw std::runtime_error("cannot read " + path + ": scene files are only supported on macOS");
-}
-scene::Program load_scene(const std::string& path) { return std::move(load_scene_file(path).scene.program); }
+bool can_decode_images() { return true; }
 
 Shot load_shot(const std::string& path) {
     std::ifstream file(path);

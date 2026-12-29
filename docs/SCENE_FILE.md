@@ -67,7 +67,9 @@ Where a colour is expected, a single number stands for three equal ones, except 
   whatever `shutter_angle` is. Matrices are interpolated linearly, so this is for moves and small turns only. An instance
   that its `transform` makes flat or a point, as with a `scale` of 0, is left out.
 
-Images are PNG, QOI, Radiance HDR and whatever else macOS reads.
+Images are PNG, JPEG, QOI and Radiance HDR on every platform. macOS reads whatever else its ImageIO does, such as
+OpenEXR or TIFF; Linux refuses those. JPEG decoders round differently, so pixels of a JPEG may differ by a few steps of
+8 bits between the platforms.
 
 ## Checking a scene
 

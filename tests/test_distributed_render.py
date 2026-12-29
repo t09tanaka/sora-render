@@ -29,7 +29,7 @@ import distributed_render as distributed  # noqa: E402
 from distributed_render import Chunk  # noqa: E402
 
 CLI = Path(os.environ.get("SORA_CLI") or ROOT / "build" / "sora-cli").resolve()
-MACOS = sys.platform == "darwin"  # elsewhere the default backend is cuda, which can do less, and scene files are not read
+MACOS = sys.platform == "darwin"  # elsewhere the default backend is cuda, which can do less
 EVERYTHING = () if MACOS else ("--backend", "cpu")  # a backend that has all that --mode pt can do
 
 # Writes text files that say which frame they are and what they were rendered with. `faults` next to it holds
@@ -580,7 +580,7 @@ class RealCli(unittest.TestCase):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(self.dir)
-        for option, name in (("--scene-file", "s.json"), ("--gltf", "g.gltf"))[0 if MACOS else 1:]:
+        for option, name in (("--scene-file", "s.json"), ("--gltf", "g.gltf")):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as log:
                 code = distributed.main(["--cli", str(CLI), "--frame-range", "0:2", "--out", f"{name}.png", "--", option,
                                          name, "--width", "32", "--height", "18", "--spp", "1"])

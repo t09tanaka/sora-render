@@ -128,7 +128,8 @@ add_library(sora STATIC
   src/io/exr_writer.cpp
   src/io/frame_writer.cpp
   src/io/lut.cpp
-  src/io/obj.cpp)
+  src/io/obj.cpp
+  src/io/scene_file.cpp)
 target_include_directories(sora PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(APPLE)
 target_sources(sora PRIVATE
@@ -138,24 +139,23 @@ target_sources(sora PRIVATE
   src/hal/metal/metal_fast.mm
   src/hal/metal/metal_backend.mm
   src/io/apple_io.mm
-  src/io/scene_file.mm
   ${embedded_shaders})
 target_compile_definitions(sora PUBLIC SORA_HAS_METAL)
 set_source_files_properties(
   src/hal/metal/metal_context.mm src/hal/metal/metal_scene.mm src/hal/metal/metal_present.mm
   src/hal/metal/metal_fast.mm src/hal/metal/metal_backend.mm src/io/apple_io.mm
-  src/io/scene_file.mm
   PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(sora PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreGraphics" "-framework ImageIO")
 
 else()
   find_package(PNG REQUIRED)
+  find_package(JPEG REQUIRED)
   find_package(Threads REQUIRED)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
-  target_sources(sora PRIVATE src/io/linux_io.cpp)
-  target_link_libraries(sora PRIVATE PNG::PNG PkgConfig::JSONC Threads::Threads)
+  target_sources(sora PRIVATE src/io/linux_io.cpp src/io/portable_image.cpp)
+  target_link_libraries(sora PRIVATE PNG::PNG JPEG::JPEG PkgConfig::JSONC Threads::Threads)
 endif()
 
 if(SORA_ENABLE_CUDA)
