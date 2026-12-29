@@ -22,9 +22,8 @@ void write_png(const std::string& path, std::uint32_t width, std::uint32_t heigh
 // such as roughness. Throws std::runtime_error.
 scene::TextureDesc load_image(const std::string& path, bool srgb);
 // The same for a PNG or JPEG file in memory, which `name` stands for in messages. Data other than colours are kept in 8
-// bits if they have no more. Only where can_decode_images().
+// bits if they have no more.
 scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, const std::string& name);
-bool can_decode_images();
 // A scene file, described in docs/SCENE_FILE.md. Throws std::runtime_error naming the offending key or line, or
 // std::invalid_argument for values that no scene may have.
 scene::Program load_scene(const std::string& path);

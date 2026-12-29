@@ -37,7 +37,9 @@ time instead. That needs the offline Metal toolchain, a separate download
 (`xcodebuild -downloadComponent MetalToolchain`).
 
 On Linux, `scripts/build_cuda.sh` builds and tests the CUDA backend. It needs the CUDA Toolkit 12+, a C++20
-compiler, pkg-config, libpng and json-c.
+compiler, pkg-config, libpng, libjpeg and json-c. Scene files and image textures are read there as on macOS, see
+[docs/SCENE_FILE.md](docs/SCENE_FILE.md), but the CUDA backend draws only some of them; `--backend cpu` draws all that
+`--mode pt` can.
 
 ## Render
 
@@ -468,7 +470,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Light of the sun or a small lamp that reaches a matte surface by way of a shiny one is found by chance only, and shows as
   bright specks at low spp, unless `--manifold-nee on` looks for it, in `--mode pt` with Metal or on the CPU. That finds
   one reflection, not what glass refracts, and takes longer. Fog scatters light of the sun in `--mode pt` only, and only if it thins out with height (`height_falloff`).
-- `--scene-file` and image textures work on macOS only. The glTF loader ignores occlusion maps, reads no
+- On Linux, images are PNG, JPEG, QOI or Radiance HDR.
+- The glTF loader ignores occlusion maps, reads no
   `TANGENT` and no `ior` of 0, textures always repeat, and all textures of a material share one `KHR_texture_transform`;
   it says so where it matters. For what becomes of the extensions, see [docs/SCENE_FILE.md](docs/SCENE_FILE.md#extensions).
 - Bumps that are smaller than what a sample stands for turn into roughness, which is only about as wide as what they really

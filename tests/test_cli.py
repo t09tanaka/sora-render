@@ -14,7 +14,6 @@ from pathlib import Path
 CLI = Path(os.environ.get("SORA_CLI", Path(__file__).resolve().parent.parent / "build" / "sora-cli"))
 MACOS = sys.platform == "darwin"  # elsewhere the default backend is cuda, which can do less
 EVERYTHING = () if MACOS else ("--backend", "cpu")  # a backend that has all that --mode pt can do
-needs_scene_files = unittest.skipUnless(MACOS, "scene files are only read on macOS")
 
 
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
@@ -85,7 +84,7 @@ class Shutter(unittest.TestCase):
             "camera": {"position": [0, 0, 6], "target": [0, 0, 0], **camera}, "environment": [0.5, 0.5, 0.5],
             "materials": {"dark": {"base_color": 0.05}}, "meshes": {"box": {"primitive": "box"}},
             "instances": [{"mesh": "box", "material": "dark"}]}))
-        return "--scene-file", str(path)
+        return "--scene-file", str(path), *EVERYTHING
 
     def test_frames_per_second(self):
         """Frame k is seen k / fps after the start; a shot file wins over the flag."""
@@ -106,7 +105,6 @@ class Shutter(unittest.TestCase):
         shot.write_text('{"fps": 0}')
         self.assertNotEqual(subprocess.run([CLI, *moving, "--shot-json", shot], capture_output=True).returncode, 0)
 
-    @needs_scene_files
     def test_an_instant_within_the_frame(self):
         """A shutter that opens and closes at the same time shows where the camera is then, not where it was before."""
         end = {"position_end": [2, 0, 6], "target_end": [2, 0, 0]}
@@ -116,7 +114,6 @@ class Shutter(unittest.TestCase):
         self.assertLess(self.apart(self.render(*self.scene_file({**end, "shutter_open": 0.5, "shutter_close": 0.5})), halfway), 1e-5)
         self.assertTrue(self.render(*self.scene_file(end)) == start)
 
-    @needs_scene_files
     def test_exports_follow_the_shutter_that_was_asked_for(self):
         moving = self.scene_file({"position_end": [2, 0, 6], "target_end": [2, 0, 0], "shutter_angle": 180})
         out = self.dir / "export.json"
@@ -156,12 +153,12 @@ class Preflight(unittest.TestCase):
         path = self.dir / name
         path.write_text(json.dumps({"meshes": {"box": {"primitive": "box"}}, "instances": [{"mesh": "box"}],
                                     "environment": [0.5, 0.5, 0.5], **content}))
-        return "--scene-file", path
+        return "--scene-file", path, *EVERYTHING
 
     def features(self, report):
         return {d["feature"] for d in report["dropped_features"]}
 
-    @needs_scene_files
+    @unittest.skipUnless(MACOS, "only the metal backend has a fast mode")
     def test_strict_stops_what_the_fast_mode_leaves_out(self):
         image, report = self.dir / "image.png", self.dir / "report.json"
         coated = self.scene(materials={"brushed": {"anisotropy": 0.8}}, instances=[{"mesh": "box", "material": "brushed"}])
@@ -180,7 +177,7 @@ class Preflight(unittest.TestCase):
         for args in ((*coated, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
             self.assertEqual(self.run_cli("--strict", *args)[0]["dropped_features"], [])
 
-    @needs_scene_files
+    @unittest.skipUnless(MACOS, "only the metal backend has a fast mode")
     def test_every_feature_has_its_name(self):
         lamp = {"lamp": {"emission": 1, "spot": {"beam_angle_deg": 30}}}
         lit = [{"mesh": "box", "material": "lamp"}]
@@ -224,7 +221,6 @@ class Preflight(unittest.TestCase):
         self.assertLess(abs(rendered["memory_estimate"]["total_bytes"] / rendered["frames"][1]["peak_gpu_bytes"] - 1), 0.2)
         self.assertIsNone(self.run_cli("--dry-run", "--scene", "cornell", "--backend", "cpu")[0]["memory_estimate"])
 
-    @needs_scene_files
     def test_the_look_of_a_scene_file(self):
         def pixels(*args):
             self.run_cli(*args, "--out-qoi", self.dir / "image.qoi")
@@ -240,7 +236,6 @@ class Preflight(unittest.TestCase):
                     {"tone_map": "film", "film_gamut": "awg3"}, {"tone_map": "film", "film_stock": "log", "film_gamut": "p3"}):
             self.assertIn("look.", self.run_cli(*self.scene(look=bad), code=1)[1])
 
-    @needs_scene_files
     def test_standard_is_plain_srgb(self):
         """A backdrop comes out as the sRGB values that it was made from, and clips at white."""
         def shown(colour, *args):
@@ -290,7 +285,6 @@ class Preflight(unittest.TestCase):
         self.assertEqual((report["nan_count"], report["inf_count"]), (0, 0))
         return struct.unpack(f"<{48 * 27 * 3}f", out.read_bytes())
 
-    @needs_scene_files
     def test_a_gltf_file_in_a_scene_file(self):
         name = self.plate()
         look = {"environment": [0.25, 0.25, 0.25], "meshes": {}, "instances": []}
@@ -359,15 +353,14 @@ class Sequences(unittest.TestCase):
         black.write_text(json.dumps({"camera": {"position": [0, 0, 6], "target": [0, 0, 0]},
                                      "environment": [0, 0, 0], "meshes": {"ball": {"primitive": "sphere"}},
                                      "instances": [{"mesh": "ball"}]}))
-        scene = ("--scene-file", black) if MACOS else ("--scene", "cornell", "--backend", "cpu")
+        scene = "--scene-file", black, *EVERYTHING
         args = (*scene, *self.size, "--frames", "4", "--check-temporal", "--freeze-frames", "3")
         out = self.dir / "seq"
         report = json.loads(self.cli(*args, "--out", out / "f.png").stdout)
         self.assertEqual(report["temporal_qa"], self.script(out, "--freeze-frames", "3"))
-        if MACOS:
-            self.assertEqual(report["temporal_qa"]["frozen"], [{"start": 0, "end": 3, "length": 4}])
-            self.cli(*args, "--strict", "--out", out / "g.png", code=4)
-            self.assertEqual(len(list(out.glob("g_*.png"))), 4)
+        self.assertEqual(report["temporal_qa"]["frozen"], [{"start": 0, "end": 3, "length": 4}])
+        self.cli(*args, "--strict", "--out", out / "g.png", code=4)
+        self.assertEqual(len(list(out.glob("g_*.png"))), 4)
 
     def test_what_check_temporal_needs(self):
         self.cli("--scene", "cornell", "--check-temporal", code=2)
@@ -380,32 +373,28 @@ class Sequences(unittest.TestCase):
         return self.cli("--batch", path, *args, code=code)
 
     def test_batch_renders_what_single_runs_render(self):
-        job = {"scene": "cornell", "width": 48, "height": 27, "spp": 4, "frames": 2, "extra_args": [*EVERYTHING]}
-        if MACOS:  # a scene with a texture, which the second job takes from the cache
-            (self.dir / "t.qoi").write_bytes(b"qoif" + struct.pack(">IIBB", 2, 2, 4, 0) + b"\xfe\xc8\x40\x20\xc2" +
-                                             bytes(7) + b"\x01")
-            (self.dir / "s.json").write_text(json.dumps({
-                "camera": {"position": [0, 0, 4], "target": [0, 0, 0]}, "environment": [1, 1, 1],
-                "textures": {"t": {"image": "t.qoi", "color_space": "srgb"}},
-                "materials": {"m": {"base_color_tex": "t"}}, "meshes": {"ball": {"primitive": "sphere"}},
-                "instances": [{"mesh": "ball", "material": "m"}]}))
-            del job["scene"]
-            job["scene_file"] = "s.json"
+        # A scene with a texture, which the second job takes from the cache.
+        (self.dir / "t.qoi").write_bytes(b"qoif" + struct.pack(">IIBB", 2, 2, 4, 0) + b"\xfe\xc8\x40\x20\xc2" +
+                                         bytes(7) + b"\x01")
+        (self.dir / "s.json").write_text(json.dumps({
+            "camera": {"position": [0, 0, 4], "target": [0, 0, 0]}, "environment": [1, 1, 1],
+            "textures": {"t": {"image": "t.qoi", "color_space": "srgb"}},
+            "materials": {"m": {"base_color_tex": "t"}}, "meshes": {"ball": {"primitive": "sphere"}},
+            "instances": [{"mesh": "ball", "material": "m"}]}))
+        job = {"scene_file": "s.json", "width": 48, "height": 27, "spp": 4, "frames": 2,
+               "extra_args": ["--max-bounces", "1", *EVERYTHING]}
         result = json.loads(self.batch([{**job, "out": "a/f.png"}, {**job, "out": "b/f.png"}],
                                        "--check-temporal").stdout)
         self.assertTrue(result["ok"])
         self.assertEqual([j["temporal_qa"]["frames"] for j in result["jobs"]], [2, 2])
-        if MACOS:
-            self.assertEqual({k: result["cache"][k] for k in ("image_hits", "image_misses", "bake_hits", "bake_misses")},
-                             {"image_hits": 1, "image_misses": 1, "bake_hits": 1, "bake_misses": 1})
-        source = ("--scene-file", "s.json") if MACOS else ("--scene", "cornell")
-        self.cli(*source, *EVERYTHING, *self.size, "--frames", "2", "--out", "one/f.png")
+        self.assertEqual({k: result["cache"][k] for k in ("image_hits", "image_misses", "bake_hits", "bake_misses")},
+                         {"image_hits": 1, "image_misses": 1, "bake_hits": 1, "bake_misses": 1})
+        self.cli("--scene-file", "s.json", *EVERYTHING, *self.size, "--frames", "2", "--out", "one/f.png")
         for name in ("f_0000.png", "f_0001.png"):
             single = (self.dir / "one" / name).read_bytes()
             self.assertEqual((self.dir / "a" / name).read_bytes(), single)
             self.assertEqual((self.dir / "b" / name).read_bytes(), single)
 
-    @unittest.skipUnless(MACOS, "images are only decoded on macOS")
     def test_batch_shares_the_image_files_of_gltf(self):
         (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30, 40, 180, 60, 20, 40, 220, 90, 90, 90))))
         chunks = [struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0), struct.pack("<6f", 0, 0, 1, 0, 0, 1)]
@@ -422,9 +411,10 @@ class Sequences(unittest.TestCase):
             "cameras": [{"type": "perspective", "perspective": {"yfov": 0.6, "znear": 0.1}}],
             "nodes": [{"mesh": 0}, {"camera": 0, "translation": [0, 0, 5]}]}))
         job = {"gltf": "m.gltf", "width": 48, "height": 27, "spp": 4}
+        job["extra_args"] = [*EVERYTHING]
         result = json.loads(self.batch([{**job, "out": "a.png"}, {**job, "out": "b.png"}]).stdout)
         self.assertEqual((result["cache"]["image_hits"], result["cache"]["bake_hits"]), (1, 1))
-        self.cli("--gltf", "m.gltf", "--width", "48", "--height", "27", "--spp", "4", "--out", "one.png")
+        self.cli("--gltf", "m.gltf", *EVERYTHING, "--width", "48", "--height", "27", "--spp", "4", "--out", "one.png")
         single = (self.dir / "one.png").read_bytes()
         self.assertEqual((self.dir / "a.png").read_bytes(), single)
         self.assertEqual((self.dir / "b.png").read_bytes(), single)
@@ -456,12 +446,11 @@ class Sequences(unittest.TestCase):
                     self.assertAlmostEqual(value, wanted, delta=2e-3, msg=f"{mode}: {middle}")
 
         render((0.64, 0.32, 0.16))
-        if MACOS:  # images are only decoded there
-            (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30) * 4)))
-            document.update(images=[{"uri": "t.png"}], textures=[{"source": 0}])
-            material["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
-            linear = lambda v: ((v / 255 + 0.055) / 1.055) ** 2.4
-            render([0.8 * linear(v) for v in (200, 60, 30)])
+        (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30) * 4)))
+        document.update(images=[{"uri": "t.png"}], textures=[{"source": 0}])
+        material["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
+        linear = lambda v: ((v / 255 + 0.055) / 1.055) ** 2.4
+        render([0.8 * linear(v) for v in (200, 60, 30)])
 
     def png(self, width, height, rgb):
         chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -568,7 +557,7 @@ class Director(unittest.TestCase):
                  "meshes": {"ball": {"primitive": "sphere"}}, "instances": [{"mesh": "ball"}]}
         path = self.dir / "scene.json"
         path.write_text(json.dumps({**scene, **change}))
-        return "--scene-file", path
+        return "--scene-file", path, *EVERYTHING
 
     def png_size(self, path):
         data = path.read_bytes()
@@ -584,14 +573,13 @@ class Director(unittest.TestCase):
         self.cli("spec", "nothing", code=2)
         self.cli("spec", "scene", "camera", code=2)
 
-    @needs_scene_files
     def test_spec_example_renders(self):
         """What spec shows as a scene file is one."""
         text = self.cli("spec").stdout
         example = text[text.index('{"camera"'):text.index("recipes:")]
         path = self.dir / "example.json"
         path.write_text(example)
-        report = self.check("--scene-file", path, "--lint", "--check-framing")
+        report = self.check("--scene-file", path, "--lint", "--check-framing", *EVERYTHING)
         self.assertEqual(report["lint"], {"ok": True})
 
     def test_lint_and_framing_are_only_there_if_asked_for(self):
@@ -623,7 +611,6 @@ class Director(unittest.TestCase):
     def framing(self, *args):
         return self.check(*args, "--check-framing")["framing"]
 
-    @needs_scene_files
     def test_framing_of_a_chosen_subject(self):
         guess = self.framing(*self.street())
         self.assertFalse(guess["ok"])  # the building counts as well
@@ -641,7 +628,6 @@ class Director(unittest.TestCase):
         self.cli(*self.street(hero={"name": "hero"}), "--check-framing", "--subject", "hero", "--strict", "--dry-run",
                  *EVERYTHING)
 
-    @needs_scene_files
     def test_contact_sheet_of_a_chosen_subject(self):
         out = self.dir / "sheet.png"
         sheets = []
@@ -651,7 +637,6 @@ class Director(unittest.TestCase):
             sheets.append(out.read_bytes())
         self.assertNotEqual(*sheets)  # fitted to the ball, not to the building as well
 
-    @needs_scene_files
     def test_subject_errors(self):
         scene = self.street(hero={"name": "hero"})
         stderr = self.cli(*scene, "--check-framing", "--subject", "hero,Hero", "--dry-run", code=2).stderr
@@ -665,7 +650,6 @@ class Director(unittest.TestCase):
         for bad in ({"subject": 1}, {"name": ""}, {"name": 3}):
             self.cli(*self.street(hero=bad), "--dry-run", code=1)
 
-    @needs_scene_files
     def test_subject_by_gltf_names(self):
         data = struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0)
         (self.dir / "two.gltf").write_text(json.dumps({
@@ -687,7 +671,6 @@ class Director(unittest.TestCase):
         self.cli(*gltf, "--subject", "Hero")
         self.cli(*gltf, "--subject", "Nobody", code=2)
 
-    @needs_scene_files
     def test_lint_of_what_cannot_be_loaded(self):
         scene = self.scene(textures={"gone": {"image": "gone.png"}}, materials={"m": {"base_color_tex": "gone"}})
         for strict, code, status in ((("--strict",), 4, "refused"), ((), 1, "failed")):
@@ -696,7 +679,6 @@ class Director(unittest.TestCase):
             self.assertEqual(report["lint"]["issues"][0]["code"], "missing_file")
         self.cli(*scene, "--dry-run", code=1)
 
-    @needs_scene_files
     def test_lint_fatal_and_warning(self):
         flat = {"positions": [[0, 0, 0], [1, 0, 0], [2, 0, 0]], "indices": [0, 1, 2]}
         report = self.check(*self.scene(meshes={"ball": flat}), "--lint", "--strict", code=4)

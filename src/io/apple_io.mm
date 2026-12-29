@@ -1,4 +1,4 @@
-// Images through ImageIO and JSON parsing through Foundation: no third-party code on macOS.
+// Images through ImageIO, and batch files through Foundation: no third-party code on macOS.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -15,6 +15,18 @@
 #include "io/qoi.hpp"
 
 namespace sora::io {
+
+namespace {
+
+// For the paths that go to Foundation. It has no string for bytes that are no UTF-8, and most of its functions abort the
+// program when they get nil instead.
+NSString* path_string(const std::string& path) {
+    NSString* s = @(path.c_str());
+    if (!s) throw std::runtime_error("the path is not valid UTF-8: " + path);
+    return s;
+}
+
+}  // namespace
 
 void write_png(const std::string& path, std::uint32_t width, std::uint32_t height,
                std::span<const std::uint8_t> rgba8) {
@@ -198,7 +210,6 @@ scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, c
         return scene::compact(read_image(source, srgb, name));
     }
 }
-bool can_decode_images() { return true; }
 
 void in_memory_pool(const std::function<void()>& work) {
     std::exception_ptr error;

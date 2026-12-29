@@ -1,7 +1,7 @@
 # The oracle is its own target without the engine's include directories, so it cannot reach them.
 add_library(sora-oracle STATIC oracle/oracle.cpp)
 
-set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning ai_director temporal_check asset_cache)
+set(sora_tests shared restir filter qoi frame_writer scene_export cuda_bvh skinning ai_director temporal_check asset_cache scene_load)
 if(APPLE)
   list(APPEND sora_tests film furnace statistics parity scene_sync time fast fast_changes fast_cinema_parity memory_guard cinema layers scene_file gltf_loader camera_optics film_and_lens cinema_lighting motion_blur assets_mip_bevel scene_compose aov_and_exr gltf_extensions_refit sun_godrays manifold_nee studio)
 elseif(SORA_ENABLE_CUDA)
@@ -29,15 +29,33 @@ foreach(name IN LISTS sora_tests)
   set_tests_properties(${name} PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
 endforeach()
 
-# Scene files are read with the system's frameworks, which only exist on Apple platforms.
+target_compile_definitions(test_scene_load PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
+# The CUDA backend refuses the glass, the sky and the fog of this scene.
+if(APPLE)
+  set(scene_file_backend)
+else()
+  set(scene_file_backend --backend cpu)
+endif()
+add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
+  ${scene_file_backend} --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
 if(APPLE)
   target_compile_definitions(test_scene_file PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
   target_compile_definitions(test_film_and_lens PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
   target_compile_definitions(test_fast_cinema_parity PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
-  add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
-    --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
   add_test(NAME cli_shutter_angle COMMAND sora-cli --scene cornell --frame 3 --shutter-angle 180 --handheld 1
     --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/shutter_angle.png)
+
+  # The image reader that Linux uses, against ImageIO.
+  find_package(PNG QUIET)
+  find_package(JPEG QUIET)
+  if(PNG_FOUND AND JPEG_FOUND)
+    add_executable(test_portable_image test_portable_image.cpp ${PROJECT_SOURCE_DIR}/src/io/portable_image.cpp)
+    target_include_directories(test_portable_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_portable_image PRIVATE sora sora-oracle PNG::PNG JPEG::JPEG)
+    add_test(NAME portable_image COMMAND test_portable_image)
+  else()
+    message(WARNING "portable_image test skipped: libpng or libjpeg not found")
+  endif()
 endif()
 
 add_test(NAME oracle_independence
