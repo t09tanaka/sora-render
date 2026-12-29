@@ -272,6 +272,28 @@ void things_that_vanish() {
         for (const Vec3 c : render(backend, empty.commit(), spp(mode)).linear) CHECK(near(c, vec3(0.5f), 1e-3f));
     }
 
+    // What is flat does not shift the history of what comes after it.
+    const auto sequence = [&](bool dots) {
+        Stage t;
+        Stage::Thing flat[2];
+        if (dots)
+            for (auto& f : flat) f = t.add(make_sphere(1), matte(0.2f), scaling(vec3(0.0f)));
+        const auto left = t.add(make_sphere(3), matte(0.6f), translation({-0.8f, 0.6f, 0}) * scaling(vec3(0.5f)));
+        t.add(make_sphere(3), matte(0.3f), translation({0.8f, 0.6f, 0}) * scaling(vec3(0.5f)));
+        t.add(make_quad(), make_emitter(vec3(12.0f)), translation({0, 2.5f, 0}) * rotation_x(kPi));
+        t.delta.set_environment(vec3(0.1f));
+        auto metal = hal::make_backend("metal");
+        auto c = settings(1, hal::RenderMode::kFast);
+        std::vector<Vec3> all;
+        for (int k = 0; k < 6; ++k, ++c.seed, c.continues = true) {
+            const auto image = render(*metal, t.commit(), c).linear;
+            all.insert(all.end(), image.begin(), image.end());
+            t.delta.set_transform(left.instance, still(translation({-0.8f + 0.05f * static_cast<float>(k), 0.6f, 0}) * scaling(vec3(0.5f))));
+        }
+        return all;
+    };
+    CHECK(sequence(true) == sequence(false));
+
     // In the middle of a sequence of the fast mode: once a thing has gone, nothing of it stays behind.
     Studio s;
     const auto ball = s.add(make_sphere(3), matte(0.05f), translation({1.2f, 0.6f, 1}) * scaling(vec3(0.6f)));
@@ -376,6 +398,15 @@ void morph_targets() {
 
     // The shutter divides the motion as it does for skins, and only while there is any.
     CHECK(gltf.shutter_cuts(0.0f, 0.02f, 8).size() == 9 && gltf.shutter_cuts(5.0f, 5.02f, 8).size() == 2);
+
+    // Nodes that hold the same shape share it.
+    Shape held;
+    const auto three = held.load("\"nodes\":[{\"mesh\":0,\"weights\":[1,0]},{\"mesh\":0},{\"mesh\":0,\"weights\":[1,0]},{\"mesh\":0,\"weights\":[0,0]}],"
+                                 "\"meshes\":[{\"primitives\":[" + held.primitive + "]}]");
+    const auto& nodes = three.program.session.current().state->instances;
+    CHECK(three.program.session.current().state->meshes.size() == 2 && three.data->morphed.empty());
+    CHECK(nodes[0].value->mesh.index == nodes[2].value->mesh.index && nodes[1].value->mesh.index == nodes[3].value->mesh.index &&
+          nodes[0].value->mesh.index != nodes[1].value->mesh.index);
 
     // Nodes that turn inside out have two meshes, and both follow.
     Shape turning;
@@ -482,6 +513,9 @@ void visibility() {
     CHECK(pointing("/materials/0/alphaCutoff").data->visibility.empty());
     CHECK(test::throws([&] { pointing("/nodes/4/extensions/KHR_node_visibility/visible"); }));
     CHECK(test::throws([&] { pointing("/nodes/x/extensions/KHR_node_visibility/visible"); }));
+    std::string cubic = document;
+    cubic.replace(cubic.find("\"STEP\""), 6, "\"CUBICSPLINE\"");
+    CHECK(test::throws([&] { s.load(cubic); }));
 }
 
 void scene_files() {

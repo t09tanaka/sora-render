@@ -526,7 +526,7 @@ def world_light(world, warnings):
     for data in (world, world.node_tree):
         if data is not None and data.animation_data and data.animation_data.action:
             warnings.append("the animation of the world is lost, it stays as in the first frame")
-    if world.node_tree is None:
+    if world.node_tree is None or not getattr(world, "use_nodes", True):
         return {"environment": list(world.color)}
     outputs = sorted((n for n in world.node_tree.nodes if n.type == "OUTPUT_WORLD"), key=lambda n: not n.is_active_output)
     node, _ = source(outputs[0].inputs["Surface"]) if outputs else (None, None)

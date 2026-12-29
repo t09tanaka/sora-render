@@ -595,7 +595,8 @@ void load_animation(Document& doc, GltfData& data) {
                 continue;
             }
             GltfTrack t = track(*hidden_node);
-            if (t.track.width != 1) fail("the visibility of a node is one value per key");
+            if (t.track.width != 1 || interpolation == anim::Interpolation::CubicSpline)
+                fail("the visibility of a node is one value per key");
             t.track.interpolation = anim::Interpolation::Step;  // nothing else is allowed
             data.visibility.push_back(std::move(t));
             continue;
@@ -1415,8 +1416,8 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
     const auto& meshes = root.list("meshes");
     const auto& skins = root.list("skins");
     const auto& cameras = root.list("cameras");
-    // Rigid nodes that draw the same primitive share it.
-    std::map<std::tuple<std::size_t, std::size_t, bool>, scene::Handle<scene::Mesh>> shared;
+    // Rigid nodes that draw the same primitive share it, if they have the same weights, which are left out if all are zero.
+    std::map<std::tuple<std::size_t, std::size_t, bool, std::vector<float>>, scene::Handle<scene::Mesh>> shared;
     std::size_t instances = 0;
 
     const auto& light_list = extension(root, "KHR_lights_punctual").list("lights");
@@ -1482,13 +1483,14 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 warn_once(data->warnings, "TANGENT is not read, normal maps follow the texture coordinates");
             if (used && material_values[*used].values.transmission > 0.0f && !closed(primitive.mesh))
                 warn_once(data->warnings, "a mesh of glass is open: light that enters it never leaves, give it a thickness");
-            // A shape of its own belongs to this node and cannot be shared with others that draw the mesh.
+            // One that changes belongs to this node and cannot be shared with others that draw the mesh.
             std::optional<GltfMorph> morph;
             const std::size_t target_count = primitives[p].list("targets").size();
             const bool shaped = target_count > 0 && (morphs || std::any_of(weights.begin(), weights.end(), [](float w) { return w != 0.0f; }));
             // As they are in the file, before anything moves them.
-            const std::vector<Vec3> rest_positions = shaped ? primitive.mesh.positions : std::vector<Vec3>{},
-                                    rest_normals = shaped ? primitive.mesh.normals : std::vector<Vec3>{};
+            const bool changes = shaped && morphs;
+            const std::vector<Vec3> rest_positions = changes ? primitive.mesh.positions : std::vector<Vec3>{},
+                                    rest_normals = changes ? primitive.mesh.normals : std::vector<Vec3>{};
             if (shaped) {
                 morph = {load_targets(doc, primitives[p], primitive.mesh.positions.size(), data->warnings),
                          static_cast<std::size_t>(weight_track - data->weights.begin())};
@@ -1533,8 +1535,8 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
                 std::map<bool, scene::Handle<scene::Mesh>> own;  // those of `shared`, for a shape of its own
                 const auto side = [&](bool mirrored) {
                     const auto [it, inserted] = [&] {
-                        if (!shaped) {
-                            const auto [found, made] = shared.try_emplace({*m, p, mirrored});
+                        if (!morph) {
+                            const auto [found, made] = shared.try_emplace({*m, p, mirrored, shaped ? weights : std::vector<float>{}});
                             return std::pair{&found->second, made};
                         }
                         const auto [found, made] = own.try_emplace(mirrored);

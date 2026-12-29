@@ -290,7 +290,7 @@ image only; `include/sora/shared/optics.h` defines them. All are off at strength
 `--mode fast` leaves out sections 3.5 to 3.8 and the light samples towards the environment map of section 2.2. Scenes
 that use them are drawn as if they did not: without layers, with rough glass as smooth glass and with panes that block
 shadow rays, and with the camera where it is at shutter open. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
-Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun and spots included, is supported on
+Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun, spots and `camera_visible` included, is supported on
 Metal. The CUDA backend
 refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:

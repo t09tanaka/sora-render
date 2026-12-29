@@ -408,6 +408,9 @@ class World(unittest.TestCase):
         world, _ = self.world()
         world.node_tree = None
         self.assertEqual(exporter.world_light(world, warnings), {"environment": [0.1, 0.2, 0.3]})
+        world, _ = self.world(1, 1, 1)
+        world.use_nodes = False
+        self.assertEqual(exporter.world_light(world, warnings), {"environment": [0.1, 0.2, 0.3]})
         self.assertEqual(warnings, [])
         world, background = self.world(1, 1, 1)
         background.link("Color", Node("TEX_ENVIRONMENT"))

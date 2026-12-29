@@ -742,7 +742,10 @@ int run(Options o, Report& report) {
     const auto first_state = [&](sora::scene::SceneSession& probe) -> const sora::scene::SceneState& {
         const float opens = time_of(begin) + base.shutter_open * frame_seconds,
                     closes = time_of(begin) + base.shutter_close * frame_seconds;
-        return *probe.commit(gltf ? gltf->evaluate_between(opens, closes) : delta).state;
+        sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, closes) : delta;
+        if (gltf)  // what is not there yet counts as well
+            for (const auto& [instance, node] : gltf->data->blinking) posed.set_visible(instance, true);
+        return *probe.commit(posed).state;
     };
     // Puts a copy of the session into frame k as it is when the shutter opens, with the camera that sees it.
     const auto pose = [&](sora::scene::SceneSession& probe, std::uint32_t k) {

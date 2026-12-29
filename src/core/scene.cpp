@@ -632,10 +632,12 @@ std::uint32_t features(const SceneState& state) {
     if (state.environment_map) bits |= kFeatureEnvironmentMap;
     if (state.sun.enabled && !is_black(state.sun.radiance)) bits |= kFeatureSun;
     for (const auto& slot : state.instances) {
-        if (!slot.value || !is_drawn(*slot.value)) continue;
+        if (!slot.value) continue;
+        // Also while it is not drawn: the fast mode starts anew when the features change, and lamps go on and off.
+        if (state.hidden_from_camera.contains(slot.value->material.index)) bits |= kFeatureHidden;
+        if (!is_drawn(*slot.value)) continue;
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
-        if (state.hidden_from_camera.contains(slot.value->material.index)) bits |= kFeatureHidden;
         if (!is_black(m.emission) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
         if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;

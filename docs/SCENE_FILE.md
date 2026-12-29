@@ -13,7 +13,7 @@ Where a colour is expected, a single number stands for three equal ones, except 
 | `gltf` | a glTF 2.0 file with its animation, to which everything else here is added, see [below](#a-gltf-file-in-a-scene) |
 | `camera` | `position`, `target`, `up`, `vfov_deg`; thin lens: `aperture` (radius) or `f_stop`, `focus_distance`, `aperture_blades` (0 or 5 to 9); motion blur, see below |
 | `environment` | uniform radiance `[r, g, b]` from everywhere |
-| `environment_map` | `image` (equirectangular, for example Radiance HDR) `sky` or `gradient`, and `scale`. Added to `environment` |
+| `environment_map` | `image` (equirectangular, for example Radiance HDR), `sky` or `gradient`, and `scale`. Added to `environment` |
 | `sun` | `direction` (towards it), `angular_diameter_deg` (0.53), `radiance`, `enabled` (1 or 0) |
 | `fog` | `density`, `height_falloff`, `base_height`, `scatter_albedo`, `inscatter_radiance`, `anisotropy_g` |
 | `textures` | by name: `image` (required), `color_space`: `"srgb"` (default) or `"linear"` for data such as roughness |
@@ -135,6 +135,7 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
   does its part. Their tangents and colours are not read.
 - `KHR_node_visibility` hides a node and those below it, and `KHR_animation_pointer` lets it come and go; other pointers are
   not followed. Nodes with a scale of 0 are left out as well. Neither fades with motion blur: what jumps does not blur.
+  In the fast mode, noise is higher for a few frames when the first or last thing with textures, glass or the like comes or goes.
 - `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.
 - `KHR_materials_transmission` becomes `transmission`, with the roughness of the surface as `transmission_roughness` and, as
   the extension means thin sheets, `"thin": 1`, or 0 if `KHR_materials_volume` gives it a thickness. The mesh has to be
