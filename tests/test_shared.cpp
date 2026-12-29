@@ -86,6 +86,38 @@ void brdf() {
     CHECK(highest_albedo <= 1.005);
 }
 
+// The density that sets the width of texture filters is a part of the image, so this is a copy of it that must not follow
+// when sample_brdf() learns to draw directions in another way.
+double filter_density(const Material& m, Vec3 wo, Vec3 wi) {
+    const double f0 = m.specular * std::pow((m.ior - 1.0) / (m.ior + 1.0), 2);
+    const double fresnel = f0 + (m.specular - f0) * std::pow(1.0 - wo.z, 5);
+    const auto luma = [](double r, double g, double b) { return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const double white = std::pow(1.0 - wo.z, 5), metal = m.metallic;
+    const auto reflected = [&](double c) { return (1 - metal) * fresnel + metal * (c + (1 - c) * white); };
+    const double spec = luma(reflected(m.base_color.x), reflected(m.base_color.y), reflected(m.base_color.z));
+    const double diff = (1 - metal) * luma(m.base_color.x, m.base_color.y, m.base_color.z) * (1 - fresnel);
+    const double chance = spec <= 0 ? 0 : diff <= 0 ? 1 : std::clamp(spec / (spec + diff), 0.1, 0.9);
+    const double a2 = std::pow(std::max(double{m.roughness} * m.roughness, 0.002), 2);
+    const Vec3 h = normalize(wo + wi);
+    const double d = a2 / (kPi * std::pow((double{h.x} * h.x + double{h.y} * h.y) + a2 * h.z * h.z, 2));
+    const double lambda = 0.5 * (std::sqrt(1 + a2 * (double{wo.x} * wo.x + double{wo.y} * wo.y) / (double{wo.z} * wo.z)) - 1);
+    return (1 - chance) * wi.z / kPi + chance * d / ((1 + lambda) * 4 * wo.z);
+}
+
+void texture_filter_density() {
+    double worst = 0;
+    for (const Material& m : materials())
+        for (int i = 0; i < 500; ++i) {
+            const Vec3 wo = hemisphere();
+            const BrdfSample s = sample_brdf(m, wo, uniform(), {uniform(), uniform()});
+            if (s.pdf <= 0) continue;
+            const double expected = filter_density(m, wo, s.wi);
+            worst = std::max(worst, std::abs(s.filter_pdf - expected) / expected);
+        }
+    std::printf("brdf: density for texture filters off by %.2e at most\n", worst);
+    CHECK(worst < 1e-4);
+}
+
 void random_numbers() {
     for (u32 sampler : {kSamplerPcg, kSamplerSobol}) {
         double mx = 0, my = 0, xy = 0;
@@ -210,6 +242,7 @@ void bit_tests() {
 
 int main() {
     brdf();
+    texture_filter_density();
     random_numbers();
     blue_noise();
     tonemapping();

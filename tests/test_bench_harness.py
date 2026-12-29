@@ -917,6 +917,18 @@ class PtGate(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertEqual(self.failed(), {"speedup"})
 
+    def test_fewer_samples_keep_the_texture_filter_of_the_baseline(self):
+        def cli_args(*args):
+            code, output = self.gate(*args)
+            self.assertIn(code, (0, 1), output)
+            return self.record()["cli_args"]
+        self.assertEqual(cli_args(), [])
+        self.assertEqual(cli_args("--spp", "16"), [])
+        self.assertEqual(cli_args("--spp", "12", "--cli-args=--sampler pcg"),
+                         ["--sampler", "pcg", "--texture-filter-spp", "16"])
+        self.assertEqual(cli_args("--spp", "12", "--cli-args=--texture-filter-spp 8"), ["--texture-filter-spp", "8"])
+        self.assertEqual(cli_args("--spp", "12", "--cli-args=--texture-filter off"), ["--texture-filter", "off"])
+
     def test_busy_machine_cannot_judge_speed(self):
         self.sample = BUSY
         code, output = self.gate()  # quality alone does not depend on it

@@ -44,6 +44,9 @@ struct RenderConfig {
     // Path tracing mode only: look textures up over what a ray stands for. False: at the points that rays hit, which is
     // what an unfiltered reference needs.
     bool texture_filter = true;
+    // The samples per pixel that the texture filter reckons with; 0 means those of the image. It makes the filter narrower
+    // the more there are, so images of different `spp` converge to different ones unless this holds it still.
+    std::uint32_t texture_filter_spp = 0;
     // Path tracing mode only: also look for small lamps and the sun in glossy surfaces. Without that, the few scattered
     // rays that find them there are very bright dots. The mean of the image is the same.
     bool manifold_nee = false;

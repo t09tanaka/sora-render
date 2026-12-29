@@ -136,8 +136,14 @@ Every path carries a cone, and base colour, roughness, metallic and normals are 
 samples per pixel the cone from the camera is `1 / sqrt(n)` as wide as the pixel, so the image converges to that of the
 image textures at the points that rays hit, which is what `--texture-filter off` shows with any number of samples.
 
+`n` is the number that `--texture-filter-spp` gives, if it does: images of different `--spp` have the same expectation only
+with the same `n`.
+
 - A scattering event with the density `p` widens the cone by `1 / (4 sqrt(n p))` per unit of length. A perfect mirror does
   not widen it, nor does its curvature.
+  `p` is the density of the lobes as they are sampled here (visible normals, cosine), a part of the definition of the image:
+  `BrdfSample::filter_pdf`. A sampler that draws directions with another density `q` divides by `q` and weighs with `q`,
+  but widens the cone by `p`.
 - A cone of width `w` covers an ellipse with the axes `w` and `w / cosine`. Only `w` is filtered: the samples of a pixel hit
   points all along the longer axis anyway. One lookup takes the level at which a texel is as large as `w`; between two
   levels, it takes one of them at random, by how near they are. Where `w` is not larger than a texel, that is the image
