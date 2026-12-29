@@ -113,6 +113,81 @@ void random_numbers() {
     CHECK(unit_float(0xffffffffu) < 1.0f);
 }
 
+// The screen-space sampler on an image whose width is no power of two.
+void blue_noise() {
+    constexpr u32 kWidth = 37;
+    const auto draw = [](u32 seed, u32 x, u32 y, u32 i, u32 dimension) {
+        return sample_2d_pixel(kSamplerBlueNoise, seed, y * kWidth + x, kWidth, i, dimension);
+    };
+    // The other samplers do not look at the width.
+    for (u32 sampler : {kSamplerPcg, kSamplerSobol})
+        for (u32 i = 0; i < 64; ++i) {
+            const Sample2 a = sample_2d_pixel(sampler, 3, i * 7, kWidth, i, 2), b = sample_2d(sampler, 3, i * 7, i, 2);
+            CHECK(a.x == b.x && a.y == b.y);
+        }
+    // Unbiased: over the seeds, sample i of a pixel is uniform on the square, whatever the pixel and i are.
+    constexpr u32 kSeeds = 16384, kCells = 8;
+    double worst = 0;
+    for (u32 pixel : {0u, 5u * kWidth + 36u, 28u * kWidth + 11u})
+        for (u32 i : {0u, 1u, 7u}) {
+            std::vector<double> cells(kCells * kCells);
+            for (u32 seed = 0; seed < kSeeds; ++seed) {
+                const Sample2 s = draw(seed, pixel % kWidth, pixel / kWidth, i, 5);
+                CHECK(s.x >= 0 && s.x < 1 && s.y >= 0 && s.y < 1);
+                ++cells[static_cast<u32>(s.y * kCells) * kCells + static_cast<u32>(s.x * kCells)];
+            }
+            const double expected = static_cast<double>(kSeeds) / (kCells * kCells);
+            double chi2 = 0;
+            for (double n : cells) chi2 += (n - expected) * (n - expected) / expected;
+            worst = std::max(worst, chi2);
+        }
+    std::printf("blue noise: chi2 of single samples over the seeds %.1f (63 expected)\n", worst);
+    CHECK(worst < 115.0);  // 1e-4 for one of them
+    // The samples of one pixel are a (0,2)-sequence, as with kSamplerSobol.
+    for (u32 pixel = 0; pixel < 64; ++pixel)
+        for (u32 columns : {1u, 2u, 4u, 8u, 16u}) {
+            u32 seen = 0;
+            for (u32 i = 0; i < 16; ++i) {
+                const Sample2 s = draw(5, pixel % 8, pixel / 8, i, 2);
+                seen |= 1u << (static_cast<u32>(s.x * static_cast<float>(columns)) * (16 / columns) +
+                               static_cast<u32>(s.y * static_cast<float>(16 / columns)));
+            }
+            CHECK(seen == 0xffffu);
+        }
+    // Two decisions of a pixel are independent: the mean of a function of both converges to the right value.
+    double worst_mean = 0;
+    for (u32 pixel = 0; pixel < 64; ++pixel) {
+        double mean = 0;
+        for (u32 i = 0; i < 4096; ++i)
+            mean += (draw(9, pixel % 8, pixel / 8, i, 3).x < 0.3f) == (draw(9, pixel % 8, pixel / 8, i, 4).x < 0.3f) ? 1.0 / 4096 : 0;
+        worst_mean = std::max(worst_mean, std::abs(mean - 0.58));
+    }
+    std::printf("blue noise: function of two decisions, worst error %.4f\n", worst_mean);
+    CHECK(worst_mean < 0.04);  // five standard deviations of independent samples
+    // Neighbours make up for each other: their errors are negatively correlated, and the mean of a block of 4 x 4 is far
+    // more accurate than that of independent pixels. One sample per pixel, f = x^2.
+    double covariance[2] = {}, block_variance[2] = {}, variance = 0;
+    constexpr u32 kTrials = 4000;
+    for (u32 seed = 0; seed < kTrials; ++seed)
+        for (u32 which = 0; which < 2; ++which) {
+            double e[16], mean = 0;
+            for (u32 k = 0; k < 16; ++k) {
+                const u32 x = 20 + k % 4, y = 12 + k / 4;
+                const float u = which ? draw(seed, x, y, 0, 5).x : sample_2d(kSamplerSobol, seed, y * kWidth + x, 0, 5).x;
+                e[k] = u * u - 1.0 / 3;
+                mean += e[k] / 16;
+                if (!which) variance += e[k] * e[k] / (16 * kTrials);
+            }
+            for (u32 k = 0; k < 16; k += 2) covariance[which] += e[k] * e[k + 1] / (8 * kTrials);
+            block_variance[which] += mean * mean / kTrials;
+        }
+    std::printf("blue noise: correlation of neighbours %+.3f (sobol %+.3f), variance of a block of 16 %.4f (sobol %.4f)\n",
+                covariance[1] / variance, covariance[0] / variance, block_variance[1] / variance, block_variance[0] / variance);
+    CHECK(std::abs(covariance[0] / variance) < 0.03);
+    CHECK(covariance[1] / variance < -0.3);
+    CHECK(block_variance[1] < 0.1 * block_variance[0]);
+}
+
 void tonemapping() {
     CHECK(max_component(tonemap_agx(vec3(0.0f), 1)) < 0.01f);
     CHECK(tonemap_agx(vec3(1000.0f), 1).y > 0.97f);
@@ -136,6 +211,7 @@ void bit_tests() {
 int main() {
     brdf();
     random_numbers();
+    blue_noise();
     tonemapping();
     bit_tests();
     return test::finish();

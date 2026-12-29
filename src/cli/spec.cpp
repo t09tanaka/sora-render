@@ -64,6 +64,7 @@ constexpr std::string_view kFilm = R"(look (scene.json "look" or flags; never ch
   --lut f.cube  --grain 0..1  --bloom 0..1 --bloom-threshold l  --halation 0..1  --vignette 0..1  --ca 0..1
   exposure_ev: in "look" or a shot file
 linear outputs: --out-exr (--aov on adds albedo and normal, pt), --out-hdr; denoise: pt --denoise oidn (optional build)
+  --sampler sobol(default)|blue-noise|pcg (pt)
 )";
 
 constexpr std::string_view kLighting = R"(light: emissive materials, "sun", "environment", "environment_map", "fog"

@@ -65,7 +65,7 @@ public:
                 if (mirrors_.lights.node_count > 0) features |= kFeatureMirrors;
             }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
-            else pipelines_ = compile(scene_.moving(), features, config.aov);
+            else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise);
         }
     }
 
@@ -142,10 +142,10 @@ private:
     }
 
     // Kernels contain only what the scene needs, so that nobody pays for what others use.
-    const Pipelines& compile(bool moving, std::uint32_t features, bool aov) {
+    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise) {
         features_ = features;
         aov_wanted_ = aov;
-        Pipelines& p = compiled_[{moving, features, aov}];
+        Pipelines& p = compiled_[{moving, features, aov, blue_noise}];
         if (p.accumulate) return p;
         if (!libraries_[moving])
             libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
@@ -153,6 +153,7 @@ private:
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
         [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
         [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
+        [constants setConstantValue:&blue_noise type:MTLDataTypeBool atIndex:kConstantBlueNoise];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
         const bool mirrors = (features & kFeatureMirrors) != 0;
         p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), (features & kFeatureFog) ? make(@"medium") : nil,
@@ -431,7 +432,7 @@ private:
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
     id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
-    std::map<std::tuple<bool, std::uint32_t, bool>, Pipelines> compiled_;  // by that, the features and aov
+    std::map<std::tuple<bool, std::uint32_t, bool, bool>, Pipelines> compiled_;  // by that, the features, aov and blue_noise
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;

@@ -283,7 +283,7 @@ private:
     bool has(std::uint32_t feature) const { return (features_ & feature) != 0; }
 
     Sample2 random(const WaveParams& w, std::uint32_t path, std::uint32_t dimension) const {
-        return sample_2d(frame_.sampler, frame_.seed, wave_pixel(w, path), wave_sample(w, path), dimension);
+        return sample_2d_pixel(frame_.sampler, frame_.seed, wave_pixel(w, path), frame_.width, wave_sample(w, path), dimension);
     }
 
     void raygen(const WaveParams& w, std::uint32_t path) {

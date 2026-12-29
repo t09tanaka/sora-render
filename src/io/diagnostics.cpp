@@ -225,6 +225,9 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
         .add_string("scene", info.scene)
         .add_string("mode", fast ? "fast" : "pt");
     if (fast) root.add("restir", info.config.restir).add("denoise", info.config.denoise);
+    else root.add_string("sampler", info.config.sampler == kSamplerPcg     ? "pcg"
+                                    : info.config.sampler == kSamplerSobol ? "sobol"
+                                                                           : "blue-noise");
     root.add("width", info.config.width)
         .add("height", info.config.height)
         .add("spp", info.config.spp)

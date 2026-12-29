@@ -19,7 +19,7 @@ struct Paths {
 };
 
 __device__ Sample2 random_pair(FrameParams f, WaveParams w, u32 id, u32 dimension) {
-    return sample_2d(f.sampler, f.seed, wave_pixel(w, id), wave_sample(w, id), dimension);
+    return sample_2d_pixel(f.sampler, f.seed, wave_pixel(w, id), f.width, wave_sample(w, id), dimension);
 }
 
 __global__ void raygen(FrameData f, WaveParams w, Paths p, RayItem* rays) {
