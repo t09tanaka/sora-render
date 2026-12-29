@@ -206,7 +206,7 @@ void unsupported_parts(const std::filesystem::path& directory) {
         return std::any_of(gltf.data->warnings.begin(), gltf.data->warnings.end(),
                            [&](const std::string& w) { return w.find(about) != std::string::npos; });
     };
-    for (const char* name : {"KHR_materials_volume", "KHR_materials_unlit", "KHR_materials_specular", "KHR_draco_mesh_compression"}) {
+    for (const char* name : {"KHR_materials_volume", "KHR_materials_specular", "KHR_draco_mesh_compression"}) {
         CHECK(test::throws([&] { load("\"extensionsRequired\":[\"" + std::string(name) + "\"],"); }));
         CHECK(warns(load("\"extensionsUsed\":[\"" + std::string(name) + "\"],"), name));
     }
@@ -215,6 +215,44 @@ void unsupported_parts(const std::filesystem::path& directory) {
     const std::string four = ",\"JOINTS_0\":1,\"WEIGHTS_0\":2";
     CHECK(!warns(load("", four), "joints"));
     CHECK(warns(load("", four + ",\"JOINTS_1\":1,\"WEIGHTS_1\":2"), "joints"));
+}
+
+// A file may require KHR_materials_unlit. Such a material is matte and takes its color alone from the file.
+void unlit_materials(const std::filesystem::path& directory) {
+    const std::string path = (directory / "unlit.glb").string();
+    arm::Glb g;
+    g.add(std::vector<float>{-1, -1, 0, 1, -1, 0, 0, 1, 0}, 5126, "VEC3", 3);
+    arm::write(path, g.finish("\"extensionsRequired\":[\"KHR_materials_unlit\"],"
+                              "\"extensionsUsed\":[\"KHR_materials_unlit\"],"
+                              "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,1],"
+                              "\"metallicFactor\":1,\"roughnessFactor\":0.1},\"emissiveFactor\":[1,1,1],"
+                              "\"extensions\":{\"KHR_materials_unlit\":{}}}],"
+                              "\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":"
+                              "[{\"attributes\":{\"POSITION\":0},\"material\":0}]}]"));
+    const auto gltf = io::load_gltf(path);
+    for (const std::string& warning : gltf.data->warnings) CHECK(warning.find("KHR") == std::string::npos);
+    const auto& state = *gltf.program.session.current().state;
+    bool found = false;
+    for (const auto& slot : state.materials) {
+        if (!slot.value || !near(slot.value->base_color, vec3(0.8f, 0.4f, 0.2f))) continue;
+        const scene::MaterialDesc& m = *slot.value;
+        CHECK(m.metallic == 0 && m.roughness == 1 && m.specular == 0 && m.emission == vec3(0.0f));
+        found = true;
+    }
+    CHECK(found);
+    for (const char* name : {"cpu", "metal"}) {
+        auto loaded = io::load_gltf(path);
+        auto backend = hal::make_backend(name);
+        hal::RenderConfig config;
+        config.width = config.height = 32;
+        config.spp = 4;
+        hal::RenderOutput out;
+        backend->upload_snapshot(loaded.program.session.current());
+        backend->render(config, out);
+        // The triangle covers the middle: its color under the uniform environment of 0.8, and nothing of the emission.
+        CHECK(length(out.linear[16 * 32 + 16] - vec3(0.64f, 0.32f, 0.16f)) < 1e-3f);
+        CHECK(out.stats.nan_count == 0 && out.stats.inf_count == 0);
+    }
 }
 
 // An accessor without data stands for zeros. A few bytes of JSON must not make room for gigabytes of them.
@@ -275,6 +313,7 @@ int main(int argc, char** argv) {
     moving_nodes(directory);
     mirrors_keep_the_bright_side(directory);
     unsupported_parts(directory);
+    unlit_materials(directory);
     empty_accessors(directory);
     backend_frames(path, "cpu");
     backend_frames(path, "metal");
