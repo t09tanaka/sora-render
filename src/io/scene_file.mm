@@ -74,7 +74,7 @@ public:
                 file.warnings.push_back("the material \"" + name + "\" changes nothing: no instance has it, and the glTF file "
                                         "draws nothing with a material of that name");
         // Whoever says how the scene is lit gets no other light.
-        if (!lit && !gltf_.data->sun_node) light_if_dark(file.scene.program.session, file.warnings);
+        if (!lit && !gltf_.data->sun_node && !gltf_.data->lamps_change()) light_if_dark(file.scene.program.session, file.warnings);
         return file;
     }
 
@@ -323,12 +323,21 @@ private:
         }
     }
 
-    // Changes all materials of the glTF file that have this name, if there are any. Its animation knows nothing but their
-    // handles, so this holds in every frame and in every part of the shutter interval.
+    // Changes all materials of the glTF file that have this name, if there are any. Its animation edits nothing but what it has
+    // keys for, so this holds in every frame and in every part of the shutter interval.
     bool change_gltf_material(const std::string& name, JsonObject& o) {
         for (const GltfMaterialSlot& m : gltf_.materials) {
             if (name.empty() || m.name != name) continue;
-            const Surface s = read_surface(o, m.values);
+            GltfMaterialTracks* tracks = nullptr;
+            for (GltfMaterialTracks& t : gltf_.data->materials)
+                if (t.handle == m.handle) tracks = &t;
+            const Surface s = read_surface(o, m.values, tracks && tracks->emission);
+            if (tracks) {  // what is said here holds in every frame
+                tracks->base_color = tracks->base_color && !o.has("base_color");
+                tracks->opacity = tracks->opacity && !o.has("opacity");
+                tracks->emission = tracks->emission && !o.has("emission");
+                builder_.delta.expect_changes(m.handle, {tracks->opacity, tracks->emission});
+            }
             builder_.delta.set_material(m.handle, s.values);
             set_extras(m.handle, s);
             materials_.insert({name, m.handle});
@@ -348,7 +357,8 @@ private:
         if (s.camera_visible) builder_.delta.set_camera_visible(handle, *s.camera_visible);
     }
 
-    Surface read_surface(JsonObject& o, MaterialDesc m) {
+    // `shines_later` tells that an animation gives it an emission.
+    Surface read_surface(JsonObject& o, MaterialDesc m, bool shines_later = false) {
         assign(m.base_color, o.scale("base_color"));
         assign(m.roughness, o.number("roughness"));
         assign(m.metallic, o.number("metallic"));
@@ -386,7 +396,7 @@ private:
         reference("emission_tex", m.emission_tex);
         reference("normal_texture", m.normal_tex);
         auto spot = o.object("spot");
-        if (spot && is_black(m.emission)) o.fail("spot", "needs an emission");
+        if (spot && is_black(m.emission) && !(shines_later && !o.has("emission"))) o.fail("spot", "needs an emission");
         return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt, o.boolean("camera_visible")};
     }
 

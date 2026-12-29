@@ -557,6 +557,31 @@ std::optional<std::uint32_t> visibility_target(std::string_view pointer, std::si
     return node;
 }
 
+// Where in `data` the keys for a pointer to a property of a material go, and how many numbers it has; null for all others.
+std::pair<std::optional<anim::Track>*, std::size_t> material_target(std::string_view pointer, std::size_t material_count,
+                                                                    GltfData& data) {
+    constexpr std::string_view kBefore = "/materials/";
+    if (!pointer.starts_with(kBefore)) return {};
+    pointer.remove_prefix(kBefore.size());
+    const std::string_view number = pointer.substr(0, pointer.find('/')), property = pointer.substr(number.size());
+    std::uint32_t index = 0;
+    const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), index);
+    std::optional<anim::Track> GltfMaterialTracks::*track = nullptr;
+    std::size_t width = 0;
+    if (property == "/pbrMetallicRoughness/baseColorFactor") track = &GltfMaterialTracks::color, width = 4;
+    else if (property == "/emissiveFactor") track = &GltfMaterialTracks::emissive, width = 3;
+    else if (property == "/extensions/KHR_materials_emissive_strength/emissiveStrength") track = &GltfMaterialTracks::strength, width = 1;
+    else return {};
+    if (error != std::errc{} || end != number.data() + number.size() || index >= material_count) fail("an animation of no material");
+    auto found = std::find_if(data.materials.begin(), data.materials.end(), [&](const auto& t) { return t.material == index; });
+    if (found == data.materials.end()) {
+        data.materials.push_back({});
+        found = data.materials.end() - 1;
+        found->material = index;
+    }
+    return {&((*found).*track), width};
+}
+
 void load_animation(Document& doc, GltfData& data) {
     anim::Skeleton& skeleton = data.skeleton;
     std::vector<std::string>& warnings = data.warnings;
@@ -578,9 +603,9 @@ void load_animation(Document& doc, GltfData& data) {
             else if (mode->string != "LINEAR") fail("unknown interpolation " + mode->string);
         }
         const std::size_t per_key = interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
-        // Numbers of which the file does not say how many belong to a key.
-        const auto track = [&](std::uint32_t of_node) {
-            GltfTrack t{of_node, {interpolation, 1, doc.accessor(s, "input", 1).to_floats(), doc.accessor(s, "output", 1).to_floats()}};
+        // The file does not say how many elements of `components` numbers belong to a key.
+        const auto track = [&](std::uint32_t of_node, std::size_t components) {
+            GltfTrack t{of_node, {interpolation, 1, doc.accessor(s, "input", 1).to_floats(), doc.accessor(s, "output", components).to_floats()}};
             t.track.width = t.track.times.empty() ? 0 : t.track.values.size() / (t.track.times.size() * per_key);
             anim::validate(t.track);
             return t;
@@ -589,12 +614,18 @@ void load_animation(Document& doc, GltfData& data) {
         if (path && path->string == "pointer") {
             const Json* pointer = extension(*target, "KHR_animation_pointer").find("pointer");
             const std::string name = pointer ? pointer->string : "";
-            const auto hidden_node = visibility_target(name, skeleton.joints.size());
-            if (!hidden_node) {
-                warn_once(warnings, "KHR_animation_pointer: only the visibility of nodes is animated, not " + name);
+            if (const auto [keys, width] = material_target(name, doc.root.list("materials").size(), data); keys) {
+                *keys = track(0, width).track;
+                if ((*keys)->width != width) fail("the keys for " + name + " have the wrong size");
                 continue;
             }
-            GltfTrack t = track(*hidden_node);
+            const auto hidden_node = visibility_target(name, skeleton.joints.size());
+            if (!hidden_node) {
+                warn_once(warnings, "KHR_animation_pointer: only the visibility of nodes and the base color, alpha and emission of "
+                                    "materials are animated, not " + name);
+                continue;
+            }
+            GltfTrack t = track(*hidden_node, 1);
             if (t.track.width != 1 || interpolation == anim::Interpolation::CubicSpline)
                 fail("the visibility of a node is one value per key");
             t.track.interpolation = anim::Interpolation::Step;  // nothing else is allowed
@@ -604,7 +635,7 @@ void load_animation(Document& doc, GltfData& data) {
         const auto node = reference(*target, "node", skeleton.joints.size());
         if (!node || !path) continue;
         if (path->string == "weights") {
-            data.weights.push_back(track(static_cast<std::uint32_t>(*node)));
+            data.weights.push_back(track(static_cast<std::uint32_t>(*node), 1));
             continue;
         }
         anim::AnimationChannel c;
@@ -781,7 +812,8 @@ void load_layers(const Json& m, scene::MaterialDesc& out, std::vector<std::strin
     }
 }
 
-GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::string>& warnings) {
+// `tracks` is what the animation does to the material, or null. It gets the values of the file that go with its keys.
+GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::string>& warnings, GltfMaterialTracks* tracks) {
     static const Json empty;
     const Json* found = m.find("pbrMetallicRoughness");
     const Json& pbr = found ? *found : empty;
@@ -815,6 +847,13 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
     const std::string alpha = mode ? mode->string : "OPAQUE";
     if (alpha != "OPAQUE" && alpha != "MASK" && alpha != "BLEND") fail("unknown alphaMode " + alpha);
     if (alpha != "OPAQUE") out.opacity = unit(base[3]);
+    if (tracks) {
+        tracks->emissive_at_rest = vec3(emissive[0], emissive[1], emissive[2]);
+        tracks->strength_at_rest = static_cast<float>(strength);
+        tracks->base_color = tracks->color.has_value();
+        tracks->opacity = tracks->color && alpha != "OPAQUE" && !(alpha == "MASK" && number_or(m, "alphaCutoff", 0.5) <= 0.0);
+        tracks->emission = !unlit && (tracks->emissive || tracks->strength);
+    }
     // A cutoff of zero keeps everything, which takes no cutoff at all here.
     if (alpha == "MASK") {
         out.alpha_cutoff = unit(number_or(m, "alphaCutoff", 0.5));
@@ -830,7 +869,7 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
     out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv);
     if (out.normal_tex != kNoTexture)
         out.normal_strength = static_cast<float>(std::max(number_or(*m.find("normalTexture"), "scale", 1.0), 0.0));
-    if (!is_black(out.emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv);
+    if (!is_black(out.emission) || (tracks && tracks->emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv);
     return {out, uv.value_or(Coordinates{})};
 }
 
@@ -1145,6 +1184,7 @@ scene::SceneDelta pose(const GltfData& data, float open_sec, float close_sec) {
     }
     const std::vector<bool> visible = data.visibility.empty() ? std::vector<bool>{} : visible_nodes(data, middle);
     for (const auto& [handle, node] : data.blinking) delta.set_visible(handle, visible[node]);
+    for (const GltfMaterialTracks& m : data.materials) delta.edit_material(m.handle, m.at(middle));
     if (data.sun_node) {
         scene::SunDesc sun = data.sun;
         if (!visible.empty()) sun.enabled = visible[*data.sun_node];
@@ -1171,6 +1211,9 @@ std::vector<float> keys_between(const GltfData& data, float open_sec, float clos
     for (const anim::AnimationChannel& c : data.skeleton.channels) add(c, c.path == anim::Path::Rotation ? 4 : 3);
     for (const auto* tracks : {&data.weights, &data.visibility})
         for (const GltfTrack& t : *tracks) add(t.track, t.track.width);
+    for (const GltfMaterialTracks& m : data.materials)
+        for (const auto* track : {&m.color, &m.emissive, &m.strength})
+            if (*track) add(**track, (*track)->width);
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());
     return times;
@@ -1246,6 +1289,27 @@ std::uint32_t whole_parts(double need) { return static_cast<std::uint32_t>(std::
 
 bool GltfData::deforms() const {
     return !morphed.empty() || std::any_of(skinned.begin(), skinned.end(), [](const GltfSkinned& s) { return s.animated; });
+}
+
+scene::MaterialEdit GltfMaterialTracks::at(float time_sec) const {
+    const auto positive = [](const std::vector<float>& v) { return vec3(std::max(v[0], 0.0f), std::max(v[1], 0.0f), std::max(v[2], 0.0f)); };
+    scene::MaterialEdit edit;
+    if (color && (base_color || opacity)) {
+        std::vector<float> v = anim::evaluate_track(*color, time_sec, time_sec);
+        for (float& x : v) x = std::clamp(x, 0.0f, 1.0f);
+        if (base_color) edit.base_color = vec3(v[0], v[1], v[2]);
+        if (opacity) edit.opacity = v[3];
+    }
+    if (emission) {
+        const std::vector<float> rest = {emissive_at_rest.x, emissive_at_rest.y, emissive_at_rest.z};
+        edit.emission = positive(emissive ? anim::evaluate_track(*emissive, time_sec, time_sec) : rest) *
+                        std::max(strength ? anim::evaluate_track(*strength, time_sec, time_sec)[0] : strength_at_rest, 0.0f);
+    }
+    return edit;
+}
+
+bool GltfData::lamps_change() const {
+    return std::any_of(materials.begin(), materials.end(), [](const GltfMaterialTracks& m) { return m.emission; });
 }
 
 scene::Camera GltfScene::camera_at(float time_sec) const {
@@ -1387,16 +1451,28 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
     const auto& material_list = root.list("materials");
     Textures textures(doc, session, initial, data->warnings);
     std::vector<GltfMaterial> material_values;
-    for (const Json& m : material_list) material_values.push_back(load_material(m, textures, data->warnings));
+    for (std::size_t i = 0; i < material_list.size(); ++i) {
+        const auto tracks = std::find_if(data->materials.begin(), data->materials.end(), [i](const auto& t) { return t.material == i; });
+        material_values.push_back(load_material(material_list[i], textures, data->warnings,
+                                                tracks != data->materials.end() ? &*tracks : nullptr));
+    }
     std::map<std::size_t, scene::Handle<scene::MaterialDesc>> material_handles;
     // `index` material_list.size() stands for the default material of glTF.
     const auto material = [&](std::optional<std::size_t> index) {
         const std::size_t key = index.value_or(material_list.size());
         const auto [it, inserted] = material_handles.try_emplace(key);
-        const scene::MaterialDesc value =
+        scene::MaterialDesc value =
             index ? material_values[*index].values : scene::make_material(vec3(1.0f), 1.0f, 1.0f, 1.0f);
         if (inserted) {
             it->second = session.reserve_material();
+            for (GltfMaterialTracks& t : data->materials) {
+                if (!index || t.material != *index) continue;
+                t.handle = it->second;
+                const scene::MaterialEdit first = t.at(0.0f);
+                value.base_color = first.base_color.value_or(value.base_color);
+                value.emission = first.emission.value_or(value.emission);
+                value.opacity = first.opacity.value_or(value.opacity);
+            }
             initial.set_material(it->second, value);
             const Json* name = index ? material_list[*index].find("name") : nullptr;
             result.materials.push_back({name ? name->string : "", it->second, value});
@@ -1573,6 +1649,8 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
         }
     }
     if (instances == 0) fail("no triangles in the scene");
+    std::erase_if(data->materials, [&](const GltfMaterialTracks& t) { return !material_handles.contains(t.material); });
+    for (const GltfMaterialTracks& t : data->materials) initial.expect_changes(t.handle, {t.opacity, t.emission});
 
     if (!own_camera && !data->camera_node) {
         data->camera.vfov_deg = 40.0f;
@@ -1615,7 +1693,7 @@ GltfScene load_gltf(const std::string& path) {
     scene::Builder builder;
     const GltfPart part = add_gltf(builder, path, false);
     builder.program.session.commit(builder.delta);
-    if (!part.data->sun_node) light_if_dark(builder.program.session, part.data->warnings);  // else it may be off just now
+    if (!part.data->sun_node && !part.data->lamps_change()) light_if_dark(builder.program.session, part.data->warnings);  // else it may be off just now
     builder.program.evaluate = gltf_animation(part.data);
     return {std::move(builder.program), part.data};
 }

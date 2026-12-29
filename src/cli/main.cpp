@@ -743,8 +743,11 @@ int run(Options o, Report& report) {
         const float opens = time_of(begin) + base.shutter_open * frame_seconds,
                     closes = time_of(begin) + base.shutter_close * frame_seconds;
         sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, closes) : delta;
-        if (gltf)  // what is not there yet counts as well
+        if (gltf) {  // what is not there yet counts as well
             for (const auto& [instance, node] : gltf->data->blinking) posed.set_visible(instance, true);
+            for (const auto& m : gltf->data->materials)
+                if (m.emission) posed.edit_material(m.handle, {.emission = sora::vec3(1.0f)});
+        }
         return *probe.commit(posed).state;
     };
     // Puts a copy of the session into frame k as it is when the shutter opens, with the camera that sees it.

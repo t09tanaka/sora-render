@@ -1,5 +1,6 @@
 // glTF 2.0 (.glb and .gltf) input without third-party code: triangle meshes, PBR materials with their textures (on
-// macOS), the node hierarchy, skins, morph targets, the visibility of nodes, one animation, one perspective camera and
+// macOS), the node hierarchy, skins, morph targets, the visibility of nodes, one animation that may
+// also change the base colour, alpha and emission of materials, one perspective camera and
 // punctual lights, of which one directional light becomes the sun and the others small lamps. Occlusion maps are not read.
 #pragma once
 
@@ -59,6 +60,20 @@ struct GltfNodeInstance {
     bool light = false;  // of KHR_lights_punctual, which the scale of the node does not concern
 };
 
+// What the animation changes about a material. The keys of an emission are those of its colour, its strength or both.
+struct GltfMaterialTracks {
+    std::uint32_t material = 0;  // in the file
+    std::optional<anim::Track> color;  // base colour and alpha, 4 numbers per key
+    std::optional<anim::Track> emissive, strength;
+    scene::Handle<scene::MaterialDesc> handle{};
+    Vec3 emissive_at_rest{0, 0, 0};
+    float strength_at_rest = 1.0f;
+    // What of this holds: the file or the scene around it may say otherwise.
+    bool base_color = false, opacity = false, emission = false;
+
+    scene::MaterialEdit at(float time_sec) const;
+};
+
 // What the animation needs from the file. Skeleton::joints has one entry for every node, in file order.
 struct GltfData {
     anim::Skeleton skeleton;
@@ -67,6 +82,7 @@ struct GltfData {
     std::vector<GltfTrack> weights;
     std::vector<GltfTrack> visibility;  // steps between zero and one; hides everything below the node as well
     std::vector<std::pair<scene::Handle<scene::Instance>, std::uint32_t>> blinking;  // instances below such nodes, and theirs
+    std::vector<GltfMaterialTracks> materials;
     std::vector<GltfNodeInstance> moving;  // rigid instances below an animated node
     std::optional<std::uint32_t> camera_node;
     bool camera_animated = false;
@@ -76,7 +92,8 @@ struct GltfData {
     std::vector<std::string> warnings;  // what was left out or filled in
     std::vector<scene::InstanceName> names;  // of the node and of the mesh of what the file draws
 
-    bool animated() const { return !skeleton.channels.empty() || !weights.empty() || !visibility.empty(); }
+    bool animated() const { return !skeleton.channels.empty() || !weights.empty() || !visibility.empty() || !materials.empty(); }
+    bool lamps_change() const;  // may something shine later on that is dark now?
     bool deforms() const;  // do the points of any mesh move?
 };
 

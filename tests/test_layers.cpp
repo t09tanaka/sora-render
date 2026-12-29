@@ -1,5 +1,6 @@
 // Normal maps, coats, sheen, stretched highlights, light below the surface, multiple scattering, rough glass and panes:
 // their arithmetic against quadrature, both backends against closed-form results, and the backends against each other.
+#include "sora/shared/layered_point.h"
 #include "test_util.hpp"
 
 #include <cstring>
@@ -139,6 +140,92 @@ void test_lobes() {
             const BrdfSample s = sample_surface(n.m, normalize(vec3(0.9f, 0.1f, 0.01f)), 1.0f, u, {u, u});
             CHECK(std::isfinite(s.pdf) && std::isfinite(s.weight.x) && s.weight.x >= 0.0f);
         }
+}
+
+// What the fast mode makes of the layers: the same surface as eval_layers(), split into two parts, with a density of its own.
+void test_split() {
+    std::printf("layers of the fast mode\n");
+    double worst = 0, worst_color = 0, worst_pdf = 0, worst_mean = 0, low = 1, high = 1;
+    std::vector<MaterialDesc> list;
+    const auto add = [&](auto change) {
+        MaterialDesc m = make_material({0.7f, 0.4f, 0.2f}, 0.5f);
+        change(m);
+        list.push_back(m);
+    };
+    add([](auto&) {});
+    add([](auto& m) { m.clearcoat = 1, m.clearcoat_roughness = 0.4f; });
+    add([](auto& m) { m.clearcoat = 0.6f, m.clearcoat_roughness = 0.3f, m.metallic = 1; });
+    add([](auto& m) { m.sheen = 1; });
+    add([](auto& m) { m.sheen = 1, m.base_color = vec3(0.0f), m.specular = 0; });
+    add([](auto& m) { m.clearcoat = 1, m.clearcoat_roughness = 0.5f, m.base_color = vec3(0.0f), m.specular = 0; });
+    add([](auto& m) { m.multiscatter = 1, m.metallic = 1, m.roughness = 0.9f; });
+    add([](auto& m) { m.subsurface = 1, m.subsurface_color = {0.9f, 0.3f, 0.2f}; });
+    add([](auto& m) { m.subsurface = 0.5f, m.subsurface_color = {0.9f, 0.3f, 0.2f}, m.clearcoat = 0.5f, m.clearcoat_roughness = 0.4f, m.sheen = 0.5f; });
+    for (const MaterialDesc& m : list)
+        for (float cos_o : {0.98f, 0.5f, 0.15f}) {
+            const Vec3 wo{std::sqrt(1 - cos_o * cos_o), 0, cos_o};
+            const LayeredBrdf b = layered_brdf(m, wo, kLeastReflected);
+            const Vec3 color = layered_diffuse_color(m);
+            const auto split = [&](Vec3 wi) {
+                const BrdfTerms t = eval_brdf_terms(m, b, wi);
+                return (color * t.diffuse + t.specular) * wi.z;
+            };
+            for (int i = 0; i < 3000; ++i) {
+                Vec3 wi = direction();
+                wi.z = std::abs(wi.z) + 1e-3f;
+                wi = normalize(wi);
+                const Vec3 a = split(wi), e = eval_layers(m, wo, wi).value;
+                worst = std::max<double>(worst, std::abs(luminance(a) / luminance(e) - 1));
+                // Two colours below one surface are mixed as they are on average.
+                if (m.subsurface == 0 || m.subsurface == 1)
+                    worst_color = std::max<double>(worst_color, max_component(vec3(std::abs(a.x - e.x), std::abs(a.y - e.y), std::abs(a.z - e.z))) / luminance(e));
+            }
+            for (const LayeredBrdf& lobes : {b, without_diffuse(b)}) {
+                double pdf = 0, albedo = 0, valid = 0, mean = 0, square = 0;
+                constexpr int kSteps = 500, kSamples = 60000;
+                const auto value = [&](Vec3 wi, float& density) {
+                    const BrdfTerms t = eval_brdf_terms(m, lobes, wi);
+                    density = t.pdf;
+                    return double{luminance(color * t.diffuse + t.specular) * wi.z};
+                };
+                float density = 0;
+                for (int x = 0; x < kSteps; ++x)
+                    for (int y = 0; y < kSteps; ++y) {
+                        const float z = (static_cast<float>(x) + 0.5f) / kSteps, s = std::sqrt(1 - z * z);
+                        const float phi = 2 * kPi * (static_cast<float>(y) + 0.5f) / kSteps;
+                        albedo += value({s * std::cos(phi), s * std::sin(phi), z}, density) * 2 * kPi / (kSteps * kSteps);
+                        pdf += double{density} * 2 * kPi / (kSteps * kSteps);
+                    }
+                for (int i = 0; i < kSamples; ++i) {
+                    const Vec3 wi = sample_direction(lobes, uniform(), uniform2());
+                    if (wi.z <= 0) continue;
+                    const double v = value(wi, density);
+                    if (!(density > 0)) continue;
+                    valid += 1.0 / kSamples;
+                    mean += v / double{density} / kSamples;
+                    square += v / double{density} * v / double{density} / kSamples;
+                }
+                const double sigma = std::sqrt(std::max(0.0, square - mean * mean) / kSamples);
+                worst_pdf = std::max(worst_pdf, std::abs(pdf - valid));
+                worst_mean = std::max(worst_mean, std::abs(albedo - mean) - 4 * sigma);
+            }
+            // Reservoirs choose by a target that has to see every light that contributes.
+            const LayeredPoint x = layered_point({0, 0, 0}, {0, 0, 1}, {0, 0, 1}, wo, m);
+            for (int i = 0; i < 2000; ++i) {
+                Vec3 at = direction() * (1 + 3 * uniform());
+                at.z = std::abs(at.z) + 0.05f;
+                const Vec3 u = direction() * 0.3f;
+                const LightTriangle l = light_triangle(at, u, cross(u, at) * 0.3f, vec3(5.0f), 0.5f);
+                const float exact = light_contribution(x, l, 0.3f, 0.3f, 16).target, cheap = light_target(target_point(x), l, 0.3f, 0.3f, 16);
+                CHECK(std::isfinite(cheap) && cheap >= 0 && (exact > 0) == (cheap > 0));
+                if (exact > 1e-6f) low = std::min(low, double{cheap / exact}), high = std::max(high, double{cheap / exact});
+            }
+        }
+    std::printf("  off by %.1e, in colour by %.1e, pdf by %.4f, albedo by %.4f at most\n", worst, worst_color, worst_pdf, worst_mean);
+    std::printf("  targets are %.3f to %.1f times the contribution\n", low, high);
+    // As in test_restir.cpp: too low makes bright specks, too high only wastes samples.
+    CHECK(low > 0.2);
+    CHECK(worst < 1e-4 && worst_color < 1e-4 && worst_pdf < 0.012 && worst_mean < 0.004);
 }
 
 void test_albedo_fit() {
@@ -425,7 +512,9 @@ void test_settings() {
     CHECK(bits([](auto&) {}) == 0);
     // What takes part in nothing costs nothing.
     CHECK(bits([](auto& m) { m.thin = 1, m.transmission_roughness = 1, m.normal_strength = 2, m.clearcoat_roughness = 1; }) == 0);
-    CHECK(bits([](auto& m) { m.sheen = 0.1f; }) == kFeatureLayers);
+    CHECK(bits([](auto& m) { m.sheen = 0.1f; }) == (kFeatureLayers | kFeatureCoating));
+    CHECK(bits([](auto& m) { m.anisotropy = 0.1f; }) == (kFeatureLayers | kFeatureAnisotropy));
+    CHECK(bits([](auto& m) { m.subsurface = 0.1f, m.thin = 1; }) == (kFeatureLayers | kFeatureSheets));
     CHECK(bits([](auto& m) { m.transmission = 1, m.transmission_roughness = 0.1f, m.thin = 1; }) == (kFeatureGlass | kFeatureRoughGlass));
     CHECK(bits([](auto& m) { m.transmission = 1, m.thin = 1; }) == (kFeatureGlass | kFeaturePanes));
 
@@ -440,7 +529,7 @@ void test_settings() {
 
 }
 
-// The fast mode has none of this, and shows the plain material below it: the very same image, not something in between.
+// What the fast mode has none of is drawn as the plain material: the very same image, not something in between.
 void test_fast_mode() {
     std::printf("fast mode\n");
     auto fast = settings(64, 1, 4);
@@ -452,7 +541,7 @@ void test_fast_mode() {
     };
     const MaterialDesc paint = make_material({0.6f, 0.4f, 0.2f}, 0.4f, 0.3f);
     MaterialDesc layered = paint;
-    layered.clearcoat = layered.sheen = layered.anisotropy = layered.multiscatter = layered.subsurface = 0.8f;
+    layered.anisotropy = layered.subsurface = 0.8f;
     layered.thin = 1;
     same(layered, paint);
     same(frosted(0.5f), make_glass(1.5f));
@@ -470,6 +559,7 @@ int main() {
     metal = hal::make_metal_backend();
     cpu = hal::make_cpu_backend();
     test_lobes();
+    test_split();
     test_albedo_fit();
     test_normals();
     test_furnaces();

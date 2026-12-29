@@ -105,12 +105,12 @@ void test_example() {
     std::printf("examples/sun_and_spots.json\n");
     const std::string path = std::string(SORA_EXAMPLES) + "/sun_and_spots.json";
     const Snapshot s = io::load_scene(path).session.current();
-    // One box of it is painted with a coat, which the fast mode still leaves out; it has nothing else that it would.
+    // It has nothing that the fast mode leaves out; one box of it is painted with a coat.
     const auto dropped =
         hal::dropped_features(settings(hal::RenderMode::kFast, 1), *s.state, s.state->camera, false);
-    CHECK(dropped.size() == 1 && std::string(dropped[0].feature) == "layers");
-    check_scene("sun, gobo and curve", s, 0.01, 0.05);
-    // Without the coat every part of the image has to agree. The scene names no files, so a copy works anywhere.
+    CHECK(dropped.empty());
+    check_scene("sun, gobo and curve", s, 0.01, 0.02);
+    // Without the coat another build of the kernels draws it. The scene names no files, so a copy works anywhere.
     std::ifstream in(path);
     std::string text{std::istreambuf_iterator<char>(in), {}};
     const std::string coat = ", \"clearcoat\": 1, \"clearcoat_roughness\": 0.35";

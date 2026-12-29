@@ -97,6 +97,18 @@ MaterialDesc make_emitter(Vec3 radiance);
 // Smooth glass or water; `absorption` colours the inside. Its mesh has to be closed.
 MaterialDesc make_glass(float ior = 1.5f, Vec3 absorption = {0, 0, 0});
 
+// New values for some of what a material has.
+struct MaterialEdit {
+    std::optional<Vec3> base_color = {}, emission = {};
+    std::optional<float> opacity = {};
+};
+// What of a material is going to change from frame to frame. The fast mode starts anew when a scene has holes or lamps for
+// the first time, so it is told about those to come.
+struct MaterialChanges {
+    bool opacity = false, emission = false;
+    friend bool operator==(const MaterialChanges&, const MaterialChanges&) = default;
+};
+
 using FogDesc = sora::Fog;
 
 // The sun as a disc of uniform radiance, infinitely far away. A white surface that faces it reflects its radiance times
@@ -227,6 +239,7 @@ public:
     SceneDelta& set_points(Handle<Mesh> h, std::vector<Vec3> positions, std::vector<Vec3> normals = {});
     SceneDelta& set_transform(Handle<Instance> h, MotionTransform transform);
     SceneDelta& set_visible(Handle<Instance> h, bool visible);
+    SceneDelta& edit_material(Handle<MaterialDesc> h, MaterialEdit edit);
     SceneDelta& remove_instance(Handle<Instance> h);
     SceneDelta& remove_mesh(Handle<Mesh> h);
     SceneDelta& set_camera(Camera camera);
@@ -244,6 +257,8 @@ public:
     // To all rays after that it is there as before: it shines, throws shadows and shows in mirrors and through glass.
     // Belongs to the material like a spot; true for new ones.
     SceneDelta& set_camera_visible(Handle<MaterialDesc> h, bool visible);
+    // Belongs to the material likewise.
+    SceneDelta& expect_changes(Handle<MaterialDesc> h, MaterialChanges changes);
 
 private:
     friend class SceneSession;
@@ -263,9 +278,11 @@ private:
     struct SetSun { SunDesc value; };
     struct SetSpot { Handle<MaterialDesc> h; SpotDesc value; };
     struct SetCameraVisible { Handle<MaterialDesc> h; bool value; };
+    struct EditMaterial { Handle<MaterialDesc> h; MaterialEdit value; };
+    struct ExpectChanges { Handle<MaterialDesc> h; MaterialChanges value; };
     using Op = std::variant<SetMesh, SetMaterial, SetInstance, SetPoints, SetTransform, SetVisible,
                             RemoveInstance, RemoveMesh, SetCamera, SetEnvironment, SetTexture, SetEnvironmentMap,
-                            SetFog, SetSun, SetSpot, SetCameraVisible>;
+                            SetFog, SetSun, SetSpot, SetCameraVisible, EditMaterial, ExpectChanges>;
     std::vector<Op> ops_;
 };
 
@@ -305,6 +322,7 @@ struct SceneState {
     SunDesc sun{.enabled = false};
     std::map<std::uint32_t, SpotDesc> spots;  // by the index of the material
     std::set<std::uint32_t> hidden_from_camera;  // likewise
+    std::map<std::uint32_t, MaterialChanges> changing;  // likewise
 };
 
 // kFeature* bits of everything that is drawn.
