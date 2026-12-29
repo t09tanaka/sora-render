@@ -42,6 +42,7 @@ environment: [r,g,b] uniform radiance.  environment_map: {"image":"sky.hdr"|"sky
 textures: {"wood":{"image":"wood.jpg","color_space":"srgb"}}  ("linear" for roughness and normal maps)
 materials: base_color, roughness, metallic, specular, ior, emission, transmission, absorption, opacity, alpha_cutoff,
   clearcoat, subsurface, sheen, anisotropy, transmission_roughness, thin, multiscatter, spot, camera_visible,
+  (fast mode: no anisotropy, transmission_roughness, thin; the rest works in both modes)
   base_color_tex, roughness_tex (green), metallic_tex (blue), emission_tex, normal_texture (green up), normal_strength
 meshes: exactly one of "primitive":"quad"|"box"|"sphere", "obj":"m.obj", "positions"+"indices"(+normals, uvs);
   optional size, bevel_width
@@ -77,6 +78,8 @@ caustics and small lamps in glossy surfaces: --manifold-nee on (pt)
 )";
 
 constexpr std::string_view kMotion = R"(animation: glTF nodes, skins, morph targets (shape keys), KHR_node_visibility and camera. --frames n or --frame-range s:n
+  materials: KHR_animation_pointer to baseColorFactor (alpha needs alphaMode BLEND or MASK), emissiveFactor, emissiveStrength
+  a value given in "materials" or "material_overrides" wins over its animation
   frame k is time k/24 s, or k/fps with --fps 30 or "fps" in a shot file. Scale 0 hides an instance as well
 camera moves: camera.position_end/target_end/up_end (pose one frame later); --frame/--frames use the built-in track
 motion blur (pt): --shutter-angle 180, --shutter-steps n; instances: transform_close

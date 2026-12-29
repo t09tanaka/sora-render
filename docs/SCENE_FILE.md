@@ -38,7 +38,8 @@ Where a colour is expected, a single number stands for three equal ones, except 
   `opacity`, `alpha_cutoff`. `base_color_tex`, `roughness_tex`, `metallic_tex` and `emission_tex` name textures,
   which multiply the values. Roughness is read from green and metallic from blue, so one combined image serves both. All of the following are zero or neutral by default:
   - `normal_texture` names a normal map (`"color_space": "linear"`, green is up), `normal_strength` scales it.
-  - `clearcoat` and `clearcoat_roughness` (0.05): a film of water or lacquer.
+  - `clearcoat` and `clearcoat_roughness` (0.05): a film of water or lacquer. This, `sheen`, `multiscatter` and `subsurface`
+    without `thin` work in both modes, the others of this list in `--mode pt` only, but for `normal_texture` and `camera_visible`.
   - `subsurface` and `subsurface_color` (1): light below the surface. With `"thin": 1` it comes out on the other side, as
     in leaves.
   - `sheen`: the soft rim of cloth and fur. `anisotropy`: highlights stretched along `u`, for hair and brushed metal.
@@ -133,8 +134,16 @@ This holds for `--gltf` as well. What a file asks for and does not get is report
 
 - Morph targets, the shape keys of Blender, move positions and normals by their `weights`, animated or not, before the skin
   does its part. Their tangents and colours are not read.
-- `KHR_node_visibility` hides a node and those below it, and `KHR_animation_pointer` lets it come and go; other pointers are
-  not followed. Nodes with a scale of 0 are left out as well. Neither fades with motion blur: what jumps does not blur.
+- `KHR_animation_pointer` animates the visibility of nodes and, for `/materials/<i>`, these properties. Other pointers are not
+  followed, and a warning names them.
+  - `/pbrMetallicRoughness/baseColorFactor`: the base color and, with the `alphaMode` `BLEND` or `MASK`, the opacity. With
+    `BLEND` a surface fades, with `MASK` it is there or not. In a file that says `OPAQUE`, or nothing, alpha does nothing.
+  - `/emissiveFactor` and `/extensions/KHR_materials_emissive_strength/emissiveStrength`, which are multiplied. A lamp may
+    start at zero. As it may light the scene later on, such a file gets no uniform environment.
+
+  What `materials` or `material_overrides` say about `base_color`, `opacity` or `emission` replaces the animation of just that.
+  While the shutter is open, a material stays as it is in the middle of the interval.
+- `KHR_node_visibility` hides a node and those below it. Nodes with a scale of 0 are left out as well. Neither fades with motion blur: what jumps does not blur.
   In the fast mode, noise is higher for a few frames when the first or last thing with textures, glass or the like comes or goes.
 - `KHR_materials_clearcoat` becomes `clearcoat` and `clearcoat_roughness`, without its textures.
 - `KHR_materials_transmission` becomes `transmission`, with the roughness of the surface as `transmission_roughness` and, as

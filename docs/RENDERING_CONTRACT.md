@@ -287,10 +287,11 @@ image only; `include/sora/shared/optics.h` defines them. All are off at strength
 
 ## 8. Fast mode
 
-`--mode fast` leaves out sections 3.5 to 3.8 and the light samples towards the environment map of section 2.2. Scenes
-that use them are drawn as if they did not: without layers, with rough glass as smooth glass and with panes that block
+`--mode fast` leaves out the `anisotropy` of section 3.5, the `thin` surfaces of section 3.6, sections 3.7 and 3.8, and the
+light samples towards the environment map of section 2.2. Scenes that use them are drawn as if they did not: with round
+highlights, with sheets that have no `subsurface`, with rough glass as smooth glass and with panes that block
 shadow rays, and with the camera where it is at shutter open. It finds environment maps with scattered rays only. `sora-cli` says so on stderr.
-Everything else, textures, holes, glass, environment maps, fog, normal maps, the sun, spots and `camera_visible` included, is supported on
+Everything else, coats, sheen, `multiscatter`, light below thick surfaces, textures, holes, glass, environment maps, fog, normal maps, the sun, spots and `camera_visible` included, is supported on
 Metal. The CUDA backend
 refuses scenes with any of these in both modes. The fast mode estimates the image of sections 1 to 6 with the same surfaces, lights, BRDF, times and
 path lengths. Its output is linear radiance as well, finite and never clamped. It differs in this:
@@ -307,6 +308,10 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   3.1, whatever `spp` is, without random choices: over the ellipse, with up to 8 lookups along its longer axis, each of
   them between two levels. A normal map bends the shading normal as in the path tracing mode, and its spread widens highlights in the distance. A pixel that shows glass follows the way that takes more of the light, up to 8 scattering events, to the
   surface that is lit and filtered as if it were seen directly.
+- **Layers.** The diffuse part of 3.5 and 3.6 is one signal of the filter, with the colour
+  `(1 - subsurface) base_color + subsurface subsurface_color`. Its brightness is exact for every direction, its hue only on
+  average where the two colours differ. The specular lobe, the coat and the sheen are the other signal. That is filtered as a
+  reflection in the coat if this takes a fair part of it, and as a softer one the more of it is sheen.
 - **Veil.** Light of lamps scattered in fog on the way to that surface, and whatever glass shows besides it, are
   estimated apart from it, with a history and a filter of their own.
 - **Sun.** Every first hit takes a light sample of the sun next to that of the lamps. Later hits take one of the two, by
@@ -342,6 +347,8 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
   - The light samples of the previous frame are evaluated a second time, shadow rays included. Any
     difference is due to the change, and shortens the history to where lag and noise together are least.
   - A surface whose normal map or its strength has changed starts without one.
+  - A scene that gets its first holes or its first shaped lamp starts a new sequence. A material whose alpha or emission is
+    animated counts as such from the beginning, so a fade does not start one half way.
 - **Settings.** A change of `max_bounces` or of `--denoise` starts a new sequence.
 - **Samples.** `spp`, at most 1024, is a lower limit. Noisy pixels get up to 8 more, the first frame of a sequence
   64 in total and surfaces that have just come into view 4. A hidden frame (`--warmup`) starts a sequence
