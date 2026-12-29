@@ -398,7 +398,7 @@ static Material material_of(constant FastBindings& r, SurfacePoint s, device con
     if (kTextures) {
         m.base_color = from_half(looks[pixel].base_color, 1.0f);
 #if SORA_LAYERS
-        const metal::float2 widths = metal::unpack_unorm4x8_to_float(u32(as_type<metal::ushort>(looks[pixel].roughness))).xy;
+        const metal::float2 widths = metal::unpack_unorm4x8_to_float(u32(looks[pixel].roughness)).xy;
         m.roughness = widths.x;
         m.clearcoat_roughness = widths.y;
 #else

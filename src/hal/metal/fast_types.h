@@ -217,7 +217,11 @@ struct HistoryLimit {
 // whichever way takes more of the light, to the first surface that is something else: that is the one in SurfacePoint.
 struct PixelLook {
     Half3 base_color;  // textures included, on average over the pixel
+#if SORA_LAYERS
+    u16 roughness;  // of the surface and, from bit 8, of its coat, in 1 / 255
+#else
     Half roughness;
+#endif
     Half3 weight;  // part of the light reflected by the surface that arrives at the camera
     u16 glass;     // names the way through glass, zero if there is none on it
     Half3 shown;   // what needs no sampling: emission, the sky behind everything and the uniform light in fog

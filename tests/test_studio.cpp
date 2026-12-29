@@ -587,6 +587,17 @@ void animated_materials() {
     opaque.program.session.commit(opaque.program.evaluate(1.0f));
     const SceneState& state = *opaque.program.session.current().state;
     CHECK(state.materials[0].value->opacity == 1 && near(state.materials[0].value->base_color, vec3(0.4f, 0.4f, 0.6f)) && features(state) == 0);
+    // Alpha that stays at one needs no kernels for holes, and what never shines leaves the scene dark, which gets it a light. Colours
+    // that change are no motion.
+    Shape dull;
+    std::string text = lively(dull);
+    const auto put = [&](const std::string& from, const std::string& to) { text.replace(text.find(from), from.size(), to); };
+    const int still = dull.g.add(std::vector<float>{0.2f, 0.4f, 0.6f, 1, 0.4f, 0.4f, 0.6f, 1}, 5126, "VEC4", 4);
+    put("\"output\":" + n(still - 3), "\"output\":" + n(still));
+    put("/materials/1/emissiveFactor", "/materials/1/nothing");
+    auto matt = dull.load(text);
+    CHECK(!matt.data->lamps_change() && !matt.data->moves() && matt.data->animated());
+    CHECK(matt.program.session.current().state->environment == vec3(0.8f) && features(*matt.program.session.current().state) == 0);
     // An unlit material does not shine.
     Shape flat;
     auto unlit = flat.load(lively(flat, "MASK", ",\"extensions\":{\"KHR_materials_unlit\":{}}"));

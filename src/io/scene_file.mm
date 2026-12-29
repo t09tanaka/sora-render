@@ -331,12 +331,12 @@ private:
             GltfMaterialTracks* tracks = nullptr;
             for (GltfMaterialTracks& t : gltf_.data->materials)
                 if (t.handle == m.handle) tracks = &t;
-            const Surface s = read_surface(o, m.values, tracks && tracks->emission);
+            const Surface s = read_surface(o, m.values, tracks && tracks->changes().emission);
             if (tracks) {  // what is said here holds in every frame
                 tracks->base_color = tracks->base_color && !o.has("base_color");
                 tracks->opacity = tracks->opacity && !o.has("opacity");
                 tracks->emission = tracks->emission && !o.has("emission");
-                builder_.delta.expect_changes(m.handle, {tracks->opacity, tracks->emission});
+                builder_.delta.expect_changes(m.handle, tracks->changes());
             }
             builder_.delta.set_material(m.handle, s.values);
             set_extras(m.handle, s);

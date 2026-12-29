@@ -853,6 +853,17 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
         tracks->base_color = tracks->color.has_value();
         tracks->opacity = tracks->color && alpha != "OPAQUE" && !(alpha == "MASK" && number_or(m, "alphaCutoff", 0.5) <= 0.0);
         tracks->emission = !unlit && (tracks->emissive || tracks->strength);
+        // Between the keys of a cubic spline, a value may be anywhere.
+        const auto any = [](const anim::Track& t, auto&& holds) {
+            if (t.interpolation == anim::Interpolation::CubicSpline) return true;
+            for (std::size_t k = 0; k < t.values.size(); ++k)
+                if (holds(k, t.values[k])) return true;
+            return false;
+        };
+        const auto positive = [](std::size_t, float v) { return v > 0.0f; };
+        tracks->fades = tracks->color && any(*tracks->color, [](std::size_t k, float v) { return k % 4 == 3 && v < 1.0f; });
+        tracks->shines = (tracks->emissive ? any(*tracks->emissive, positive) : std::max({emissive[0], emissive[1], emissive[2]}) > 0.0f) &&
+                         (tracks->strength ? any(*tracks->strength, positive) : strength > 0.0);
     }
     // A cutoff of zero keeps everything, which takes no cutoff at all here.
     if (alpha == "MASK") {
@@ -869,7 +880,7 @@ GltfMaterial load_material(const Json& m, Textures& textures, std::vector<std::s
     out.normal_tex = textures.texture(m, "normalTexture", Textures::Read::Data, uv);
     if (out.normal_tex != kNoTexture)
         out.normal_strength = static_cast<float>(std::max(number_or(*m.find("normalTexture"), "scale", 1.0), 0.0));
-    if (!is_black(out.emission) || (tracks && tracks->emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv);
+    if (!is_black(out.emission) || (tracks && tracks->changes().emission)) out.emission_tex = textures.texture(m, "emissiveTexture", Textures::Read::OpaqueColor, uv);
     return {out, uv.value_or(Coordinates{})};
 }
 
@@ -1211,9 +1222,11 @@ std::vector<float> keys_between(const GltfData& data, float open_sec, float clos
     for (const anim::AnimationChannel& c : data.skeleton.channels) add(c, c.path == anim::Path::Rotation ? 4 : 3);
     for (const auto* tracks : {&data.weights, &data.visibility})
         for (const GltfTrack& t : *tracks) add(t.track, t.track.width);
-    for (const GltfMaterialTracks& m : data.materials)
-        for (const auto* track : {&m.color, &m.emissive, &m.strength})
-            if (*track) add(**track, (*track)->width);
+    for (const GltfMaterialTracks& m : data.materials) {
+        if (m.color && (m.base_color || m.opacity)) add(*m.color, m.color->width);
+        for (const auto* track : {&m.emissive, &m.strength})
+            if (*track && m.emission) add(**track, (*track)->width);
+    }
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());
     return times;
@@ -1309,7 +1322,7 @@ scene::MaterialEdit GltfMaterialTracks::at(float time_sec) const {
 }
 
 bool GltfData::lamps_change() const {
-    return std::any_of(materials.begin(), materials.end(), [](const GltfMaterialTracks& m) { return m.emission; });
+    return std::any_of(materials.begin(), materials.end(), [](const GltfMaterialTracks& m) { return m.changes().emission; });
 }
 
 scene::Camera GltfScene::camera_at(float time_sec) const {
@@ -1650,7 +1663,7 @@ GltfPart add_gltf(scene::Builder& builder, const std::string& path, bool own_cam
     }
     if (instances == 0) fail("no triangles in the scene");
     std::erase_if(data->materials, [&](const GltfMaterialTracks& t) { return !material_handles.contains(t.material); });
-    for (const GltfMaterialTracks& t : data->materials) initial.expect_changes(t.handle, {t.opacity, t.emission});
+    for (const GltfMaterialTracks& t : data->materials) initial.expect_changes(t.handle, t.changes());
 
     if (!own_camera && !data->camera_node) {
         data->camera.vfov_deg = 40.0f;

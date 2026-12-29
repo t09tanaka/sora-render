@@ -73,6 +73,10 @@ void lights_are_compared_by_themselves() {
     CHECK(!shines_alike(Delta().set_material(material, scene::make_emitter(vec3(1.0f))),
                         Delta().set_material(material, *before->materials[material.index].value)));
 
+    scene::MaterialDesc faded = *before->materials[material.index].value;
+    faded.opacity = 0.5f;
+    CHECK(!shines_alike(Delta().set_material(material, faded), Delta().set_material(material, *before->materials[material.index].value)));
+
     // Another image on the lamp is another light. On anything else it is not.
     const auto first = session.reserve_texture(), second = session.reserve_texture();
     const auto gray = [](float v) { return scene::TextureDesc{1, 1, {v, v, v, 1}, {}}; };

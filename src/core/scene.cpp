@@ -688,17 +688,18 @@ bool same_lighting(const SceneState& a, const SceneState& b) {
         const bool drawn = slot < s.instances.size() && s.instances[slot].value && is_drawn(*s.instances[slot].value);
         return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
     };
-    // The image that colours the light, or null.
-    const auto image = [](const SceneState& s, std::size_t slot) -> const TextureDesc* {
-        const std::uint32_t texture = s.materials[s.instances[slot].value->material.index].value->emission_tex;
+    // The image that colours the light or has the holes in it, or null.
+    const auto image = [](const SceneState& s, std::uint32_t texture) -> const TextureDesc* {
         return texture == kNoTexture ? nullptr : s.textures[texture].value->data.get();
     };
     for (std::size_t slot = 0; slot < std::max(a.instances.size(), b.instances.size()); ++slot) {
         const Vec3 light = emission(a, slot);
         if (!(light == emission(b, slot))) return false;
         if (is_black(light)) continue;
-        if (image(a, slot) != image(b, slot)) return false;
         const Instance &x = *a.instances[slot].value, &y = *b.instances[slot].value;
+        const MaterialDesc &m = *a.materials[x.material.index].value, &n = *b.materials[y.material.index].value;
+        if (m.opacity != n.opacity || m.alpha_cutoff != n.alpha_cutoff) return false;
+        if (image(a, m.emission_tex) != image(b, n.emission_tex) || image(a, m.base_color_tex) != image(b, n.base_color_tex)) return false;
         if (!(x.transform == y.transform && a.meshes[x.mesh.index].value == b.meshes[y.mesh.index].value)) return false;
     }
     return true;

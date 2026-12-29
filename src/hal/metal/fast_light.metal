@@ -85,9 +85,9 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
         PixelLook look;
         look.base_color = to_half(hit.instance == kNoHit ? vec3(0.0f) : sight.material.base_color, 1.0f);
 #if SORA_LAYERS  // both roughnesses, which a normal map may have changed
-        look.roughness = as_type<half>(metal::ushort(metal::pack_float_to_unorm4x8(
+        look.roughness = u16(metal::pack_float_to_unorm4x8(
             hit.instance == kNoHit ? metal::float4(1.0f, 1.0f, 0.0f, 0.0f)
-                                   : metal::float4(sight.material.roughness, sight.material.clearcoat_roughness, 0.0f, 0.0f))));
+                                   : metal::float4(sight.material.roughness, sight.material.clearcoat_roughness, 0.0f, 0.0f)));
 #else
         look.roughness = hit.instance == kNoHit ? 1.0h : half(sight.material.roughness);
 #endif

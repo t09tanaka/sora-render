@@ -70,8 +70,11 @@ struct GltfMaterialTracks {
     float strength_at_rest = 1.0f;
     // What of this holds: the file or the scene around it may say otherwise.
     bool base_color = false, opacity = false, emission = false;
+    // Whether any key has an alpha below one, and any an emission above zero.
+    bool fades = false, shines = false;
 
     scene::MaterialEdit at(float time_sec) const;
+    scene::MaterialChanges changes() const { return {opacity && fades, emission && shines}; }
 };
 
 // What the animation needs from the file. Skeleton::joints has one entry for every node, in file order.
@@ -92,7 +95,8 @@ struct GltfData {
     std::vector<std::string> warnings;  // what was left out or filled in
     std::vector<scene::InstanceName> names;  // of the node and of the mesh of what the file draws
 
-    bool animated() const { return !skeleton.channels.empty() || !weights.empty() || !visibility.empty() || !materials.empty(); }
+    bool moves() const { return !skeleton.channels.empty() || !weights.empty() || !visibility.empty(); }
+    bool animated() const { return moves() || !materials.empty(); }
     bool lamps_change() const;  // may something shine later on that is dark now?
     bool deforms() const;  // do the points of any mesh move?
 };

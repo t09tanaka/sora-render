@@ -781,11 +781,11 @@ const MaterialDesc kPlainFloor = make_material(vec3(0.5f), 0.6f);
 Snapshot fast_scene(const std::string& what) {
     Stage s;
     auto floor = kPlainFloor;
-    if (what == "textures" || what == "wet textures") {
+    if (what == "textures" || what.starts_with("wet textures")) {
         floor = make_material(vec3(1.0f), 1.0f);
         floor.base_color_tex = s.texture({2, 2, {}, {200, 180, 90, 255, 40, 60, 90, 255, 40, 60, 90, 255, 200, 180, 90, 255}});
         floor.roughness_tex = s.texture({2, 1, {0, 0.1f, 0, 1, 0, 0.9f, 0, 1}, {}});
-        if (what == "wet textures") floor.clearcoat = 1, floor.clearcoat_roughness = 0.15f;
+        if (what != "textures") floor.clearcoat = 1, floor.clearcoat_roughness = what == "wet textures" ? 0.15f : what == "wet textures, dull" ? 0.49f : 1.0f;
     }
     add_room(s, floor);
     // Light that is focused by glass comes in rare bright paths. Other light keeps them from deciding the comparison.
@@ -860,7 +860,7 @@ void test_fast_against_reference() {
             CHECK(brightest(out) < 3 * brightest(expected));
         }
     };
-    for (const char* what : {"nothing", "textures", "wet textures", "glowing texture", "leaf", "veiled card", "sky", "fog"})
+    for (const char* what : {"nothing", "textures", "wet textures", "wet textures, dull", "wet textures, dullest", "glowing texture", "leaf", "veiled card", "sky", "fog"})
         compare(what, fast_scene(what), 0.005, 0.03);
     for (const char* what : {"glass pane", "glass ball", "half glass", "half glass with layers", "mostly glass"}) compare(what, fast_scene(what), 0.01, 0.06);
     compare("everything", everything(false), 0.01, 0.04);

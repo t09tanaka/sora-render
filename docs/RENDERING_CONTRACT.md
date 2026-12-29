@@ -25,6 +25,8 @@ and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode
   joined, and what turns by more than 100 degrees within one stands still in it.
 - Keys of animated files without interpolation (`STEP`) are jumps, for the camera as well as for things. A part begins at
   each of them, so nothing is ever between two places. A joined part shows what holds at its middle.
+- Animated materials have within a part the colour, opacity and emission of its middle. Only their jumps begin a part; a
+  smooth fade adds none.
 - The camera of an animated file goes from its pose at the beginning of a part to that at its end, both read from the file
   at those very times. What it does while the shutter is closed does not show.
 - Geometric normal: `ng = normalize(cross(v1 - v0, v2 - v0))` from world-space vertices at
