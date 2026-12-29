@@ -15,6 +15,10 @@
 
 namespace sora {
 
+// Masks of rays and instances. A ray meets the instances with which it has a bit in common.
+SORA_CONSTANT u32 kAllRays = 0xffu;
+SORA_CONSTANT u32 kCameraRays = 1u;  // before they have met anything that scatters them
+
 struct GpuInstance {
     Affine open, close;
     SORA_GPU_POINTER(Vec3) positions;

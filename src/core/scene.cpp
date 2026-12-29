@@ -477,6 +477,11 @@ SceneDelta& SceneDelta::set_spot(Handle<MaterialDesc> h, SpotDesc spot) {
     return *this;
 }
 
+SceneDelta& SceneDelta::set_camera_visible(Handle<MaterialDesc> h, bool visible) {
+    ops_.push_back(SetCameraVisible{h, visible});
+    return *this;
+}
+
 std::atomic<std::uint64_t> SceneSession::next_version_{1};
 
 SceneSession::SceneSession() { current_.state = std::make_shared<const SceneState>(); }
@@ -579,6 +584,12 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     else next->spots[e.h.index] = e.value;
                     dirty |= DirtyBits::Material;
                 },
+                [&](const SceneDelta::SetCameraVisible& e) {
+                    require(next->materials, e.h.index, e.h.generation, "material");
+                    if (e.value) next->hidden_from_camera.erase(e.h.index);
+                    else next->hidden_from_camera.insert(e.h.index);
+                    dirty |= DirtyBits::Material;
+                },
             },
             op);
     }
@@ -605,7 +616,7 @@ bool same_world(const SceneState& a, const SceneState& b) {
     return &a == &b || (a.environment == b.environment && a.meshes == b.meshes && a.materials == b.materials &&
                         a.instances == b.instances && a.textures == b.textures &&
                         a.environment_map == b.environment_map && a.fog == b.fog && a.sun == b.sun &&
-                        a.spots == b.spots);
+                        a.spots == b.spots && a.hidden_from_camera == b.hidden_from_camera);
 }
 
 std::uint32_t features(const SceneState& state) {
@@ -619,6 +630,7 @@ std::uint32_t features(const SceneState& state) {
         if (!slot.value || !slot.value->visible) continue;
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
+        if (state.hidden_from_camera.contains(slot.value->material.index)) bits |= kFeatureHidden;
         if (!is_black(m.emission) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
         if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
@@ -681,7 +693,8 @@ DrawList build_draw_list(const SceneState& state) {
         const auto& slot = state.instances[index];
         if (!slot.value || !slot.value->visible) continue;
         const Instance& in = *slot.value;
-        DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index};
+        DrawInstance d{in.mesh.index, in.material.index, kNoLight, in.transform, index,
+                       !state.hidden_from_camera.contains(in.material.index)};
         const MaterialDesc& material = *state.materials[in.material.index].value;
         const Vec3 emission = material.emission;
         if (!is_black(emission)) {

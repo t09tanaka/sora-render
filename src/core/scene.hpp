@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <variant>
 #include <vector>
@@ -227,6 +228,10 @@ public:
     SceneDelta& set_sun(SunDesc sun);
     // Belongs to the material from now on, whatever else is changed about it. A default SpotDesc takes it away.
     SceneDelta& set_spot(Handle<MaterialDesc> h, SpotDesc spot);
+    // Whether the camera sees what is made of the material. If not, its rays go straight on until they meet something else.
+    // To all rays after that it is there as before: it shines, throws shadows and shows in mirrors and through glass.
+    // Belongs to the material like a spot; true for new ones.
+    SceneDelta& set_camera_visible(Handle<MaterialDesc> h, bool visible);
 
 private:
     friend class SceneSession;
@@ -245,9 +250,10 @@ private:
     struct SetFog { FogDesc value; };
     struct SetSun { SunDesc value; };
     struct SetSpot { Handle<MaterialDesc> h; SpotDesc value; };
+    struct SetCameraVisible { Handle<MaterialDesc> h; bool value; };
     using Op = std::variant<SetMesh, SetMaterial, SetInstance, SetPoints, SetTransform, SetVisible,
                             RemoveInstance, RemoveMesh, SetCamera, SetEnvironment, SetTexture, SetEnvironmentMap,
-                            SetFog, SetSun, SetSpot>;
+                            SetFog, SetSun, SetSpot, SetCameraVisible>;
     std::vector<Op> ops_;
 };
 
@@ -286,6 +292,7 @@ struct SceneState {
     FogDesc fog{};
     SunDesc sun{.enabled = false};
     std::map<std::uint32_t, SpotDesc> spots;  // by the index of the material
+    std::set<std::uint32_t> hidden_from_camera;  // likewise
 };
 
 // kFeature* bits of everything that is drawn.
@@ -349,6 +356,7 @@ struct DrawInstance {
     std::uint32_t first_light;  // index of primitive 0 in DrawList::lights, or kNoLight
     MotionTransform transform;
     std::uint32_t slot;  // of the instance in the state
+    bool camera_visible = true;
 };
 struct DrawList {
     std::vector<DrawInstance> instances;

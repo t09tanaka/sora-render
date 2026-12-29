@@ -388,10 +388,13 @@ private:
     }
 
     // Closest hit farther away than `from`, or any hit when `any` is set, in the world at shutter time t.
-    HitItem closest(Vec3 origin, Vec3 direction, float t_max, float t, bool any, RayName name, float from = 0.0f) const {
+    // Rays from the camera do not meet what it does not see.
+    HitItem closest(Vec3 origin, Vec3 direction, float t_max, float t, bool any, RayName name, float from = 0.0f,
+                    bool from_camera = false) const {
         HitItem hit{t_max, kNoHit, 0, 0.0f, 0.0f};
         tlas_.traverse(origin, direction, t_max, [&](std::uint32_t i, float& limit) {
             const scene::DrawInstance& in = instances_[i];
+            if (from_camera && !in.camera_visible) return false;
             const CpuMesh& mesh = meshes_[in.mesh];
             const Affine m = lerp(in.transform.open, in.transform.close, t);
             // World-to-object through the cofactor matrix. The object-space direction is not
@@ -425,7 +428,7 @@ private:
 
     void trace(const WaveParams& w, std::uint32_t depth, const RayItem& ray, HitItem& hit) const {
         hit = closest(ray.origin, ray.direction, ray.t_max, time_[ray.path_id], false,
-                      ray_name(w, ray.path_id, path_segment(depth)));
+                      ray_name(w, ray.path_id, path_segment(depth)), 0.0f, depth == 0);
     }
 
     // Share of the light that arrives from the distance t_max, at shutter time t: all, nothing, or what panes let through.

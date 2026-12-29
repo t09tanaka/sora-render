@@ -93,7 +93,7 @@ set(fast_sources ${shared_headers}
   src/hal/metal/fast_light.metal
   src/hal/metal/fast_filter.metal)
 embed_shader(fast kFastShader relaxed ${fast_sources})
-# The same with code for normal maps, the sun and spots.
+# The same with code for normal maps, the sun, spots and materials that the camera does not see.
 embed_shader(fast_studio kFastStudioShader relaxed src/hal/metal/fast_studio.metal ${fast_sources})
 
 endif()

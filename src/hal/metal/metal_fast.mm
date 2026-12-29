@@ -209,7 +209,7 @@ void FastRenderer::prepare(bool moving, std::uint32_t features) {
     features_ = features;
     std::vector<id<MTLComputePipelineState>>& kernels_of_scene = kernels_[{moving, features}];
     if (!kernels_of_scene.empty()) return;
-    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots)) != 0;
+    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots | kFeatureHidden)) != 0;
     if (!libraries_[studio][moving])
         libraries_[studio][moving] =
             context_.compile(studio ? kFastStudioShader : kFastShader, MetalContext::Math::kRelaxed, moving);

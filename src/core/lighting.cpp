@@ -136,6 +136,7 @@ std::vector<EmissionProfile> build_emission_profiles(const SceneState& state) {
         p.falloff_cos = std::cos(spot.falloff_angle_deg * kPi / 360.0f);
         p.curve_count = static_cast<std::uint32_t>(spot.curve.size());
         std::copy(spot.curve.begin(), spot.curve.end(), p.curve);
+        p.hidden = state.hidden_from_camera.contains(static_cast<std::uint32_t>(i)) ? 1u : 0u;
         p.gobo_period = spot.gobo_period;
         p.gobo_open = spot.gobo_open;
         p.gobo_softness = spot.gobo_softness;

@@ -367,7 +367,7 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         for (const scene::DrawInstance& in : list.instances) {
             MTLAccelerationStructureMotionInstanceDescriptor d{};
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = 0xff;
+            d.mask = in.camera_visible ? kAllRays : kAllRays & ~kCameraRays;
             d.accelerationStructureIndex = blas_index[in.mesh];
             d.motionTransformsStartIndex = static_cast<std::uint32_t>(keys.size());
             d.motionTransformsCount = 2;
@@ -388,7 +388,7 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         for (const scene::DrawInstance& in : list.instances) {
             MTLAccelerationStructureInstanceDescriptor d{};
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = 0xff;
+            d.mask = in.camera_visible ? kAllRays : kAllRays & ~kCameraRays;
             d.accelerationStructureIndex = blas_index[in.mesh];
             std::memcpy(&d.transformationMatrix, &in.transform.open, sizeof(Affine));
             descriptors.push_back(d);

@@ -137,8 +137,9 @@ struct EmissionProfile {
     float gobo_softness;
     float gobo_cos, gobo_sin;  // direction across the bars
     float curve[kMaxSpotCurve];
+    u32 hidden;  // one if rays from the camera pass through the lamp
 };
-static_assert(sizeof(EmissionProfile) == 160, "EmissionProfile layout");
+static_assert(sizeof(EmissionProfile) == 164, "EmissionProfile layout");
 
 // `n` is the normal of the lamp, `axis` the x axis of its instance, along which bars are counted, and `d` points away
 // from the lamp.

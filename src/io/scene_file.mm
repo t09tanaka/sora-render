@@ -287,9 +287,9 @@ private:
     // A name that the glTF file draws with stands for its material there, which keeps what the scene file does not mention.
     void read_material(const std::string& name, JsonObject& o) {
         if (change_gltf_material(name, o)) return;
-        auto [values, spot] = read_material_values(o, make_material(vec3(0.8f)));
-        const auto handle = builder_.material(values);
-        if (spot) builder_.delta.set_spot(handle, *spot);
+        const Surface s = read_surface(o, make_material(vec3(0.8f)));
+        const auto handle = builder_.material(s.values);
+        set_extras(handle, s);
         materials_.insert({name, handle});
     }
 
@@ -314,16 +314,27 @@ private:
     bool change_gltf_material(const std::string& name, JsonObject& o) {
         for (const GltfMaterialSlot& m : gltf_.materials) {
             if (name.empty() || m.name != name) continue;
-            const auto [values, spot] = read_material_values(o, m.values);
-            builder_.delta.set_material(m.handle, values);
-            if (spot) builder_.delta.set_spot(m.handle, *spot);
+            const Surface s = read_surface(o, m.values);
+            builder_.delta.set_material(m.handle, s.values);
+            set_extras(m.handle, s);
             materials_.insert({name, m.handle});
             used_materials_.insert(name);
         }
         return materials_.contains(name);
     }
 
-    std::pair<MaterialDesc, std::optional<SpotDesc>> read_material_values(JsonObject& o, MaterialDesc m) {
+    // A material and what a scene keeps beside it.
+    struct Surface {
+        MaterialDesc values;
+        std::optional<SpotDesc> spot;
+        std::optional<bool> camera_visible;
+    };
+    void set_extras(Handle<MaterialDesc> handle, const Surface& s) {
+        if (s.spot) builder_.delta.set_spot(handle, *s.spot);
+        if (s.camera_visible) builder_.delta.set_camera_visible(handle, *s.camera_visible);
+    }
+
+    Surface read_surface(JsonObject& o, MaterialDesc m) {
         assign(m.base_color, o.scale("base_color"));
         assign(m.roughness, o.number("roughness"));
         assign(m.metallic, o.number("metallic"));
@@ -362,7 +373,7 @@ private:
         reference("normal_texture", m.normal_tex);
         auto spot = o.object("spot");
         if (spot && is_black(m.emission)) o.fail("spot", "needs an emission");
-        return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt};
+        return {m, spot ? std::optional(read_spot(*spot)) : std::nullopt, o.boolean("camera_visible")};
     }
 
     Handle<MaterialDesc> obj_material(const ObjMaterial& source) {

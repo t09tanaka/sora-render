@@ -1,8 +1,8 @@
 // Helpers shared by the kernels of the fast pipeline: tracing, surfaces, random numbers and light
 // selection. Compiled once for each value of SORA_MOTION; without motion every ray sees time 0.
 //
-// What a scene does not use of textures, holes, glass, environment maps, fog, normal maps, the sun and spots is left out
-// of its kernels.
+// What a scene does not use of textures, holes, glass, environment maps, fog, normal maps, the sun, spots and materials
+// that the camera does not see is left out of its kernels.
 
 constant u32 kFeatures [[function_constant(kConstantFeatures)]];
 constant bool kTextures = (kFeatures & kFeatureTextures) != 0;
@@ -15,10 +15,12 @@ constant bool kFog = (kFeatures & kFeatureFog) != 0;
 constant bool kNormalMaps = (kFeatures & kFeatureNormalMaps) != 0;
 constant bool kSun = (kFeatures & kFeatureSun) != 0;
 constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
+constant bool kHidden = (kFeatures & kFeatureHidden) != 0;
 #else
 constant bool kNormalMaps = false;
 constant bool kSun = false;
 constant bool kSpots = false;
+constant bool kHidden = false;
 #endif
 constant bool kLooks = kFeatures != 0;  // is there a PixelLook for every pixel?
 constant bool kVeil = kGlass || kFog;
@@ -211,8 +213,8 @@ constant bool kAirMatters = kGlass || kFog;  // may transmitted() be anything bu
 
 // --- Rays -----------------------------------------------------------------------------------------
 
-static RayHit trace_closest(Tlas tlas, Vec3 origin, Vec3 direction, float t) {
-    const auto h = make_intersector(false).intersect(make_ray(origin, direction, 1e30f), tlas, 0xffu SORA_AT_TIME(t));
+static RayHit trace_closest(Tlas tlas, Vec3 origin, Vec3 direction, float t, u32 mask = kAllRays) {
+    const auto h = make_intersector(false).intersect(make_ray(origin, direction, 1e30f), tlas, mask SORA_AT_TIME(t));
     RayHit r;
     const bool hit = h.type == metal::raytracing::intersection_type::triangle;
     r.distance = h.distance;
@@ -262,12 +264,12 @@ static bool candidate_is_there(constant FastParams& f, constant FastBindings& r,
 // The same rays in scenes with holes. One that finds a hole starts over behind it. Where only the visibility counts, a
 // single query that skips the holes is faster, but there is none for scenes that move.
 static RayHit trace_closest(constant FastParams& f, constant FastBindings& r, Tlas tlas, Vec3 origin, Vec3 direction,
-                            float t, HoleKey key) {
-    if (!kCutouts) return trace_closest(tlas, origin, direction, t);
+                            float t, HoleKey key, u32 mask = kAllRays) {
+    if (!kCutouts) return trace_closest(tlas, origin, direction, t, mask);
     metal::raytracing::ray ray = make_ray(origin, direction, 1e30f);
     RayHit hit;
     for (;;) {
-        const auto h = make_intersector(false).intersect(ray, tlas, 0xffu SORA_AT_TIME(t));
+        const auto h = make_intersector(false).intersect(ray, tlas, mask SORA_AT_TIME(t));
         hit.distance = h.distance;
         hit.instance = kNoHit;
         hit.primitive = 0u;
@@ -540,9 +542,11 @@ static LightTriangle light_at(constant FastBindings& r, u32 index, float t, floa
     }
     return l;
 }
-// Is a light the same all over, and in all directions? Only the outlines of such lights are drawn, see mark_outline().
+// Is a light the same all over and in all directions, and does the camera see it? Only the outlines of such lights are
+// drawn, see mark_outline().
 static bool is_plain_light(constant FastBindings& r, u32 instance) {
     device const Material& m = r.materials[r.instances[instance].material];
+    if (kHidden && r.profiles[r.instances[instance].material].hidden != 0u) return false;
     if (kSpots) {
         device const EmissionProfile& p = r.profiles[r.instances[instance].material];
         if (p.curve_count != 0u || p.gobo_period > 0.0f || p.beam_cos > 1e-6f || p.falloff_cos > 1e-6f) return false;
@@ -692,7 +696,7 @@ static Sight look_along(constant FastParams& f, constant FastBindings& r, Tlas t
     s.first_instance = kNoHit;
     for (;;) {
         key.segment = path_segment(s.events);
-        s.hit = trace_closest(f, r, tlas, s.origin, s.direction, t, key);
+        s.hit = trace_closest(f, r, tlas, s.origin, s.direction, t, key, kHidden && s.events == 0u ? kCameraRays : kAllRays);
         const float end = s.hit.instance == kNoHit ? 1e30f : s.hit.distance;
         if (kFog && !(kGlass && s.medium != 0u)) {
             branches.segment(s.origin, s.direction, end, s.weight, s.events);
