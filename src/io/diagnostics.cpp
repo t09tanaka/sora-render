@@ -234,6 +234,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
         .add("mean_spp", static_cast<double>(s.samples) / (static_cast<double>(info.config.width) * info.config.height))
         .add("max_bounces", info.config.max_bounces)
         .add("seed", info.config.seed)
+        .add("exposure_ev", info.config.exposure_ev)
         .add("total_ms", info.total_ms)
         .add("setup_ms", info.setup_ms)
         .add("warmup_ms", info.warmup_ms)
