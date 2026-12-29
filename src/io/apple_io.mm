@@ -305,6 +305,8 @@ Shot load_shot(const std::string& path) {
         if (shot.shutter_angle && !(*shot.shutter_angle >= 0.0f && *shot.shutter_angle <= 360.0f))
             root.fail("shutter_angle", "must be from 0 to 360");
         shot.shutter_steps = root.integer("shutter_steps");
+        shot.fps = root.real("fps");
+        if (shot.fps && !valid_fps(*shot.fps)) root.fail("fps", "must be from 1 to 1000");
         root.finish();
         return shot;
     }

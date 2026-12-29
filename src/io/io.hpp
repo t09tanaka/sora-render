@@ -65,10 +65,12 @@ struct Shot {
     std::optional<std::uint32_t> spp, max_bounces, seed;
     std::optional<float> shutter_angle;  // 0 to 360
     std::optional<std::uint32_t> shutter_steps;
+    std::optional<double> fps;  // 1 to 1000
     // The further keys of "camera" that a lens profile has, too; its f_stop, focus_distance and aperture_blades are
     // the ones above.
     LensProfile lens;
 };
+inline bool valid_fps(double fps) { return fps >= 1.0 && fps <= 1000.0; }  // false for NaN
 // Throws std::runtime_error naming the offending key on unknown keys or wrong types.
 Shot load_shot(const std::string& path);
 

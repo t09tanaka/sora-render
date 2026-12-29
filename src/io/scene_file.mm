@@ -201,7 +201,8 @@ private:
     LookSettings read_look(JsonObject& o) {
         LookSettings l;
         l.tone_map = o.string("tone_map");
-        if (l.tone_map && *l.tone_map != "agx" && *l.tone_map != "film") o.fail("tone_map", "must be \"agx\" or \"film\"");
+        if (l.tone_map && *l.tone_map != "agx" && *l.tone_map != "film" && *l.tone_map != "standard")
+            o.fail("tone_map", "must be \"agx\", \"film\" or \"standard\"");
         l.film_stock = o.string("film_stock");
         if (l.film_stock && l.tone_map != "film") o.fail("film_stock", "needs \"tone_map\": \"film\"");
         if (l.film_stock && !film_stock(*l.film_stock)) o.fail("film_stock", "is unknown: " + *l.film_stock);

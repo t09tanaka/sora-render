@@ -51,7 +51,7 @@ void validate(const RenderConfig& c) {
     if (!(c.look.bloom_threshold >= 0.0f && std::isfinite(c.look.bloom_threshold)))
         throw std::invalid_argument("the bloom threshold must be finite and not negative");
     if (c.look.lut) validate(*c.look.lut);
-    if (c.look.film > kFilmLogAwg3) throw std::invalid_argument("unknown film stock");
+    if (c.look.film > kFilmStandard) throw std::invalid_argument("unknown film stock");
 }
 
 std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const scene::SceneState& state,

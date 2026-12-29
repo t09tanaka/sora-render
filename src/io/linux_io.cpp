@@ -132,7 +132,10 @@ Shot load_shot(const std::string& path) {
         else if (key == "max_bounces") shot.max_bounces = integer(key, value);
         else if (key == "seed") shot.seed = integer(key, value);
         else if (key == "shutter_steps") shot.shutter_steps = integer(key, value);
-        else if (key == "shutter_angle") {
+        else if (key == "fps") {
+            shot.fps = number(key, value);
+            if (!valid_fps(*shot.fps)) bad(key, "must be from 1 to 1000");
+        } else if (key == "shutter_angle") {
             shot.shutter_angle = static_cast<float>(number(key, value));
             if (!(*shot.shutter_angle >= 0 && *shot.shutter_angle <= 360)) bad(key, "must be from 0 to 360");
         } else bad(key, "is not a known key");

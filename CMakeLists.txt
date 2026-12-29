@@ -40,8 +40,8 @@ set(shared_headers  # dependency order
   include/sora/shared/layers.h
   include/sora/shared/volume.h
   include/sora/shared/wave_types.h
-  include/sora/shared/tonemap.h
   include/sora/shared/film.h
+  include/sora/shared/tonemap.h
   src/hal/metal/metal_types.h)
 
 # Shaders are compiled when the program starts, which needs no extra download. The system keeps the result, so
