@@ -7,7 +7,7 @@ struct Remodulation {
     Vec3 diffuse, specular;
 };
 static Remodulation remodulation(Material m, float cos_o) {
-    return {m.base_color * diffuse_transmission(m, cos_o), specular_albedo(m, cos_o)};
+    return {diffuse_color(m) * diffuse_part(m, cos_o), specular_part(m, cos_o)};
 }
 
 // --- History --------------------------------------------------------------------------------------
@@ -24,8 +24,8 @@ static ChainPair zero_pair() {
 
 // The samples of this frame without the part of the BRDF that turns with the view; sums, not means.
 static ChainPairs fresh_light(FreshSamples s, Material m, float cos_o) {
-    const Vec3 albedo = specular_albedo(m, cos_o), inverse = vec3(1.0f / albedo.x, 1.0f / albedo.y, 1.0f / albedo.z);
-    const float transmission = 1.0f / diffuse_transmission(m, cos_o);
+    const Vec3 albedo = specular_part(m, cos_o), inverse = vec3(1.0f / albedo.x, 1.0f / albedo.y, 1.0f / albedo.z);
+    const float transmission = 1.0f / diffuse_part(m, cos_o);
     ChainPairs c;
     c.diffuse.a = s.diffuse[0] * transmission;
     c.diffuse.b = s.diffuse[1] * transmission;
@@ -175,7 +175,7 @@ static metal::float2 step_of_sample(constant FastParams& f, constant FastBinding
     const PreviousTransform was = r.previous_transforms[instance];
     const bool still = Affine(in.open) == was.open && Affine(in.close) == was.close;
     const Material m = still ? material_of(r, s, r.previous_looks, q) : material_of(r, s, g.y * f.width + g.x);
-    const ShadingPoint x = still ? stored_point(f.previous_camera, f, r.previous_points, before, r.previous_surfaces[q], m)
+    const FastPoint x = still ? stored_point(f.previous_camera, f, r.previous_points, before, r.previous_surfaces[q], m)
                                  : stored_point(f.camera, f, r.points, g, s, m);
 #if SORA_MOTION
     float t = r.tracks[g.y * f.width + g.x].shutter_t;
@@ -240,13 +240,13 @@ kernel void fast_change(constant FastParams& f [[buffer(kFastBufParams)]],
         const float cos_o = dot(unpack_normal(s.shading_normal), direction_to_eye(f, r, metal::int2(g), s));
         const ChainPairs now = fresh_light(fresh_samples(f, r, pass, pixel), m, cos_o),
                          old = {fetch_history(f, r, track.x, track.y, taps, false, true),
-                                fetch_history(f, r, track.x, track.y, taps, true, m.roughness < kBlurredLobe)};
+                                fetch_history(f, r, track.x, track.y, taps, true, filter_roughness(m, cos_o) < kBlurredLobe)};
         const float n = now.diffuse.count_a + now.diffuse.count_b;
         if (n > 0.0f && old.diffuse.count_a > 0.0f && old.diffuse.count_b > 0.0f) {
             metal::float2 step(0.0f);
             if ((f.flags & kFastSameLights) != 0u && (kSun || f.light_count > 0u) && scatters(m)) {
                 step = step_of_sample(f, r, tlas, g, nearest_tap(f, track.x, track.y, taps), s);
-                step /= metal::float2(diffuse_transmission(m, cos_o), luminance(specular_albedo(m, cos_o)));
+                step /= metal::float2(diffuse_part(m, cos_o), luminance(specular_part(m, cos_o)));
             }
             part = {compare(now.diffuse, old.diffuse, step.x), compare(now.specular, old.specular, step.y), 1.0f,
                     0.5f * n};
@@ -376,16 +376,16 @@ kernel void fast_temporal(constant FastParams& f [[buffer(kFastBufParams)]],
         const u32 instance = instance_of(s);
         guide.surface = pack_surface(s.shading_normal, instance, s.instance >> 31);
         const Material material = material_of(r, s, pixel);
-        roughness = material.roughness;
         const Vec3 at = view_position(f.camera, f, metal::int2(g), s.depth),
                    to_eye = kGlass ? direction_to_eye(f, r, metal::int2(g), s) : normalize(-at);
         const float cos_o = dot(unpack_normal(s.shading_normal), to_eye);
+        roughness = filter_roughness(material, cos_o);
         const FreshSamples fresh = fresh_samples(f, r, pass, pixel);
         if (pass.round == 0u) r.direct[pixel] = fresh.direct;
         count_invalid(counters, fresh);
         const ChainPairs now = fresh_light(fresh, material, cos_o);
         // A material that reflects nothing has no such signal, and no history of it either.
-        const bool glossy = material.metallic > 0.0f || material.specular > 0.0f;
+        const bool glossy = is_glossy(material);
         float near = float(fresh.nearness.sum), near_weight = float(fresh.nearness.weight);
         const Track track = r.tracks[pixel];
         const u32 taps = u32(track.taps) & kAllTaps;
@@ -1135,7 +1135,8 @@ kernel void fast_resolve(constant FastParams& f [[buffer(kFastBufParams)]],
         const metal::float2 relative = deviation * metal::float2(diffuse, specular) * unit;
         const HistoryCounts n = r.counts[pixel];
         const metal::float2 count(float(n.diffuse_a) + float(n.diffuse_b), float(n.specular_a) + float(n.specular_b));
-        const metal::float2 memory(2.0f * kDiffuseMemory, 2.0f * specular_memory(m.roughness));
+        const metal::float2 memory(2.0f * kDiffuseMemory, 2.0f * specular_memory(filter_roughness(
+                                                         m, dot(unpack_normal(s.shading_normal), direction_to_eye(f, r, metal::int2(g), s)))));
         const metal::float2 missing =
             relative * relative * count / (3.0f * metal::float2(kGoodDiffuse, kGoodSpecular)) -
             metal::min(count, memory);
@@ -1200,7 +1201,7 @@ static Vec3 shade(constant FastParams& f, constant FastBindings& r, Tlas tlas, S
     for (u32 depth = 0; depth < metal::min(f.max_bounces, 2u); ++depth) {
         const Material m = r.materials[s.material];
         if (!scatters(m)) break;
-        const ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
+        const FastPoint x = fast_point(s.position, s.ng, s.ns, wo, m);
         const u32 dim = depth * 4u;
         const LightPick c = choose_light(f, r, x, kExtraCandidates, kLightShare, path_sample(key, dim),
                                            path_sample(key, dim + 1u), t);
@@ -1209,14 +1210,14 @@ static Vec3 shade(constant FastParams& f, constant FastBindings& r, Tlas tlas, S
             const LightContribution value = light_contribution(x, l, c.b1, c.b2, kLightShare);
             ++shadow_rays;
             if (visible(tlas, x.origin, value.direction, value.distance, t))
-                sum = sum + throughput * (m.base_color * value.diffuse + value.specular) * l.emission * c.weight;
+                sum = sum + throughput * (diffuse_color(m) * value.diffuse + value.specular) * l.emission * c.weight;
         }
         const Vec3 wi = sample_direction(x.brdf, path_sample(key, dim + 2u).x, path_sample(key, dim + 3u));
         const Vec3 direction = to_world(x.basis, wi);
         if (!(x.brdf.wo.z > 0.0f && wi.z > 0.0f && dot(s.ng, direction) > 0.0f)) break;
         const BrdfTerms terms = eval_brdf_terms(m, x.brdf, wi);
         if (!(terms.pdf > 0.0f)) break;
-        throughput = throughput * (m.base_color * terms.diffuse + terms.specular) * (wi.z / terms.pdf);
+        throughput = throughput * (diffuse_color(m) * terms.diffuse + terms.specular) * (wi.z / terms.pdf);
         const RayHit hit = trace_closest(tlas, x.origin, direction, t);
         ++path_rays;
         if (hit.instance == kNoHit) return sum + throughput * f.environment;

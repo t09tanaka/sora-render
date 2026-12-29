@@ -643,6 +643,10 @@ std::uint32_t features(const SceneState& state) {
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
         if (m.clearcoat > 0.0f || m.subsurface > 0.0f || m.sheen > 0.0f || m.anisotropy > 0.0f || m.multiscatter > 0.0f)
             bits |= kFeatureLayers;
+        if (m.clearcoat > 0.0f || m.sheen > 0.0f || m.multiscatter > 0.0f || (m.subsurface > 0.0f && m.thin == 0u))
+            bits |= kFeatureCoating;
+        if (m.anisotropy > 0.0f) bits |= kFeatureAnisotropy;
+        if (lets_light_through(m)) bits |= kFeatureSheets;
         if (rough_glass(m)) bits |= kFeatureRoughGlass;
         if (is_pane(m)) bits |= kFeaturePanes;
         for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex, m.normal_tex})

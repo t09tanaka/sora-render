@@ -84,6 +84,7 @@ embed_shader(wavefront kWavefrontShader strict ${shared_headers}
 set(fast_sources ${shared_headers}
   src/hal/metal/gpu_common.metal
   include/sora/shared/restir.h
+  include/sora/shared/layered_point.h
   include/sora/shared/lights.h
   include/sora/shared/filter.h
   include/sora/shared/coverage.h
@@ -95,6 +96,8 @@ set(fast_sources ${shared_headers}
 embed_shader(fast kFastShader relaxed ${fast_sources})
 # The same with code for normal maps, the sun, spots and materials that the camera does not see.
 embed_shader(fast_studio kFastStudioShader relaxed src/hal/metal/fast_studio.metal ${fast_sources})
+# And that with coats, sheen and light below the surface.
+embed_shader(fast_layers kFastLayersShader relaxed src/hal/metal/fast_layers.metal ${fast_sources})
 
 endif()
 

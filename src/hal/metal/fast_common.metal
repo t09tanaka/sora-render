@@ -25,6 +25,32 @@ constant bool kHidden = false;
 constant bool kLooks = kFeatures != 0;  // is there a PixelLook for every pixel?
 constant bool kVeil = kGlass || kFog;
 
+// How surfaces reflect light: by brdf.h alone, or in the third build with the layers of layered_point.h.
+#if SORA_LAYERS
+typedef LayeredPoint FastPoint;
+typedef LayeredTarget FastTarget;
+static FastPoint fast_point(Vec3 position, Vec3 ng, Vec3 ns, Vec3 wo, Material m) { return layered_point(position, ng, ns, wo, m); }
+static Vec3 diffuse_color(Material m) { return layered_diffuse_color(m); }
+static float diffuse_part(Material m, float cos_o) { return layered_diffuse_transmission(m, cos_o); }
+static Vec3 specular_part(Material m, float cos_o) { return layered_specular_albedo(m, cos_o); }
+static float filter_roughness(Material m, float cos_o) { return layered_roughness(m, cos_o); }
+static bool is_glossy(Material m) { return m.metallic > 0.0f || m.specular > 0.0f || has_layer(m); }
+#else
+typedef ShadingPoint FastPoint;
+typedef TargetPoint FastTarget;
+static FastPoint fast_point(Vec3 position, Vec3 ng, Vec3 ns, Vec3 wo, Material m) { return shading_point(position, ng, ns, wo, m); }
+static Vec3 diffuse_color(Material m) { return m.base_color; }
+static float diffuse_part(Material m, float cos_o) { return diffuse_transmission(m, cos_o); }
+static Vec3 specular_part(Material m, float cos_o) { return specular_albedo(m, cos_o); }
+static float filter_roughness(Material m, float) { return m.roughness; }
+static bool is_glossy(Material m) { return m.metallic > 0.0f || m.specular > 0.0f; }
+static BrdfPoint without_diffuse(BrdfPoint b) {
+    b.diffuse = 0.0f;
+    b.p_spec = 1.0f;
+    return b;
+}
+#endif
+
 // --- Random numbers -------------------------------------------------------------------------------
 
 // Decisions at the first hit are stratified over the screen, see sample_2d_screen().
@@ -174,7 +200,7 @@ struct SunLight {
     Vec3 diffuse, specular;  // contribution = base_color * diffuse + specular
     bool valid;
 };
-static SunLight sun_light(constant FastParams& f, ShadingPoint x, Sample2 u) {
+static SunLight sun_light(constant FastParams& f, FastPoint x, Sample2 u) {
     SunLight s;
     s.direction = sample_sun(f.sky, u);
     s.diffuse = s.specular = vec3(0.0f);
@@ -360,7 +386,7 @@ static float light_pdf_of_hit(constant FastBindings& r, Surface s, RayHit hit) {
 }
 
 static bool scatters(Material m) {
-    return m.metallic > 0.0f || m.specular > 0.0f || !is_black(m.base_color) || (kGlass && m.transmission > 0.0f);
+    return is_glossy(m) || !is_black(diffuse_color(m)) || (kGlass && m.transmission > 0.0f);
 }
 
 static u32 instance_of(SurfacePoint s) { return s.instance & ~(kGlass ? kSeenFromFront | kThroughGlass : kSeenFromFront); }
@@ -371,7 +397,13 @@ static Material material_of(constant FastBindings& r, SurfacePoint s, device con
     Material m = r.materials[r.instances[instance_of(s)].material];
     if (kTextures) {
         m.base_color = from_half(looks[pixel].base_color, 1.0f);
+#if SORA_LAYERS
+        const metal::float2 widths = metal::unpack_unorm4x8_to_float(u32(as_type<metal::ushort>(looks[pixel].roughness))).xy;
+        m.roughness = widths.x;
+        m.clearcoat_roughness = widths.y;
+#else
         m.roughness = float(looks[pixel].roughness);
+#endif
         if (m.metallic_tex != kNoTexture) m.metallic = float(looks[pixel].events_metallic >> 8) / 255.0f;
     }
     return m;
@@ -410,15 +442,15 @@ static Vec3 direction_to_eye(constant FastParams& f, constant FastBindings& r, m
     return normalize(-view_position(f.camera, f, g, 1.0f));
 }
 
-static ShadingPoint stored_point(CameraBasis c, constant FastParams& f, device const SeenPoint* points, metal::uint2 g,
+static FastPoint stored_point(CameraBasis c, constant FastParams& f, device const SeenPoint* points, metal::uint2 g,
                                  SurfacePoint s, Material m) {
     if (through_glass(s)) {
         const SeenPoint p = points[g.y * f.width + g.x];
-        return shading_point(p.position, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
+        return fast_point(p.position, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
                              unpack_normal(p.to_eye), m);
     }
     const Vec3 view = view_position(c, f, metal::int2(g), s.depth);
-    return shading_point(c.position + view, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
+    return fast_point(c.position + view, unpack_normal(s.geometric_normal), unpack_normal(s.shading_normal),
                          normalize(-view), m);
 }
 
@@ -564,14 +596,14 @@ struct LightPick {
 
 // Resampled importance sampling: draws `count` candidates by power, stratified over the alias table,
 // and keeps one with probability proportional to its unshadowed contribution at x.
-static LightPick choose_light(constant FastParams& f, constant FastBindings& r, ShadingPoint x, u32 count,
+static LightPick choose_light(constant FastParams& f, constant FastBindings& r, FastPoint x, u32 count,
                               float share, Sample2 pick, Sample2 point, float t) {
     LightPick best;
     best.light = kNoLight;
     best.b1 = best.b2 = best.target = best.weight = 0.0f;
     if (f.light_count == 0) return best;
     Selection s = begin_selection(pick.y);
-    const TargetPoint at = target_point(x);
+    const FastTarget at = target_point(x);
     for (u32 i = 0; i < count; ++i) {
         const LightSlot slot = light_slot((float(i) + pick.x) / float(count), f.light_count);
         const AliasEntry entry = r.light_table[slot.index];

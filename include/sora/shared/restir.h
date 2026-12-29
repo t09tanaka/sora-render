@@ -129,17 +129,20 @@ SORA_HD ShadingPoint shading_point(Vec3 position, Vec3 ng, Vec3 ns, Vec3 wo, Mat
 }
 
 struct LightContribution {
-    float diffuse;   // contribution = (base_color * diffuse + specular) * emission * W * visibility
+    float diffuse;   // contribution = (diffuse_tint() * diffuse + specular) * emission * W * visibility
     Vec3 specular;
     float target;    // luminance of that without W and visibility
     Vec3 direction;  // from the surface point to the light point
     float distance;
 };
 
+SORA_HD Vec3 diffuse_tint(ShadingPoint x) { return x.material.base_color; }
+
 // Contribution of one light point. `candidates` light samples compete with one BRDF sample for the
 // same light; their power-heuristic share is part of the value, and light_share_of_brdf() is the
 // rest. The two shares add up to one for every direction, so nothing is lost or counted twice.
-SORA_HD LightContribution light_contribution(ShadingPoint x, LightTriangle l, float b1, float b2, float candidates) {
+template <class Point>  // ShadingPoint, or LayeredPoint of layered_point.h
+SORA_HD LightContribution light_contribution(Point x, LightTriangle l, float b1, float b2, float candidates) {
     LightContribution r;
     r.diffuse = 0.0f;
     r.specular = vec3(0.0f);
@@ -156,7 +159,7 @@ SORA_HD LightContribution light_contribution(ShadingPoint x, LightTriangle l, fl
     float scale = wi.z * facing / distance2 * mis_power(candidates * light_pdf, f.pdf);
     r.diffuse = f.diffuse * scale;
     r.specular = f.specular * scale;
-    r.target = luminance((x.material.base_color * r.diffuse + r.specular) * l.emission);
+    r.target = luminance((diffuse_tint(x) * r.diffuse + r.specular) * l.emission);
     return r;
 }
 
