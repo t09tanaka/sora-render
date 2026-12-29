@@ -30,8 +30,14 @@ foreach(name IN LISTS sora_tests)
 endforeach()
 
 target_compile_definitions(test_scene_load PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
+# The CUDA backend refuses the glass, the sky and the fog of this scene.
+if(APPLE)
+  set(scene_file_backend)
+else()
+  set(scene_file_backend --backend cpu)
+endif()
 add_test(NAME cli_scene_file COMMAND sora-cli --scene-file ${PROJECT_SOURCE_DIR}/examples/still_life.json
-  --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
+  ${scene_file_backend} --width 160 --height 90 --spp 4 --out ${CMAKE_CURRENT_BINARY_DIR}/still_life.png)
 if(APPLE)
   target_compile_definitions(test_scene_file PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")
   target_compile_definitions(test_film_and_lens PRIVATE SORA_EXAMPLES="${PROJECT_SOURCE_DIR}/examples")

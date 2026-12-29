@@ -353,15 +353,14 @@ class Sequences(unittest.TestCase):
         black.write_text(json.dumps({"camera": {"position": [0, 0, 6], "target": [0, 0, 0]},
                                      "environment": [0, 0, 0], "meshes": {"ball": {"primitive": "sphere"}},
                                      "instances": [{"mesh": "ball"}]}))
-        scene = ("--scene-file", black) if MACOS else ("--scene", "cornell", "--backend", "cpu")
+        scene = "--scene-file", black, *EVERYTHING
         args = (*scene, *self.size, "--frames", "4", "--check-temporal", "--freeze-frames", "3")
         out = self.dir / "seq"
         report = json.loads(self.cli(*args, "--out", out / "f.png").stdout)
         self.assertEqual(report["temporal_qa"], self.script(out, "--freeze-frames", "3"))
-        if MACOS:
-            self.assertEqual(report["temporal_qa"]["frozen"], [{"start": 0, "end": 3, "length": 4}])
-            self.cli(*args, "--strict", "--out", out / "g.png", code=4)
-            self.assertEqual(len(list(out.glob("g_*.png"))), 4)
+        self.assertEqual(report["temporal_qa"]["frozen"], [{"start": 0, "end": 3, "length": 4}])
+        self.cli(*args, "--strict", "--out", out / "g.png", code=4)
+        self.assertEqual(len(list(out.glob("g_*.png"))), 4)
 
     def test_what_check_temporal_needs(self):
         self.cli("--scene", "cornell", "--check-temporal", code=2)
@@ -374,32 +373,28 @@ class Sequences(unittest.TestCase):
         return self.cli("--batch", path, *args, code=code)
 
     def test_batch_renders_what_single_runs_render(self):
-        job = {"scene": "cornell", "width": 48, "height": 27, "spp": 4, "frames": 2, "extra_args": [*EVERYTHING]}
-        if MACOS:  # a scene with a texture, which the second job takes from the cache
-            (self.dir / "t.qoi").write_bytes(b"qoif" + struct.pack(">IIBB", 2, 2, 4, 0) + b"\xfe\xc8\x40\x20\xc2" +
-                                             bytes(7) + b"\x01")
-            (self.dir / "s.json").write_text(json.dumps({
-                "camera": {"position": [0, 0, 4], "target": [0, 0, 0]}, "environment": [1, 1, 1],
-                "textures": {"t": {"image": "t.qoi", "color_space": "srgb"}},
-                "materials": {"m": {"base_color_tex": "t"}}, "meshes": {"ball": {"primitive": "sphere"}},
-                "instances": [{"mesh": "ball", "material": "m"}]}))
-            del job["scene"]
-            job["scene_file"] = "s.json"
+        # A scene with a texture, which the second job takes from the cache.
+        (self.dir / "t.qoi").write_bytes(b"qoif" + struct.pack(">IIBB", 2, 2, 4, 0) + b"\xfe\xc8\x40\x20\xc2" +
+                                         bytes(7) + b"\x01")
+        (self.dir / "s.json").write_text(json.dumps({
+            "camera": {"position": [0, 0, 4], "target": [0, 0, 0]}, "environment": [1, 1, 1],
+            "textures": {"t": {"image": "t.qoi", "color_space": "srgb"}},
+            "materials": {"m": {"base_color_tex": "t"}}, "meshes": {"ball": {"primitive": "sphere"}},
+            "instances": [{"mesh": "ball", "material": "m"}]}))
+        job = {"scene_file": "s.json", "width": 48, "height": 27, "spp": 4, "frames": 2,
+               "extra_args": ["--max-bounces", "1", *EVERYTHING]}
         result = json.loads(self.batch([{**job, "out": "a/f.png"}, {**job, "out": "b/f.png"}],
                                        "--check-temporal").stdout)
         self.assertTrue(result["ok"])
         self.assertEqual([j["temporal_qa"]["frames"] for j in result["jobs"]], [2, 2])
-        if MACOS:
-            self.assertEqual({k: result["cache"][k] for k in ("image_hits", "image_misses", "bake_hits", "bake_misses")},
-                             {"image_hits": 1, "image_misses": 1, "bake_hits": 1, "bake_misses": 1})
-        source = ("--scene-file", "s.json") if MACOS else ("--scene", "cornell")
-        self.cli(*source, *EVERYTHING, *self.size, "--frames", "2", "--out", "one/f.png")
+        self.assertEqual({k: result["cache"][k] for k in ("image_hits", "image_misses", "bake_hits", "bake_misses")},
+                         {"image_hits": 1, "image_misses": 1, "bake_hits": 1, "bake_misses": 1})
+        self.cli("--scene-file", "s.json", *EVERYTHING, *self.size, "--frames", "2", "--out", "one/f.png")
         for name in ("f_0000.png", "f_0001.png"):
             single = (self.dir / "one" / name).read_bytes()
             self.assertEqual((self.dir / "a" / name).read_bytes(), single)
             self.assertEqual((self.dir / "b" / name).read_bytes(), single)
 
-    @unittest.skipUnless(MACOS, "images are only decoded on macOS")
     def test_batch_shares_the_image_files_of_gltf(self):
         (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30, 40, 180, 60, 20, 40, 220, 90, 90, 90))))
         chunks = [struct.pack("<9f", -1, -1, 0, 1, -1, 0, 0, 1, 0), struct.pack("<6f", 0, 0, 1, 0, 0, 1)]
@@ -416,9 +411,10 @@ class Sequences(unittest.TestCase):
             "cameras": [{"type": "perspective", "perspective": {"yfov": 0.6, "znear": 0.1}}],
             "nodes": [{"mesh": 0}, {"camera": 0, "translation": [0, 0, 5]}]}))
         job = {"gltf": "m.gltf", "width": 48, "height": 27, "spp": 4}
+        job["extra_args"] = [*EVERYTHING]
         result = json.loads(self.batch([{**job, "out": "a.png"}, {**job, "out": "b.png"}]).stdout)
         self.assertEqual((result["cache"]["image_hits"], result["cache"]["bake_hits"]), (1, 1))
-        self.cli("--gltf", "m.gltf", "--width", "48", "--height", "27", "--spp", "4", "--out", "one.png")
+        self.cli("--gltf", "m.gltf", *EVERYTHING, "--width", "48", "--height", "27", "--spp", "4", "--out", "one.png")
         single = (self.dir / "one.png").read_bytes()
         self.assertEqual((self.dir / "a.png").read_bytes(), single)
         self.assertEqual((self.dir / "b.png").read_bytes(), single)
@@ -450,12 +446,11 @@ class Sequences(unittest.TestCase):
                     self.assertAlmostEqual(value, wanted, delta=2e-3, msg=f"{mode}: {middle}")
 
         render((0.64, 0.32, 0.16))
-        if MACOS:  # images are only decoded there
-            (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30) * 4)))
-            document.update(images=[{"uri": "t.png"}], textures=[{"source": 0}])
-            material["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
-            linear = lambda v: ((v / 255 + 0.055) / 1.055) ** 2.4
-            render([0.8 * linear(v) for v in (200, 60, 30)])
+        (self.dir / "t.png").write_bytes(self.png(2, 2, bytes((200, 60, 30) * 4)))
+        document.update(images=[{"uri": "t.png"}], textures=[{"source": 0}])
+        material["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
+        linear = lambda v: ((v / 255 + 0.055) / 1.055) ** 2.4
+        render([0.8 * linear(v) for v in (200, 60, 30)])
 
     def png(self, width, height, rgb):
         chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -584,7 +579,7 @@ class Director(unittest.TestCase):
         example = text[text.index('{"camera"'):text.index("recipes:")]
         path = self.dir / "example.json"
         path.write_text(example)
-        report = self.check("--scene-file", path, "--lint", "--check-framing")
+        report = self.check("--scene-file", path, "--lint", "--check-framing", *EVERYTHING)
         self.assertEqual(report["lint"], {"ok": True})
 
     def test_lint_and_framing_are_only_there_if_asked_for(self):

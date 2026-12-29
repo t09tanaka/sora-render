@@ -69,7 +69,6 @@ scene::TextureDesc load_image(const std::string& path, bool srgb) { return porta
 scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, const std::string& name) {
     return portable::decode_image(file, srgb, name);
 }
-bool can_decode_images() { return true; }
 
 Shot load_shot(const std::string& path) {
     std::ifstream file(path);

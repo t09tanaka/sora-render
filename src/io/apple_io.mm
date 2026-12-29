@@ -210,7 +210,6 @@ scene::TextureDesc decode_image(std::span<const std::uint8_t> file, bool srgb, c
         return scene::compact(read_image(source, srgb, name));
     }
 }
-bool can_decode_images() { return true; }
 
 void in_memory_pool(const std::function<void()>& work) {
     std::exception_ptr error;

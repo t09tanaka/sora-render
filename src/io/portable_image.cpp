@@ -67,6 +67,7 @@ void png_from_memory(png_structp png, png_bytep out, png_size_t count) {
 }
 
 void png_quiet(png_structp, png_const_charp) {}
+[[noreturn]] void png_give_up(png_structp png, png_const_charp) { png_longjmp(png, 1); }
 
 // False if libpng gave up.
 bool read_png_header(Png& p) {
@@ -101,8 +102,7 @@ bool read_png_pixels(Png& p) {
 scene::TextureDesc decode_png(std::span<const std::uint8_t> file, bool srgb, const std::string& name) {
     Png p;
     p.file = file;
-    p.png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_quiet);
-    // png_quiet takes the warnings; errors longjmp() as usual.
+    p.png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_give_up, png_quiet);
     if (p.png) p.info = png_create_info_struct(p.png);
     if (!p.info || !read_png_header(p)) throw unreadable(name);
     check_size(p.width, p.height, name);
