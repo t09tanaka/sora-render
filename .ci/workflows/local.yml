@@ -17,10 +17,10 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run CPU, syntax, and CUDA-host tests (21/55)
+      - name: Run CPU, syntax, and CUDA-host tests (22/56)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-          ctest --test-dir build --output-on-failure -R '^(shared|restir|filter|qoi|frame_writer|scene_export|cuda_bvh|skinning|ai_director|temporal_check|asset_cache|scene_load|oracle_independence|cuda_compile_only|cuda_backend_syntax|cuda_bvh_syntax|cuda_wavefront_syntax|cuda_fast_syntax|cuda_backend|cuda_fast|cli_usage_error)$'
+          ctest --test-dir build --output-on-failure -R '^(shared|restir|filter|qoi|frame_writer|scene_export|cuda_bvh|skinning|ai_director|temporal_check|asset_cache|scene_load|image_qa|oracle_independence|cuda_compile_only|cuda_backend_syntax|cuda_bvh_syntax|cuda_wavefront_syntax|cuda_fast_syntax|cuda_backend|cuda_fast|cli_usage_error)$'
 
   metal-core:
     runs-on: macos-latest
@@ -32,7 +32,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run Metal core, cinema, and memory guard tests (25/55)
+      - name: Run Metal core, cinema, and memory guard tests (25/56)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(film|furnace|statistics|parity|scene_sync|time|memory_guard|cinema|layers|scene_file|gltf_loader|cli_scene_file|camera_optics|film_and_lens|cinema_lighting|motion_blur|assets_mip_bevel|scene_compose|cli_shutter_angle|aov_and_exr|gltf_extensions_refit|sun_godrays|manifold_nee|studio|portable_image)$'
@@ -47,7 +47,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run Metal FastRenderer tests (3/55)
+      - name: Run Metal FastRenderer tests (3/56)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(fast|fast_changes|fast_cinema_parity)$'
@@ -62,7 +62,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j --target sora-cli
-      - name: Run Python script and harness tests (6/55)
+      - name: Run Python script and harness tests (6/56)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(distributed_render|export_blender|cli|temporal_qa|polyhaven|bench_harness)$'

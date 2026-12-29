@@ -233,7 +233,7 @@ with a name that ends in `.exr`, as EXR. Both are means over the samples of a pi
 - both are zero where a ray leaves the scene. Without them asked for, images are exactly as before.
 
 `--out-clay` writes a grey picture of the same frame, shaded from the normals by fixed lights, to tell problems of
-shapes and camera from those of lights and materials. The diagnostics of every frame also say how much of the
+shapes and camera from those of lights and materials. As the two images above, it needs the Metal or CPU backend. The diagnostics of every frame also say how much of the
 displayed image is clipped: `clipped_white_pct` (R, G and B all 250 or more) and `crushed_black_pct` (all 5 or
 less), in percent, in both modes.
 

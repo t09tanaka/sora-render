@@ -64,7 +64,6 @@ constexpr std::string_view kFilm = R"(look (scene.json "look" or flags; never ch
   --lut f.cube  --grain 0..1  --bloom 0..1 --bloom-threshold l  --halation 0..1  --vignette 0..1  --ca 0..1
   exposure_ev: in "look" or a shot file
 linear outputs: --out-exr (--aov on adds albedo and normal, pt), --out-hdr; denoise: pt --denoise oidn (optional build)
-review: --out-clay grey picture of the shapes (pt); diagnostics clipped_white_pct (RGB>=250), crushed_black_pct (RGB<=5)
 )";
 
 constexpr std::string_view kLighting = R"(light: emissive materials, "sun", "environment", "environment_map", "fog"
@@ -96,7 +95,9 @@ many shots: --batch jobs.json [--strict] [--check-temporal] [--freeze-frames n] 
   code is the first failure's. paths are relative to the working directory
 )";
 
-constexpr std::string_view kQa = R"(--lint: JSON "lint": {"ok":true} or {"ok":false,"issues":[{code,fatal,mesh(slot),count}]}
+constexpr std::string_view kQa = R"(--out-clay f.png|qoi (pt; metal or cpu): grey picture of shapes and camera, without the scene's lights and materials
+diagnostics of every frame: clipped_white_pct (R,G,B all >=250), crushed_black_pct (all <=5), 0..100
+--lint: JSON "lint": {"ok":true} or {"ok":false,"issues":[{code,fatal,mesh(slot),count}]}
   fatal (--strict exits 4): nonfinite_vertices, missing_texture, missing_file, load_failed, nothing_but_degenerate_meshes
   warnings: degenerate_triangles, extreme_scale (<1e-4 or >1e5), missing_uvs, open_edges (flat meshes may be open),
   flipped_winding, inside_out, normals_against_winding
