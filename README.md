@@ -354,7 +354,9 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
   it is not part of any other number. In a sequence of `--mode pt` that thread also tone-maps,
   checks and, on the CPU, denoises: `denoise_ms`, `post_ms` and `render_ms` still count it, `frame_ms`
   does not, and `sequence_ms` divided by the number of frames says how fast it all was. The report of a sequence also has the number of its `first_frame`, a
-  list of `frame_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.
+  list of `frame_ms`, one of `behind_ms`, one of `io_ms`, and the wall-clock time of it all, warm-up included, in `sequence_ms`.
+  `behind_ms` is what that second thread spent on a frame and `frame_ms` leaves out: with `--denoise oidn`, the
+  tone mapping of the denoised image and, unless OIDN uses the GPU, the denoising (0 without OIDN): `frame_ms` + `behind_ms` counts every part of a frame once.
 - GPU times come from hardware time stamps and include whatever other processes run in between.
 - `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path
   tracer or every kernel of the fast mode.
@@ -406,6 +408,28 @@ worst frame of the run.
 
 Exit codes: `0` quality holds, `1` a gate failed, `2` the benchmark could not run. Results land in
 `bench/` (`history.jsonl`, `runs/<label>/`, `compare_<label>.jpg`).
+
+## Gate of the path tracer against itself
+
+`multilight` has no fog, holes, glass or textures, so a change of the path tracer is also checked on
+`cinema_rain`, which has them all. This needs no Blender, only numpy.
+
+```bash
+python3 scripts/bench_pt_gate.py --lock                 # once, with the build from before the change
+python3 scripts/bench_pt_gate.py --label my_change      # exit 0 only if quality holds
+python3 scripts/bench_pt_gate.py --label my_change --baseline-cli old/sora-cli --min-speedup 1.2
+```
+
+`--lock` renders a golden (8 frames of 360x640 at 1024 spp, about a quarter of an hour on an M2 Max)
+and a baseline at 16 spp, and keeps both under `bench/pt_gate/<scene>/`. A candidate is scored against
+the golden with the gates of the Blender benchmark (PSNR, worst frame, `rel_mse`, worst 64x64 tile,
+bias by brightness, temporal flicker, NaN / Inf / negative / time-mismatch counts), with the baseline in
+the place of Cycles; SSIM only has to stay within 0.015 of the baseline's, as a scene in fog at few
+samples is far from the golden whatever renders it. Speed is measured in renders of their own with
+`--profile off`. With `--baseline-cli` the two builds take turns (`--rounds`, default 3), without it
+the candidate is compared with the time that was locked. It decides the exit code only with
+`--min-speedup`; on a busy machine that is exit 2 unless `--allow-contended`. Exit codes are as above.
+`--scene-file` gates a scene of your own; the files that it refers to are not checked for changes.
 
 ## Design
 

@@ -259,6 +259,17 @@ def timing_problems(shared, frame_ms):
     return problems
 
 
+def frame_times(diagnostics):
+    """Time of every frame of a sequence report of sora-cli, each part of it counted once.
+
+    behind_ms is what the writing thread did that frame_ms leaves out: tone mapping and, unless the denoiser
+    runs on the GPU, denoising. denoise_ms and post_ms of a frame also count work that frame_ms already has.
+    """
+    if "behind_ms" not in diagnostics:
+        raise BenchError("this sora-cli reports no behind_ms and is older than the harness: rebuild it")
+    return [frame + behind for frame, behind in zip(diagnostics["frame_ms"], diagnostics["behind_ms"])]
+
+
 def timed(command, what, accept=(0,)):
     """Returns (wall ms, contention before and after, exit code)."""
     before = contention()
@@ -629,9 +640,7 @@ class Bench:
         gates["renderer_exit_code"] = at_most(exit_code, 0)
         passed = all(g[0] for g in gates.values())
 
-        frame_ms = diagnostics["frame_ms"]
-        if "oidn" in args.cli_args:  # denoised behind the renderer, which frame_ms of a sequence leaves out
-            frame_ms = [t + f["denoise_ms"] + f["post_ms"] for t, f in zip(frame_ms, diagnostics["frames"])]
+        frame_ms = frame_times(diagnostics)
         steady = float(np.mean(frame_ms[1:]))
         problems = timing_problems(shared, frame_ms) + [f"baseline: {p}" for p in baseline["timing_problems"]]
         timing_valid = not problems and baseline["TIMING_VALID"]

@@ -964,10 +964,12 @@ int run(Options o, Report& report) {
 
     std::uint64_t invalid = hidden_invalid;
     std::string frame_json;
+    std::vector<double> behind_ms(frames.size(), 0.0);  // of each frame's work, what frame_ms leaves out
     for (std::size_t i = 0; i < frames.size(); ++i) {
         if (o.oidn) {  // known only now that the writing thread is done
             sora::hal::RenderStats& stats = frames[i].stats;
             stats.denoise_ms = post[i].denoise_ms;
+            if (behind) behind_ms[i] = post[i].develop_ms + (denoise_here ? 0.0 : post[i].denoise_ms);
             stats.post_ms += post[i].develop_ms;
             stats.render_ms += post[i].denoise_ms + post[i].develop_ms;  // which has all parts in it, as in the fast mode
             stats.mean_luminance = post[i].mean_luminance;
@@ -981,13 +983,15 @@ int run(Options o, Report& report) {
     // One frame keeps the plain diagnostics document; a sequence wraps them with per-frame times.
     // frame_ms is camera upload + render. Files are written meanwhile, so io_ms is not part of it, and
     // sequence_ms, which covers everything from the first frame, hidden or not, to the last file, may be
-    // below the sum. In a sequence of the path tracing mode the writing thread also denoises and tone-maps, so
-    // those are not part of frame_ms either, only of denoise_ms, post_ms and render_ms.
+    // below the sum. In a sequence of the path tracing mode with OIDN the writing thread tone-maps the denoised
+    // image and, unless the denoiser uses the GPU, denoises. frame_ms leaves that out and behind_ms is exactly it, so that frame_ms
+    // + behind_ms has every part of a frame once, whichever device denoises.
     if (temporal) report.temporal_qa = temporal->json();
     const std::string temporal_member = temporal ? "\"temporal_qa\": " + report.temporal_qa + ",\n" : "";
     const std::string json = o.range
                                  ? "{\n\"first_frame\": " + std::to_string(range.first) + ",\n\"frame_ms\": " +
-                                       json_list(frame_ms) + ",\n\"io_ms\": " + json_list(io_ms) +
+                                       json_list(frame_ms) + ",\n\"behind_ms\": " + json_list(behind_ms) +
+                                       ",\n\"io_ms\": " + json_list(io_ms) +
                                        ",\n\"sequence_ms\": " + std::to_string(sequence_ms) + ",\n" +
                                        sora::io::preflight_members(preflight) + ",\n" + temporal_member + "\"frames\": [\n" +
                                        frame_json + "]\n}\n"

@@ -24,6 +24,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import bench_pt_gate as pt_gate  # noqa: E402
 import bench_vs_blender as bench  # noqa: E402
 import sora_image  # noqa: E402
 
@@ -331,21 +332,27 @@ if "--export-scene-json" in options:
     sys.exit(0)
 config = json.loads((data / "config.json").read_text())
 frames = np.load(data / "frames.npy")
+if options.get("--seed") == "{golden_seed}" and (data / "golden.npy").is_file():
+    frames = np.load(data / "golden.npy")
 def write(path, image):
     sora_image.save_hdr(path + ".bin", image)
     sora_image.write_png(path + ".png", sora_image.to_u8(sora_image.tonemap_agx(image)))
-base = options["--out-hdr"][:-len(".bin")]
-if "--frame" in options:
+base = options.get("--out-hdr", "")[:-len(".bin")]
+if not base:
+    pass
+elif "--frame" in options:
     write(base, frames[int(options["--frame"])])
 else:
     for k, image in enumerate(frames):
         write(base + "_%04d" % k, image)
 if "--diagnostics-json" in options:
-    counters = [dict(nan_count=0, inf_count=0, time_mismatch_count=0) for _ in frames]
+    counters = [dict(nan_count=0, inf_count=0, time_mismatch_count=0, exposure_ev=0.0) for _ in frames]
     counters[0].update(config["counters"])
     for frame, parts in zip(counters, config.get("parts", [])):
         frame.update(parts)
-    Path(options["--diagnostics-json"]).write_text(json.dumps(dict(frame_ms=config["frame_ms"], frames=counters)))
+    behind = config.get("behind_ms") or [0.0] * len(config["frame_ms"])
+    Path(options["--diagnostics-json"]).write_text(json.dumps(
+        dict(frame_ms=config["frame_ms"], behind_ms=behind, frames=counters)))
 sys.exit(config["exit_code"])
 """
 
@@ -361,7 +368,8 @@ class Harness(unittest.TestCase):
         cls.golden = Synthetic.golden()
         stub = cls.template / "stub"
         stub.mkdir(parents=True)
-        (stub / "sora-cli").write_text(STUB.format(python=sys.executable, scripts=str(ROOT / "scripts")))
+        (stub / "sora-cli").write_text(STUB.format(python=sys.executable, scripts=str(ROOT / "scripts"),
+                                                   golden_seed=bench.GOLDEN_SEED))
         (stub / "sora-cli").chmod(0o755)
         (stub / "scene.json").write_text('{"exposure_ev": 0}')
         cls.prepare(stub, cls.golden)
@@ -378,10 +386,11 @@ class Harness(unittest.TestCase):
         self.addCleanup(patches.__exit__, None, None, None)
 
     @staticmethod
-    def prepare(stub, frames, exit_code=0, frame_ms=STEADY_MS, parts=(), **counters):
+    def prepare(stub, frames, exit_code=0, frame_ms=STEADY_MS, parts=(), behind_ms=None, **counters):
         np.save(stub / "frames.npy", np.stack(frames))
         (stub / "config.json").write_text(json.dumps(
-            {"exit_code": exit_code, "frame_ms": frame_ms, "parts": list(parts), "counters": counters}))
+            {"exit_code": exit_code, "frame_ms": frame_ms, "parts": list(parts), "counters": counters,
+             "behind_ms": behind_ms}))
 
     def calls(self):
         """Options of every run of the stand-in CLI so far."""
@@ -463,6 +472,15 @@ class Harness(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("must not contain", output)
         self.assertEqual((self.files(), len(self.calls())), before)
+
+    def test_work_behind_the_renderer_is_counted_once(self):
+        # denoise_ms and post_ms also hold work that frame_ms already has, so only behind_ms is added.
+        parts = [{"denoise_ms": 40.0, "post_ms": 7.0}] * 8
+        self.prepare(self.dir / "stub", self.golden, parts=parts, behind_ms=[5.0] * 8)
+        for label, cli_args in (("spaced", "--denoise oidn"), ("joined", "--denoise=oidn"), ("none", "")):
+            code, output = self.run_bench("--label", label, f"--cli-args={cli_args}")
+            self.assertEqual(code, 0, output)
+        self.assertEqual([r["steady_ms_per_frame"] for r in self.history()], [105.0] * 3)
 
     def test_breakdown_leaves_the_first_frame_out(self):
         parts = [{**{key: 500.0 for key in bench.BREAKDOWN}, "mean_spp": 64.0}]
@@ -741,6 +759,153 @@ class BlenderScript(unittest.TestCase):
 
 
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
+class FrameTimes(unittest.TestCase):
+    # A frame of 100 ms of rendering, 40 of denoising and 5 of tone mapping, as sora-cli reports it.
+    FRAMES = [{"denoise_ms": 40.0, "post_ms": 7.0}] * 2
+
+    def times(self, frame_ms, behind_ms):
+        return bench.frame_times({"frame_ms": [frame_ms] * 2, "behind_ms": [behind_ms] * 2, "frames": self.FRAMES})
+
+    def test_denoiser_on_the_gpu_is_in_frame_ms_already(self):
+        self.assertEqual(self.times(140.0, 5.0), [145.0] * 2)
+
+    def test_denoiser_on_the_cpu_runs_behind(self):
+        self.assertEqual(self.times(100.0, 45.0), [145.0] * 2)
+
+    def test_without_a_denoiser_or_in_one_thread_nothing_is_behind(self):
+        self.assertEqual(self.times(105.0, 0.0), [105.0] * 2)
+
+    def test_a_report_without_behind_ms_is_refused(self):
+        with self.assertRaisesRegex(bench.BenchError, "rebuild"):
+            bench.frame_times({"frame_ms": [100.0], "frames": self.FRAMES[:1]})
+
+
+class PtGate(unittest.TestCase):
+    """bench_pt_gate.py with stand-ins for sora-cli."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.golden = Synthetic.golden()
+        cls.template = Path(cls.temp.name) / "template"
+        cls.stub(cls.template, "new", Synthetic.rendered(cls.golden, 1))
+        with mock.patch.object(bench, "contention", lambda: dict(QUIET)):
+            code, output = cls.main(cls.template, "--lock", "--width", "200", "--height", "136")
+        assert code == 0, output
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=self.temp.name)) / "work"
+        shutil.copytree(self.template, self.dir)
+        self.locked = self.dir / "bench" / "pt_gate" / "cinema_rain"
+        self.sample = QUIET
+        patch = mock.patch.object(bench, "contention", lambda: dict(self.sample))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def stub(directory, name, images, **config):
+        stub = directory / name
+        stub.mkdir(parents=True, exist_ok=True)
+        (stub / "sora-cli").write_text(STUB.format(python=sys.executable, scripts=str(ROOT / "scripts"),
+                                                   golden_seed=bench.GOLDEN_SEED))
+        (stub / "sora-cli").chmod(0o755)
+        np.save(stub / "golden.npy", np.stack(PtGate.golden))
+        Harness.prepare(stub, images, **config)
+
+    @staticmethod
+    def main(directory, *args, build="new"):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = pt_gate.main(["--bench-dir", str(directory / "bench"),
+                                     "--cli", str(directory / build / "sora-cli"), *args])
+            except SystemExit as error:  # argparse
+                code = error.code
+        return code, output.getvalue()
+
+    def gate(self, *args):
+        return self.main(self.dir, "--label", "run", *args)
+
+    def record(self):
+        return json.loads((self.locked / "history.jsonl").read_text().splitlines()[-1])
+
+    def failed(self):
+        return {name for name, passed in self.record()["gates"].items() if not passed}
+
+    def test_the_same_build_passes(self):
+        code, output = self.gate()
+        self.assertEqual(code, 0, output)
+        record = self.record()
+        self.assertTrue(record["QUALITY_PASS"] and record["TIMING_VALID"])
+        self.assertEqual(record["speedup"], 1.0)
+        self.assertTrue((self.locked / "runs" / "run" / "result.json").is_file())
+        self.assertEqual(list(self.locked.rglob(".*")), [])  # no staging leftovers
+
+    def test_other_noise_of_the_same_size_passes(self):
+        self.stub(self.dir, "new", Synthetic.rendered(self.golden, 2))
+        code, output = self.gate()
+        self.assertEqual(code, 0, output)
+
+    def test_more_noise_fails(self):
+        rng = np.random.default_rng(3)  # one stream: the noise differs from frame to frame
+        noisier = [(g * rng.normal(1.0, 0.1, g.shape)).clip(0).astype(np.float32) for g in self.golden]
+        self.stub(self.dir, "new", noisier)
+        code, output = self.gate()
+        self.assertEqual(code, 1, output)
+        self.assertLessEqual({"psnr_db", "rel_mse", "temporal_flicker", "worst_tile_psnr_db"}, self.failed(), output)
+        self.assertIsNone(self.record()["speedup"])
+
+    def test_invalid_samples_fail(self):
+        self.stub(self.dir, "new", Synthetic.rendered(self.golden, 1), exit_code=3, time_mismatch_count=1)
+        code, output = self.gate()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.failed(), {"no_time_mismatch", "renderer_exit_code"})
+
+    def test_speed_in_turns_with_another_build(self):
+        self.stub(self.dir, "old", Synthetic.rendered(self.golden, 1), frame_ms=[900.0] + [150.0] * 7,
+                  behind_ms=[50.0] * 8)
+        old = str(self.dir / "old" / "sora-cli")
+        code, output = self.gate("--baseline-cli", old, "--min-speedup", "1.5", "--rounds", "2")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.record()["speedup"], 2.0)
+        self.assertEqual(self.record()["round_ms"], {"candidate": [100.0] * 2, "baseline": [200.0] * 2})
+        code, output = self.gate("--baseline-cli", old, "--min-speedup", "2.5")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.failed(), {"speedup"})
+
+    def test_busy_machine_cannot_judge_speed(self):
+        self.sample = BUSY
+        code, output = self.gate()  # quality alone does not depend on it
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(self.record()["speedup"])
+        code, output = self.gate("--min-speedup", "0.9")
+        self.assertEqual(code, 2, output)
+        code, output = self.gate("--min-speedup", "0.9", "--allow-contended")
+        self.assertEqual(code, 0, output)
+
+    def test_what_cannot_be_judged_is_an_error(self):
+        for args in (["--scene", "cornell"], ["--seed", str(bench.GOLDEN_SEED - 7)], ["--cli-args=--profile on"],
+                     ["--cli-args=--spp 4"], ["--baseline-cli", str(self.dir / "missing")]):
+            code, output = self.gate(*args)
+            self.assertEqual(code, 2, f"{args}: {output}")
+        with open(self.locked / "golden" / "frame_0000.bin", "r+b") as frame:
+            frame.write(b"\x00\x00\x80\x3f")
+        code, output = self.gate()
+        self.assertEqual(code, 2, output)
+        self.assertIn("changed since", output)
+
+    def test_a_changed_scene_file_is_refused(self):
+        scene = self.dir / "scene.json"
+        scene.write_text("{}")
+        code, output = self.main(self.dir, "--scene-file", str(scene), "--lock", "--width", "200", "--height", "136")
+        self.assertEqual(code, 0, output)
+        scene.write_text('{"changed": true}')
+        code, output = self.main(self.dir, "--scene-file", str(scene), "--label", "run")
+        self.assertEqual(code, 2, output)
+        self.assertIn("scene file differs", output)
+
+
 class Cli(unittest.TestCase):
     width, height = 64, 36
     gpu = "metal" if sys.platform == "darwin" else "cuda"
@@ -834,6 +999,7 @@ class Cli(unittest.TestCase):
         for mode in ("pt", "fast"):
             run = json.loads(self.cli("--mode", mode, "--frames", 3, "--out-hdr", self.dir / "b.bin"))
             self.assertEqual([len(run["frame_ms"]), len(run["io_ms"])], [3, 3])
+            self.assertEqual(run["behind_ms"], [0, 0, 0])  # without --denoise oidn nothing of a frame is left out
             self.assertGreater(run["sequence_ms"], sum(run["frame_ms"]) * 0.99)
             for frame, elapsed, io in zip(run["frames"], run["frame_ms"], run["io_ms"]):
                 self.assertEqual(frame["mode"], mode)
@@ -848,6 +1014,19 @@ class Cli(unittest.TestCase):
                                        frame["sync_ms"] + frame["render_ms"], places=2)
                 self.assertLessEqual(frame["sync_ms"] + frame["render_ms"], elapsed * 1.01 + 0.1)
         self.assertGreater(run["frames"][0]["mean_spp"], 32)  # a first frame has no history to rely on
+
+    def test_behind_ms_completes_frame_ms_with_a_denoiser(self):
+        command = [str(CLI), "--scene", "multilight", "--width", str(self.width), "--height", str(self.height),
+                   "--spp", "4", "--frames", "3", "--denoise", "oidn"]
+        run = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "SORA_OIDN_DEVICE": "cpu"})
+        if "has no OpenImageDenoise" in run.stderr:
+            self.skipTest("built without OpenImageDenoise")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+        for frame, total, behind in zip(report["frames"], bench.frame_times(report), report["behind_ms"]):
+            self.assertGreaterEqual(behind, frame["denoise_ms"])
+            self.assertLessEqual(behind, frame["denoise_ms"] + frame["post_ms"] + 0.01)
+            self.assertGreaterEqual(total, frame["render_ms"] * 0.99)
 
     def test_profile_times_the_stages(self):
         stages = ("raygen", "trace", "shade", "shadow", "accumulate", "tonemap")
