@@ -6,6 +6,7 @@
 #include <future>
 #include <utility>
 
+#include "fast_layers_shader.h"
 #include "fast_shader.h"
 #include "fast_studio_shader.h"
 #include "sora/shared/filter.h"
@@ -209,11 +210,14 @@ void FastRenderer::prepare(bool moving, std::uint32_t features) {
     features_ = features;
     std::vector<id<MTLComputePipelineState>>& kernels_of_scene = kernels_[{moving, features}];
     if (!kernels_of_scene.empty()) return;
-    const bool studio = (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots | kFeatureHidden)) != 0;
-    if (!libraries_[studio][moving])
-        libraries_[studio][moving] =
-            context_.compile(studio ? kFastStudioShader : kFastShader, MetalContext::Math::kRelaxed, moving);
-    id<MTLLibrary> library = libraries_[studio][moving];
+    const int build = (features & kFeatureCoating) != 0                                                       ? 2
+                      : (features & (kFeatureNormalMaps | kFeatureSun | kFeatureSpots | kFeatureHidden)) != 0 ? 1
+                                                                                                             : 0;
+    if (!libraries_[build][moving]) {
+        const Shader& shader = build == 2 ? kFastLayersShader : build == 1 ? kFastStudioShader : kFastShader;
+        libraries_[build][moving] = context_.compile(shader, MetalContext::Math::kRelaxed, moving);
+    }
+    id<MTLLibrary> library = libraries_[build][moving];
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
     // Side by side: on a machine that has never seen these kernels each takes a while. After that the system

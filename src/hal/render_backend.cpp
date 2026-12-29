@@ -59,7 +59,8 @@ std::vector<DroppedFeature> dropped_features(const RenderConfig& config, const s
     std::vector<DroppedFeature> list;
     if (config.mode != RenderMode::kFast) return list;
     constexpr std::pair<std::uint32_t, std::pair<const char*, const char*>> kLeftOut[] = {
-        {kFeatureLayers, {"layers", "no clearcoat, sheen, anisotropy, multiscatter and subsurface light"}},
+        {kFeatureAnisotropy, {"anisotropy", "highlights are round"}},
+        {kFeatureSheets, {"thin_subsurface", "thin sheets let no light through"}},
         {kFeatureRoughGlass, {"rough_glass", "it is drawn as smooth glass"}},
         {kFeaturePanes, {"panes", "thin glass blocks the light of lamps"}},
     };

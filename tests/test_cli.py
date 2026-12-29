@@ -164,17 +164,17 @@ class Preflight(unittest.TestCase):
     @needs_scene_files
     def test_strict_stops_what_the_fast_mode_leaves_out(self):
         image, report = self.dir / "image.png", self.dir / "report.json"
-        coated = self.scene(materials={"coat": {"clearcoat": 1}}, instances=[{"mesh": "box", "material": "coat"}])
+        coated = self.scene(materials={"brushed": {"anisotropy": 0.8}}, instances=[{"mesh": "box", "material": "brushed"}])
         refused, _ = self.run_cli("--strict", *coated, "--mode", "fast", "--out", image, "--diagnostics-json", report, code=4)
         self.assertEqual((refused["status"], refused["problems"]), ("refused", ["dropped_features"]))
-        self.assertEqual(self.features(refused), {"layers"})
+        self.assertEqual(self.features(refused), {"anisotropy"})
         self.assertTrue(all(d["detail"] for d in refused["dropped_features"]))
         self.assertEqual(json.loads(report.read_text()), refused)
         self.assertFalse(image.exists())
         # By default it renders, and says the same.
         rendered, errors = self.run_cli(*coated, "--mode", "fast", "--out", image)
         self.assertEqual(rendered["dropped_features"], refused["dropped_features"])
-        self.assertIn("leaves out layers", errors)
+        self.assertIn("leaves out anisotropy", errors)
         self.assertTrue(image.exists())
         # Nothing is left out here.
         for args in ((*coated, "--mode", "pt"), (*self.scene("plain.json"), "--mode", "fast")):
@@ -190,7 +190,9 @@ class Preflight(unittest.TestCase):
                 (None, {"sun": {"direction": [0, 1, 0]}}, ()),  # and so is the sun
                 ("sun_in_fog", {"sun": {"direction": [0, 1, 0]}, "fog": {"density": 0.1, "height_falloff": 0.5}}, ()),
                 (None, {"sun": {"direction": [0, 1, 0]}, "fog": {"density": 0.1}}, ()),  # through which no sun shines
-                ("layers", {"materials": {"lamp": {"clearcoat": 1}}, "instances": lit}, ()),
+                (None, {"materials": {"lamp": {"clearcoat": 1, "sheen": 1, "subsurface": 0.5, "multiscatter": 1}}, "instances": lit}, ()),
+                ("anisotropy", {"materials": {"lamp": {"clearcoat": 1, "anisotropy": 0.5}}, "instances": lit}, ()),
+                ("thin_subsurface", {"materials": {"lamp": {"subsurface": 0.5, "thin": 1}}, "instances": lit}, ()),
                 ("rough_glass", {"materials": {"lamp": {"transmission": 1, "transmission_roughness": 0.4}}, "instances": lit}, ()),
                 ("panes", {"materials": {"lamp": {"transmission": 1, "roughness": 0, "thin": 1}}, "instances": lit}, ()),
                 ("motion_blur", {"camera": moving}, ()),

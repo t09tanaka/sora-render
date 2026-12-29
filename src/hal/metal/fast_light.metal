@@ -84,7 +84,13 @@ kernel void fast_gbuffer(constant FastParams& f [[buffer(kFastBufParams)]],
     if (kLooks) {
         PixelLook look;
         look.base_color = to_half(hit.instance == kNoHit ? vec3(0.0f) : sight.material.base_color, 1.0f);
+#if SORA_LAYERS  // both roughnesses, which a normal map may have changed
+        look.roughness = u16(metal::pack_float_to_unorm4x8(
+            hit.instance == kNoHit ? metal::float4(1.0f, 1.0f, 0.0f, 0.0f)
+                                   : metal::float4(sight.material.roughness, sight.material.clearcoat_roughness, 0.0f, 0.0f)));
+#else
         look.roughness = hit.instance == kNoHit ? 1.0h : half(sight.material.roughness);
+#endif
         look.weight = to_half(sight.weight, 1.0f);
         look.glass = u16(kGlass ? sight.glass & 0xffffu : 0u);
         look.shown = to_half(sight.shown, f.signal_scale);
@@ -137,7 +143,7 @@ static PathSlot empty_slot() {
     return s;
 }
 
-static float target_at(TargetPoint x, LightTriangle l, Reservoir s) {
+static float target_at(FastTarget x, LightTriangle l, Reservoir s) {
     return light_target(x, l, s.b1, s.b2, kLightShare);
 }
 
@@ -195,7 +201,7 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
     }
     const Track track = r.tracks[pixel];
     const Material material = material_of(r, surface, pixel);
-    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
+    const FastPoint x = stored_point(f.camera, f, r.points, g, surface, material);
     const float candidates = float(kLightCandidates);
     for (u32 layer = 0; layer < layers; ++layer) {
         const ChainSample sample = regular_sample(f, g, layer);
@@ -217,10 +223,10 @@ kernel void fast_reservoirs(constant FastParams& f [[buffer(kFastBufParams)]],
         const float count = f_min(before.count, kReservoirCap);
         if (count > 0.0f) {
             const u32 q = place % pixels;
-            const TargetPoint old = target_point(stored_point(
+            const FastTarget old = target_point(stored_point(
                 f.previous_camera, f, r.previous_points, metal::uint2(q % f.width, q / f.width), r.previous_surfaces[q],
                 material));
-            const TargetPoint here = target_point(x);
+            const FastTarget here = target_point(x);
             Selection s = begin_selection(path_sample(key, 0u).x);
             float mine = 0.0f, theirs = 0.0f;
             if (fresh.light != kNoLight) {
@@ -324,7 +330,7 @@ static PathSlot start_path(constant FastParams& f, constant FastBindings& r, u32
     const Material material = material_of(r, surface, pixel);
     if (!scatters(material)) return slot;
     if (kGlass && (u32(r.looks[pixel].events_metallic) & 0xffu) >= f.max_bounces) return slot;
-    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
+    const FastPoint x = stored_point(f.camera, f, r.points, g, surface, material);
     const u32 medium = through_glass(surface) ? r.points[pixel].medium : 0u;
     const ChainSample sample = unpack_sample(packed);
     const float t = path_time(f, r, g, sample);
@@ -410,7 +416,7 @@ static u32 add_sun(constant FastParams& f, constant FastBindings& r, Tlas tlas, 
     const Material material = material_of(r, surface, pixel);
     if (!scatters(material)) return 0u;
     if (kGlass && (u32(r.looks[pixel].events_metallic) & 0xffu) >= f.max_bounces) return 0u;
-    const ShadingPoint x = stored_point(f.camera, f, r.points, g, surface, material);
+    const FastPoint x = stored_point(f.camera, f, r.points, g, surface, material);
     const ChainSample sample = unpack_sample(packed);
     const SunLight sun = sun_light(f, x, screen_sample(f, g, sample, kDimSun));
     if (!sun.valid) return 0u;
@@ -617,19 +623,18 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     Vec3 known;
     float share = 1.0f;
     bool reflection_only = false;
-    if (m.metallic < 1.0f && !is_black(m.base_color) && !(kGlass && m.transmission > 0.0f) &&
+    if (m.metallic < 1.0f && !is_black(diffuse_color(m)) && !(kGlass && m.transmission > 0.0f) &&
         cached_light(f, r, s, hit, mirrored, known)) {
         const float cos_o = dot(s.ns, wo);
-        light = light + throughput * m.base_color * known * diffuse_transmission(m, cos_o);
+        light = light + throughput * diffuse_color(m) * known * diffuse_part(m, cos_o);
         reflection_only = true;
-        share = f_clamp(max_component(throughput * specular_albedo(m, cos_o)), kLeastSurvival, 1.0f);
-        if (m.metallic <= 0.0f && m.specular <= 0.0f) share = 0.0f;
+        share = f_clamp(max_component(throughput * specular_part(m, cos_o)), kLeastSurvival, 1.0f);
+        if (!is_glossy(m)) share = 0.0f;
     }
     if (depth >= last || !scatters(m) || path_sample(key, kDimGoOn + depth).x >= share) return light;
-    ShadingPoint x = shading_point(s.position, s.ng, s.ns, wo, m);
+    FastPoint x = fast_point(s.position, s.ng, s.ns, wo, m);
     if (reflection_only) {
-        x.brdf.diffuse = 0.0f;
-        x.brdf.p_spec = 1.0f;
+        x.brdf = without_diffuse(x.brdf);
     }
     origin = sample.origin = x.origin;
     const float opaque = kGlass ? 1.0f - m.transmission : 1.0f;
@@ -645,7 +650,7 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
         const SunLight sun = sun_light(f, x, path_sample(key, kDimSunLater + depth * 2u + 1u));
         sample.valid = sun.valid;
         sample.to_light = sun.direction * kSunDistance;
-        sample.radiance = throughput * (m.base_color * sun.diffuse + sun.specular) * (1.0f / (share * sun_share));
+        sample.radiance = throughput * (diffuse_color(m) * sun.diffuse + sun.specular) * (1.0f / (share * sun_share));
         if (kGlass) sample.radiance = sample.radiance * opaque;
         if (kAirMatters && sample.valid)
             sample.radiance = sample.radiance * transmitted(f, r, medium, x.origin, sun.direction, 1e30f);
@@ -660,7 +665,7 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
         sample.valid = value.target > 0.0f;
         sample.to_light = value.direction * value.distance;
         sample.radiance =
-            throughput * (m.base_color * value.diffuse + value.specular) * l.emission * (c.weight / (share * lamp_share));
+            throughput * (diffuse_color(m) * value.diffuse + value.specular) * l.emission * (c.weight / (share * lamp_share));
         if (kGlass) sample.radiance = sample.radiance * opaque;
         if (kAirMatters && sample.valid)
             sample.radiance = sample.radiance * transmitted(f, r, medium, x.origin, value.direction, value.distance);
@@ -686,7 +691,7 @@ static Vec3 scatter_once(constant FastParams& f, constant FastBindings& r, RayHi
     direction = to_world(x.basis, wi);
     if (!(x.brdf.wo.z > 0.0f && wi.z > 0.0f && dot(s.ng, direction) > 0.0f)) return light;
     const BrdfTerms terms = eval_brdf_terms(m, x.brdf, wi);
-    const Vec3 carried = throughput * (m.base_color * terms.diffuse + terms.specular) * (wi.z / (terms.pdf * share));
+    const Vec3 carried = throughput * (diffuse_color(m) * terms.diffuse + terms.specular) * (wi.z / (terms.pdf * share));
     const float survival = f_clamp(max_component(carried), kLeastSurvival, 1.0f);
     if (!(terms.pdf > 0.0f) || is_black(carried) || lobe.y >= survival) return light;
     pdf = terms.pdf;

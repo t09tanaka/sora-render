@@ -482,6 +482,14 @@ SceneDelta& SceneDelta::set_spot(Handle<MaterialDesc> h, SpotDesc spot) {
     return *this;
 }
 
+SceneDelta& SceneDelta::edit_material(Handle<MaterialDesc> h, MaterialEdit edit) {
+    ops_.push_back(EditMaterial{h, edit});
+    return *this;
+}
+SceneDelta& SceneDelta::expect_changes(Handle<MaterialDesc> h, MaterialChanges changes) {
+    ops_.push_back(ExpectChanges{h, changes});
+    return *this;
+}
 SceneDelta& SceneDelta::set_camera_visible(Handle<MaterialDesc> h, bool visible) {
     ops_.push_back(SetCameraVisible{h, visible});
     return *this;
@@ -595,6 +603,21 @@ Snapshot SceneSession::commit(const SceneDelta& delta) {
                     else next->hidden_from_camera.insert(e.h.index);
                     dirty |= DirtyBits::Material;
                 },
+                [&](const SceneDelta::EditMaterial& e) {
+                    require(next->materials, e.h.index, e.h.generation, "material");
+                    MaterialDesc& m = *next->materials[e.h.index].value;
+                    m.base_color = e.value.base_color.value_or(m.base_color);
+                    m.emission = e.value.emission.value_or(m.emission);
+                    m.opacity = e.value.opacity.value_or(m.opacity);
+                    validate(m);
+                    dirty |= DirtyBits::Material;
+                },
+                [&](const SceneDelta::ExpectChanges& e) {
+                    require(next->materials, e.h.index, e.h.generation, "material");
+                    if (e.value == MaterialChanges{}) next->changing.erase(e.h.index);
+                    else next->changing[e.h.index] = e.value;
+                    dirty |= DirtyBits::Material;
+                },
             },
             op);
     }
@@ -621,7 +644,7 @@ bool same_world(const SceneState& a, const SceneState& b) {
     return &a == &b || (a.environment == b.environment && a.meshes == b.meshes && a.materials == b.materials &&
                         a.instances == b.instances && a.textures == b.textures &&
                         a.environment_map == b.environment_map && a.fog == b.fog && a.sun == b.sun &&
-                        a.spots == b.spots && a.hidden_from_camera == b.hidden_from_camera);
+                        a.spots == b.spots && a.hidden_from_camera == b.hidden_from_camera && a.changing == b.changing);
 }
 
 std::uint32_t features(const SceneState& state) {
@@ -637,12 +660,18 @@ std::uint32_t features(const SceneState& state) {
         if (state.hidden_from_camera.contains(slot.value->material.index)) bits |= kFeatureHidden;
         if (!is_drawn(*slot.value)) continue;
         const MaterialDesc& m = *state.materials[slot.value->material.index].value;
+        const auto change = state.changing.find(slot.value->material.index);
+        const MaterialChanges later = change != state.changing.end() ? change->second : MaterialChanges{};
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
-        if (!is_black(m.emission) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
-        if (m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
+        if ((later.emission || !is_black(m.emission)) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
+        if (later.opacity || m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
         if (m.clearcoat > 0.0f || m.subsurface > 0.0f || m.sheen > 0.0f || m.anisotropy > 0.0f || m.multiscatter > 0.0f)
             bits |= kFeatureLayers;
+        if (m.clearcoat > 0.0f || m.sheen > 0.0f || m.multiscatter > 0.0f || (m.subsurface > 0.0f && m.thin == 0u))
+            bits |= kFeatureCoating;
+        if (m.anisotropy > 0.0f) bits |= kFeatureAnisotropy;
+        if (lets_light_through(m)) bits |= kFeatureSheets;
         if (rough_glass(m)) bits |= kFeatureRoughGlass;
         if (is_pane(m)) bits |= kFeaturePanes;
         for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex, m.normal_tex})
@@ -659,17 +688,18 @@ bool same_lighting(const SceneState& a, const SceneState& b) {
         const bool drawn = slot < s.instances.size() && s.instances[slot].value && is_drawn(*s.instances[slot].value);
         return drawn ? s.materials[s.instances[slot].value->material.index].value->emission : vec3(0.0f);
     };
-    // The image that colours the light, or null.
-    const auto image = [](const SceneState& s, std::size_t slot) -> const TextureDesc* {
-        const std::uint32_t texture = s.materials[s.instances[slot].value->material.index].value->emission_tex;
+    // The image that colours the light or has the holes in it, or null.
+    const auto image = [](const SceneState& s, std::uint32_t texture) -> const TextureDesc* {
         return texture == kNoTexture ? nullptr : s.textures[texture].value->data.get();
     };
     for (std::size_t slot = 0; slot < std::max(a.instances.size(), b.instances.size()); ++slot) {
         const Vec3 light = emission(a, slot);
         if (!(light == emission(b, slot))) return false;
         if (is_black(light)) continue;
-        if (image(a, slot) != image(b, slot)) return false;
         const Instance &x = *a.instances[slot].value, &y = *b.instances[slot].value;
+        const MaterialDesc &m = *a.materials[x.material.index].value, &n = *b.materials[y.material.index].value;
+        if (m.opacity != n.opacity || m.alpha_cutoff != n.alpha_cutoff) return false;
+        if (image(a, m.emission_tex) != image(b, n.emission_tex) || image(a, m.base_color_tex) != image(b, n.base_color_tex)) return false;
         if (!(x.transform == y.transform && a.meshes[x.mesh.index].value == b.meshes[y.mesh.index].value)) return false;
     }
     return true;

@@ -7,6 +7,7 @@
 #include "sora/shared/filter.h"
 #include "sora/shared/lights.h"
 #include "sora/shared/manifold.h"
+#include "sora/shared/layered_point.h"
 #include "sora/shared/restir.h"
 #include "sora/shared/shutter.h"
 #include "sora/shared/texture.h"
@@ -41,6 +42,12 @@ __attribute__((device)) float use_layers(sora::Material m, sora::Vec3 wo, sora::
     const sora::BrdfSample s = sora::sample_surface(m, sora::to_local(f, wo), 1.0f / m.ior, u.x, u);
     const sora::PaneCrossing c = sora::cross_face(sora::begin_crossing(), m, 1.0f, u.y, sora::crosses(m));
     return s.pdf + sora::luminance(s.weight * sora::end_crossing(c));
+}
+
+__attribute__((device)) float use_layers(sora::LayeredPoint x, sora::LightTriangle light, sora::Sample2 u) {
+    const sora::Vec3 wi = sora::sample_direction(sora::without_diffuse(x.brdf), u.x, u);
+    return sora::light_contribution(x, light, u.x, u.y, 32.0f).target + sora::eval_brdf_terms(x.material, x.brdf, wi).pdf +
+           sora::light_target(sora::target_point(x), light, u.x, u.y, 32.0f) + sora::layered_roughness(x.material, wi.z);
 }
 
 __attribute__((device)) float use_fast_headers(sora::ShadingPoint x, sora::LightTriangle light, sora::u32 i) {

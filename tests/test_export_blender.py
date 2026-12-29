@@ -174,6 +174,188 @@ scene.render.resolution_x, scene.render.resolution_y = 160, 90
 bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
 """
 
+# Two plates of which one fades out and the other one starts to glow, in a colour that is brighter than 1. The first one
+# is shown in no viewport, the animation is to be taken all the same.
+FADING_SCENE = """
+import sys, bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.fps, scene.frame_start, scene.frame_end = 10, 1, 11
+
+def plate(name, x):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(x - 1, 0, -1), (x + 1, 0, -1), (x + 1, 0, 1), (x - 1, 0, 1)], [], [[0, 1, 2, 3]])
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    material = bpy.data.materials.new(name)
+    if material.node_tree is None:
+        material.use_nodes = True
+    mesh.materials.append(material)
+    return obj, material.node_tree.nodes["Principled BSDF"].inputs
+
+def key(socket, *keys):
+    for frame, value in keys:
+        socket.default_value = value
+        socket.keyframe_insert("default_value", frame=frame)
+
+fading, inputs = plate("fading", -1.1)
+inputs["Base Color"].default_value = (0.5, 0.25, 0.125, 1)
+key(inputs["Alpha"], (4, 1.0), (8, 0.0))
+key(inputs["Roughness"], (1, 0.2), (11, 0.8))
+fading.hide_viewport = True
+_, inputs = plate("glowing", 1.1)
+inputs["Emission Color"].default_value = (2, 1, 0, 1)
+key(inputs["Emission Strength"], (1, 0.0), (11, 5.0))
+spare, inputs = plate("written", 9)  # its material is that of a text
+key(inputs["Alpha"], (1, 1.0), (11, 0.5))
+text = bpy.data.objects.new("text", bpy.data.curves.new("text", "FONT"))
+text.data.body, text.location = "a", (9, 0, 0)
+text.data.materials.append(bpy.data.materials["written"])
+scene.collection.objects.link(text)
+bpy.data.objects.remove(spare)
+camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
+camera.location, camera.rotation_euler = (0, -6, 0), (1.5707963, 0, 0)
+scene.collection.objects.link(camera)
+scene.camera = camera
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+
+# Meshes whose materials only baking carries over: a sphere without UVs (noise through a ramp, noise, bumps), a metal
+# plate with UVs beyond the image, which has an image with alpha, and two plates that share a material. A rotated second
+# UV map of the last one is not the one that counts. A noise_metal plate keeps its alone.
+BAKED_SCENE = """
+import sys, bpy, bmesh
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+def add(name, mesh, x, material):
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = (x, 0, 0)
+    scene.collection.objects.link(obj)
+    if material is not None:
+        mesh.materials.append(material)
+    return obj
+
+def plate(name, x, material, uvs=None):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(-0.5, 0, -0.5), (0.5, 0, -0.5), (0.5, 0, 0.5), (-0.5, 0, 0.5)], [], [[0, 1, 2, 3]])
+    if uvs:
+        layer = mesh.uv_layers.new(name="UVMap")
+        for corner, uv in zip(layer.uv, uvs):
+            corner.vector = uv
+    return add(name, mesh, x, material)
+
+def material(name):
+    m = bpy.data.materials.new(name)
+    if m.node_tree is None:
+        m.use_nodes = True
+    return m, m.node_tree, m.node_tree.nodes["Principled BSDF"]
+
+def noise(tree, scale):
+    node = tree.nodes.new("ShaderNodeTexNoise")
+    node.inputs["Scale"].default_value = scale
+    return node
+
+def ramp(tree, low, high):
+    node = tree.nodes.new("ShaderNodeValToRGB")
+    node.color_ramp.elements[0].position, node.color_ramp.elements[1].position = 0.35, 0.65
+    node.color_ramp.elements[0].color, node.color_ramp.elements[1].color = (*low, 1), (*high, 1)
+    tree.links.new(noise(tree, 4).outputs["Fac"], node.inputs["Fac"])
+    return node
+
+clay, tree, shader = material("clay")
+tree.links.new(ramp(tree, (0.2, 0.05, 0.05), (0.8, 0.05, 0.05)).outputs["Color"], shader.inputs["Base Color"])
+tree.links.new(noise(tree, 6).outputs["Fac"], shader.inputs["Roughness"])
+bump = tree.nodes.new("ShaderNodeBump")
+bump.inputs["Distance"].default_value = 0.1
+tree.links.new(noise(tree, 8).outputs["Fac"], bump.inputs["Height"])
+tree.links.new(bump.outputs["Normal"], shader.inputs["Normal"])
+ball = bpy.data.meshes.new("ball")
+bm = bmesh.new()
+bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.5)
+bm.to_mesh(ball)
+bm.free()
+while ball.uv_layers:
+    ball.uv_layers.remove(ball.uv_layers[0])
+add("ball", ball, -1.8, clay)
+
+gold, tree, shader = material("gold")
+shader.inputs["Metallic"].default_value = 1
+tree.links.new(ramp(tree, (0.6, 0.4, 0.1), (0.9, 0.7, 0.2)).outputs["Color"], shader.inputs["Base Color"])
+holes = bpy.data.images.new("holes", 2, 2, alpha=True, is_data=True)
+holes.pixels = [0, 0.8, 0, 0.5] * 4
+holes.pack()
+image = tree.nodes.new("ShaderNodeTexImage")
+image.image = holes
+split = tree.nodes.new("ShaderNodeSeparateColor")
+tree.links.new(image.outputs["Color"], split.inputs["Color"])
+tree.links.new(split.outputs["Green"], shader.inputs["Roughness"])
+plate("metal", -0.6, gold, ((0, 0), (3, 0), (3, 3), (0, 3)))
+
+both, tree, shader = material("both")
+tree.links.new(ramp(tree, (0.1, 0.3, 0.1), (0.1, 0.9, 0.1)).outputs["Color"], shader.inputs["Base Color"])
+full = ((0, 0), (1, 0), (1, 1), (0, 1))
+plate("first", 0.6, both, full)
+second = plate("second", 1.8, both, full)
+turned = second.data.uv_layers.new(name="turned")
+for corner, uv in zip(turned.uv, full[1:] + full[:1]):
+    corner.vector = uv
+turned.active_render = True
+second.hide_set(True)
+
+# Three objects of one mesh with a procedural and a plain slot, the last one with a modifier. The plain material is
+# on the lamp-side plate, too, and the alpha of the procedural one fades.
+steel, tree, shader = material("steel")
+tree.links.new(noise(tree, 4).outputs["Fac"], shader.inputs["Roughness"])
+tree.links.new(noise(tree, 5).outputs["Fac"], shader.inputs["Metallic"])
+for frame, value in ((1, 1.0), (2, 0.5)):
+    shader.inputs["Alpha"].default_value = value
+    shader.inputs["Alpha"].keyframe_insert("default_value", frame=frame)
+plain, _, _ = material("plain")
+pair = plate("pair_a", -1.8, steel, full).data
+pair.materials.append(plain)
+pair.polygons[0].material_index = 0
+bm = bmesh.new()
+bm.from_mesh(pair)
+copy = bmesh.ops.duplicate(bm, geom=list(bm.faces))
+for face in (f for f in copy["geom"] if isinstance(f, bmesh.types.BMFace)):
+    face.material_index = 1
+    bmesh.ops.translate(bm, verts=list(face.verts), vec=(0, 0, 1.1))
+bm.to_mesh(pair)
+bm.free()
+add("pair_b", pair, -0.6, None)
+add("pair_c", pair, 0.6, None).modifiers.new("solid", "SOLIDIFY")
+plate("other", 1.8, plain, full).location.z = 1.1
+
+lamp = bpy.data.lights.new("lamp", "AREA")
+lamp.energy, lamp.size = 200, 2.0
+light = add("lamp", lamp, 0, None)
+light.location, light.rotation_euler = (0, -4, 0), (1.5707963, 0, 0)
+camera = add("camera", bpy.data.cameras.new("camera"), 0, None)
+camera.location, camera.rotation_euler = (0, -6, 0), (1.5707963, 0, 0)
+scene.camera = camera
+scene.frame_start, scene.frame_end = 1, 2
+scene.render.resolution_x, scene.render.resolution_y = 160, 90
+bpy.context.view_layer.objects.active = bpy.data.objects["pair_c"]
+bpy.ops.object.mode_set(mode="EDIT")  # as a file may be saved
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+
+# Prints the size, the mean, the lowest and the highest value of the channels of PNGs, as they are in the file.
+STATS = """
+import json, sys, bpy
+import numpy as np
+stats = {}
+for path in sys.argv[sys.argv.index("--") + 1:]:
+    image = bpy.data.images.load(path)
+    image.alpha_mode = "CHANNEL_PACKED"
+    pixels = np.empty(4 * image.size[0] * image.size[1], dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    pixels = pixels.reshape(-1, 4)
+    stats[path] = [list(image.size)] + [[float(v) for v in f(pixels, axis=0)] for f in (np.mean, np.min, np.max)]
+print("STATS", json.dumps(stats))
+"""
+
 # A studio at 30 frames per second, seen from the front, from left to right: a plate with a mirror modifier whose shape key
 # lifts it, a plate on a bone with a driven shape key, a smaller one with such a key but no bone, and a plate that is
 # rendered in frames 1 to 4 and from 8 on, with a child that always is. A lamp hangs in the picture, a second one shines from frame 6 on. The world is a gradient.
@@ -483,10 +665,115 @@ class Visibility(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<2B", binary, values["byteOffset"]), (1, 0))
 
 
+def read_glb(data):
+    size = struct.unpack_from("<I", data, 12)[0]
+    return json.loads(data[20:20 + size]), data[28 + size:]
+
+
+def read_accessor(document, binary, index):
+    accessor = document["accessors"][index]
+    count = accessor["count"] * {"SCALAR": 1, "VEC4": 4}[accessor["type"]]
+    offset = document["bufferViews"][accessor["bufferView"]]["byteOffset"]
+    return list(struct.unpack_from(f"<{count}f", binary, offset))
+
+
+def animated(document, binary):
+    """pointer -> (times, values) of the animation."""
+    animation, = document["animations"]
+    tracks = {}
+    for channel in animation["channels"]:
+        sampler = animation["samplers"][channel["sampler"]]
+        pointer = channel["target"]["extensions"]["KHR_animation_pointer"]["pointer"]
+        tracks[pointer] = tuple(read_accessor(document, binary, sampler[k]) for k in ("input", "output"))
+    return tracks
+
+
+class MaterialTracks(unittest.TestCase):
+    def test_keys_that_linear_interpolation_needs(self):
+        self.assertEqual(exporter.thinned([1, 1, 1, 0.5, 0, 0, 0], 2), [(0, 1), (1, 1), (1.5, 0.5), (2, 0), (3, 0)])
+        self.assertEqual(exporter.thinned([3], 2), [(0, 3)])
+
+    def test_the_file_gets_the_tracks(self):
+        document = {"asset": {"version": "2.0"}, "buffers": [{"byteLength": 4}], "bufferViews": [], "accessors": [],
+                    "extensionsUsed": ["KHR_materials_emissive_strength"],
+                    "materials": [{"name": "a"}, {"name": "b", "alphaMode": "MASK",
+                                                  "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.25, 1, 0.3]}}]}
+        text = json.dumps(document).encode()
+        text += b" " * (-len(text) % 4)
+        warnings = []
+        tracks = {"a": {"emission": ([1, 0.5, 0], [(0, 0.0), (1, 4.0)])},
+                  "b": {"alpha": [(0, 1.0), (0.5, 0.25)]}, "c": {"alpha": [(0, 1.0)]}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.glb"
+            path.write_bytes(struct.pack("<4sIIII", b"glTF", 2, 32 + len(text), len(text), 0x4E4F534A) + text +
+                             struct.pack("<II", 4, 0x004E4942) + b"abcd")
+            exporter.finish_glb(path, {}, warnings, tracks)
+            after, binary = read_glb(path.read_bytes())
+        self.assertEqual(warnings, ["c: its animation is lost, the .glb has no material of that name"])
+        self.assertEqual(sorted(after["extensionsUsed"]), ["KHR_animation_pointer", "KHR_materials_emissive_strength"])
+        self.assertEqual(after["materials"][0], {"name": "a", "emissiveFactor": [1, 0.5, 0], "extensions": {
+            "KHR_materials_emissive_strength": {"emissiveStrength": 0.0}}})
+        self.assertEqual(after["materials"][1], {"name": "b", "alphaMode": "MASK",
+                                                 "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.25, 1, 1.0]}})
+        self.assertEqual(animated(after, binary), {
+            "/materials/0/extensions/KHR_materials_emissive_strength/emissiveStrength": ([0, 1], [0, 4]),
+            "/materials/1/pbrMetallicRoughness/baseColorFactor": ([0, 0.5], [0.5, 0.25, 1, 1, 0.5, 0.25, 1, 0.25])})
+        self.assertEqual({s["interpolation"] for s in after["animations"][0]["samplers"]}, {"LINEAR"})
+        self.assertEqual(after["buffers"][0]["byteLength"], len(binary))
+
+
+class Procedural(unittest.TestCase):
+    setUp = Materials.setUp
+    image = Materials.image
+
+    def inputs(self):
+        return exporter.procedural_inputs(self.material)
+
+    def test_images_that_are_written_need_no_baking(self):
+        self.assertEqual(self.inputs(), [])
+        packed = self.image()
+        bumps = Node("NORMAL_MAP", ("Strength",), space="TANGENT").link("Color", self.image())
+        split = Node("SEPARATE_COLOR").link(0, packed)
+        self.shader.link("Base Color", Node("REROUTE").link(0, self.image())).link("Roughness", split, "Green")
+        self.shader.link("Normal", bumps, "Normal")
+        self.assertEqual(self.inputs(), [])
+
+    def test_what_is_procedural(self):
+        split = Node("SEPARATE_COLOR").link(0, self.image())
+        world = Node("NORMAL_MAP", ("Strength",), space="WORLD").link("Color", self.image())
+        for name, node, output in (("Base Color", Node("MIX"), "Result"), ("Base Color", Node("VALTORGB"), "Color"),
+                                   ("Base Color", self.image(), "Alpha"), ("Roughness", Node("TEX_NOISE"), "Fac"),
+                                   ("Roughness", split, "Red"), ("Normal", Node("BUMP"), "Normal"), ("Normal", world, "Normal"),
+                                   ("Base Color", self.image(source="TILED"), "Color")):
+            self.setUp()
+            self.shader.link(name, node, output)
+            self.assertEqual(self.inputs(), [name], (name, node.type, output))
+        # Images that something moves on the surface.
+        for node, output, baked in (("MAPPING", "Vector", True), ("TEX_COORD", "Generated", True), ("TEX_COORD", "UV", False),
+                                    ("UVMAP", "UV", False)):
+            self.setUp()
+            image = self.image()
+            image.link("Vector", Node(node), output)
+            self.shader.link("Base Color", image)
+            self.assertEqual(self.inputs(), ["Base Color"] if baked else [], (node, output))
+        self.setUp()
+        self.shader.link("Metallic", Node("TEX_NOISE"), "Fac")  # alone, it does not make a material bake
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(exporter.procedural_inputs(SimpleNamespace(name="old", node_tree=None)), [])
+
+
 class Math(unittest.TestCase):
     def test_arguments_after_the_separator(self):
         args = exporter.parse_args(["blender", "-b", "x.blend", "-P", "s.py", "--", "--out", "d", "--frame-end", "9"])
         self.assertEqual((args.out, args.frame_start, args.frame_end), (Path("d"), None, 9))
+        self.assertEqual((args.bake_procedural, args.bake_res), (False, 1024))
+
+    def test_bake_resolution_has_limits(self):
+        for side in (16, 16384):
+            self.assertEqual(exporter.parse_args(["--", "--out", "d", "--bake-res", str(side)]).bake_res, side)
+        for side in (15, 16385):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                exporter.parse_args(["--", "--out", "d", "--bake-res", str(side)])
 
     def test_radiance_keeps_the_power(self):
         self.assertAlmostEqual(exporter.area_radiance(10, 2) * math.pi * 2, 10)
@@ -520,6 +807,139 @@ class EndToEnd(unittest.TestCase):
         result = subprocess.run([str(c) for c in command], capture_output=True, text=True, timeout=600)
         self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-3000:])
         return result
+
+    def export(self, directory, scene, name, *options):
+        """Builds <name>.blend with a script and exports it; returns the folder of the files."""
+        build, blend, out = directory / f"{name}.py", directory / f"{name}.blend", directory / f"export{len(options)}"
+        blender = (BLENDER, "-b", "--factory-startup", "--python-exit-code", "1")
+        if not blend.is_file():
+            build.write_text(scene)
+            self.run_checked(*blender, "-P", build, "--", blend)
+        self.run_checked(*blender[:3], blend, *blender[3:], "-P", ROOT / "scripts" / "export_blender_to_sora.py",
+                         "--", "--out", out, *options)
+        return out
+
+    def test_materials_fade_and_glow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = self.export(Path(directory), FADING_SCENE, "fading")
+            report = json.loads((out / "fading.export.json").read_text())
+            self.assertNotIn("baked", report)
+            self.assertIn("fading: the animation of its Roughness is lost, it stays as in the first frame",
+                          report["warnings"])
+            document, binary = read_glb((out / "fading.glb").read_bytes())
+            result = self.run_checked(CLI, "--gltf", out / "fading.glb", "--shot-json", out / "fading.sora_shot.json",
+                                      "--mode", "fast", "--strict", "--width", 160, "--height", 90, "--frames", 11,
+                                      "--out-hdr", out / "f.bin")
+            self.assertNotIn("KHR_animation_pointer", result.stderr)
+            first, last = (struct.unpack(f"<{160 * 90 * 3}f", (out / f"f_{k:04d}.bin").read_bytes()) for k in (0, 10))
+            glow = [sum(image[3 * (45 * 160 + x)] for x in range(100, 110)) / 10 for image in (first, last)]
+            self.assertAlmostEqual(glow[1] - glow[0], 10, delta=0.1)  # red: 5 times the 2 of the colour
+        names = [m["name"] for m in document["materials"]]
+        fading, glowing = (names.index(n) for n in ("fading", "glowing"))
+        material = document["materials"][fading]
+        self.assertEqual(material["alphaMode"], "BLEND")
+        for value, expected in zip(material["pbrMetallicRoughness"]["baseColorFactor"], [0.5, 0.25, 0.125, 1]):
+            self.assertAlmostEqual(value, expected, places=4)
+        material = document["materials"][glowing]
+        self.assertEqual((material["emissiveFactor"], material["extensions"]["KHR_materials_emissive_strength"]),
+                         ([1, 0.5, 0], {"emissiveStrength": 0}))
+        tracks = animated(document, binary)
+        self.assertEqual(len(tracks), 3)
+        self.assertIn(f"/materials/{names.index('written')}/pbrMetallicRoughness/baseColorFactor", tracks)
+        times, colors = tracks[f"/materials/{fading}/pbrMetallicRoughness/baseColorFactor"]
+        alpha = colors[3::4]
+        # It rests until frame 4 and from frame 8 on: the first, the last, and the frames in between.
+        for value, expected in zip(times, [0, 0.3, 0.4, 0.5, 0.6, 0.7, 1]):
+            self.assertAlmostEqual(value, expected, places=5)
+        self.assertEqual((alpha[0], alpha[1], alpha[-2], alpha[-1]), (1, 1, 0, 0))
+        self.assertAlmostEqual(alpha[3], 0.5, places=4)
+        times, strengths = tracks[f"/materials/{glowing}/extensions/KHR_materials_emissive_strength/emissiveStrength"]
+        self.assertEqual((len(times), strengths[0], strengths[-1]), (11, 0, 10))  # 5 times the 2 of the colour
+        for sampler in document["animations"][0]["samplers"]:
+            accessor = document["accessors"][sampler["input"]]
+            times = read_accessor(document, binary, sampler["input"])
+            self.assertEqual((accessor["min"], accessor["max"]), ([times[0]], [times[-1]]))
+
+    def test_procedural_materials_are_baked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            plain = self.export(d, BAKED_SCENE, "baked")
+            report = json.loads((plain / "baked.export.json").read_text())
+            self.assertEqual((report["textures"], "baked" in report), (1, False))  # the image of the metal plate
+            self.assertIn("clay, Base Color: left out, only an image that is connected directly is supported",
+                          report["warnings"])
+
+            out = self.export(d, BAKED_SCENE, "baked", "--bake-procedural", "--bake-res", "64")
+            report = json.loads((out / "baked.export.json").read_text())
+            self.assertEqual(report["warnings"], [])
+            self.assertEqual(sorted(report["baked"]), ["both", "both.001", "clay", "gold", "steel", "steel.001"])
+            scene = json.loads((out / "baked.scene.json").read_text())
+            materials, textures = scene["materials"], scene["textures"]
+            self.assertEqual(set(materials["clay"]), {"base_color", "base_color_tex", "roughness", "roughness_tex",
+                                                      "normal_strength", "normal_texture"})
+            self.assertEqual(set(materials["gold"]), {"base_color", "base_color_tex", "roughness", "roughness_tex"})
+            self.assertEqual({materials[n]["base_color_tex"] for n in ("both", "both.001")},
+                             {"both_base_color", "both_001_base_color"})
+            self.assertEqual({k: t["color_space"] for k, t in textures.items()
+                              if k in ("clay_base_color", "clay_roughness", "clay_normal")},
+                             {"clay_base_color": "srgb", "clay_roughness": "linear", "clay_normal": "linear"})
+
+            stats = d / "stats.py"
+            stats.write_text(STATS)
+            paths = {k: str(out / t["image"]) for k, t in textures.items()}
+            result = self.run_checked(BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "-P", stats, "--",
+                                      *paths.values())
+            found = json.loads(next(x for x in result.stdout.splitlines() if x.startswith("STATS "))[6:])
+            found = {k: found[path] for k, path in paths.items()}
+            for name, (size, _, low, high) in found.items():
+                self.assertEqual(size, [64, 64], name)
+                if not name.startswith("gold_roughness"):  # which comes from an image of one colour
+                    self.assertGreater(max(h - l for l, h in zip(low[:3], high[:3])), 0.05, name)
+
+            def srgb(x):
+                return 1.055 * x ** (1 / 2.4) - 0.055
+            # The ramps, as sRGB; what no face covers stays black.
+            for name, channel, low, high in (("clay_base_color", 0, 0.2, 0.8), ("gold_base_color", 0, 0.6, 0.9),
+                                             ("both_base_color", 1, 0.3, 0.9), ("both_001_base_color", 1, 0.3, 0.9)):
+                _, mean, _, top = found[name]
+                self.assertLess(top[channel], srgb(high) + 0.01, name)
+                self.assertGreater(top[channel], srgb(low) + 0.05, name)
+                self.assertGreater(mean[channel], 0.25, name)
+            # Both plates are covered all over, with what they looked like.
+            for name in ("both_base_color", "both_001_base_color"):
+                _, _, low, _ = found[name]
+                self.assertGreater(low[1], srgb(0.3) - 0.01, name)
+                self.assertAlmostEqual(low[0], srgb(0.1), delta=0.01)
+            _, mean, low, high = found["clay_roughness"]
+            self.assertEqual((low[0], high[0]), (low[1], high[1]))  # grey
+            self.assertTrue(0.2 < high[1] < 1, high)
+            _, mean, _, _ = found["clay_normal"]
+            for value, expected, delta in zip(mean, (0.5, 0.5, 0.95), (0.06, 0.06, 0.08)):
+                self.assertAlmostEqual(value, expected, delta=delta)
+            _, mean, _, _ = found["gold_roughness"]
+            self.assertGreater(mean[1], 0.5)  # 0.8 wherever the plate is
+
+            self.assertEqual(set(materials["steel"]), {"roughness", "roughness_tex", "metallic", "metallic_tex"})
+            self.assertNotIn("plain", materials)
+            document, binary = read_glb((out / "baked.glb").read_bytes())
+            names = [m["name"] for m in document["materials"]]
+            used = {node["name"]: sorted(names[p["material"]] for p in document["meshes"][node["mesh"]]["primitives"])
+                    for node in document["nodes"] if node.get("name", "").startswith("pair_")}
+            # The two that look alike share one set; the one with a modifier has its own.
+            self.assertEqual(used["pair_a"], used["pair_b"])
+            self.assertEqual(sorted(used["pair_a"] + used["pair_c"]), ["plain", "plain", "steel", "steel.001"])
+            # Both copies keep the animation.
+            self.assertEqual(set(animated(document, binary)),
+                             {f"/materials/{names.index(n)}/pbrMetallicRoughness/baseColorFactor"
+                              for n in ("steel", "steel.001")})
+            meshes = {node["name"]: document["meshes"][node["mesh"]] for node in document["nodes"] if "mesh" in node}
+            for name in ("ball", "metal", "first", "second"):
+                self.assertIn("TEXCOORD_0", meshes[name]["primitives"][0]["attributes"], name)
+            for name in ("ball", "metal"):  # which only have the new UVs
+                self.assertNotIn("TEXCOORD_1", meshes[name]["primitives"][0]["attributes"], name)
+            result = self.run_checked(CLI, "--scene-file", out / "baked.scene.json", "--shot-json",
+                                      out / "baked.sora_shot.json", "--width", 160, "--height", 90, "--dry-run", "--strict")
+            self.assertNotIn("changes nothing", result.stderr)
 
     def test_rigged_scene_renders_and_moves(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -781,10 +781,11 @@ const MaterialDesc kPlainFloor = make_material(vec3(0.5f), 0.6f);
 Snapshot fast_scene(const std::string& what) {
     Stage s;
     auto floor = kPlainFloor;
-    if (what == "textures") {
+    if (what == "textures" || what.starts_with("wet textures")) {
         floor = make_material(vec3(1.0f), 1.0f);
         floor.base_color_tex = s.texture({2, 2, {}, {200, 180, 90, 255, 40, 60, 90, 255, 40, 60, 90, 255, 200, 180, 90, 255}});
         floor.roughness_tex = s.texture({2, 1, {0, 0.1f, 0, 1, 0, 0.9f, 0, 1}, {}});
+        if (what != "textures") floor.clearcoat = 1, floor.clearcoat_roughness = what == "wet textures" ? 0.15f : what == "wet textures, dull" ? 0.49f : 1.0f;
     }
     add_room(s, floor);
     // Light that is focused by glass comes in rare bright paths. Other light keeps them from deciding the comparison.
@@ -816,9 +817,10 @@ Snapshot fast_scene(const std::string& what) {
         s.add(make_box(), make_glass(1.5f, {0.5f, 0.1f, 2.0f}), translation({0, 1, 1.5f}) * scaling({2.5f, 1.6f, 0.1f}));
     } else if (what == "glass ball") {
         s.add(make_sphere(4), make_glass(1.5f, {0.1f, 0.5f, 1.0f}), translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
-    } else if (what == "half glass") {
+    } else if (what == "half glass" || what == "half glass with layers") {
         auto m = make_material({0.2f, 0.5f, 0.8f}, 0.4f);
         m.transmission = 0.4f;
+        if (what == "half glass with layers") m.clearcoat = 0.8f, m.clearcoat_roughness = 0.2f, m.sheen = 0.5f, m.subsurface = 0.5f;
         s.add(make_sphere(4), m, translation({-0.8f, 0.7f, 0}) * scaling(vec3(0.7f)));
     } else if (what == "mostly glass") {
         auto m = make_material({0.2f, 0.5f, 0.8f}, 0.4f);
@@ -858,9 +860,9 @@ void test_fast_against_reference() {
             CHECK(brightest(out) < 3 * brightest(expected));
         }
     };
-    for (const char* what : {"nothing", "textures", "glowing texture", "leaf", "veiled card", "sky", "fog"})
+    for (const char* what : {"nothing", "textures", "wet textures", "wet textures, dull", "wet textures, dullest", "glowing texture", "leaf", "veiled card", "sky", "fog"})
         compare(what, fast_scene(what), 0.005, 0.03);
-    for (const char* what : {"glass pane", "glass ball", "half glass", "mostly glass"}) compare(what, fast_scene(what), 0.01, 0.06);
+    for (const char* what : {"glass pane", "glass ball", "half glass", "half glass with layers", "mostly glass"}) compare(what, fast_scene(what), 0.01, 0.06);
     compare("everything", everything(false), 0.01, 0.04);
     compare("everything moves", everything(true), 0.01, 0.04);
 }

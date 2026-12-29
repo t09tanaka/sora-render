@@ -240,7 +240,7 @@ void test_layered_materials() {
         CHECK(t[0].color == vec3(0.5f, 0.5f, 1.0f) && t[1].color.x < 0.5f && t[3].color.x > 0.5f);
     }
     CHECK(found == 2 && state.materials.size() == 3);
-    CHECK(features(state) == (kFeatureTextures | kFeatureNormalMaps | kFeatureLayers));
+    CHECK(features(state) == (kFeatureTextures | kFeatureNormalMaps | kFeatureLayers | kFeatureCoating | kFeatureAnisotropy | kFeatureSheets));
     CHECK(contains(complaint([&] { load(R"({"clearcoat": 2})"); }), "clearcoat"));
     CHECK(contains(complaint([&] { load(R"({"thin": 2})"); }), "thin"));
 }

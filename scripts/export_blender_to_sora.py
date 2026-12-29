@@ -16,8 +16,21 @@ and <name>.export.json (frame range, fps, converted lights and everything that w
 Every light becomes an emissive mesh of the same power, which the camera does not see. Objects whose "disable in renders"
 is animated come and go in the .glb by KHR_node_visibility. Images elsewhere and other nodes in between are not carried
 over.
+
+Keyframes (or drivers) of the Alpha and Emission Strength inputs of a Principled BSDF, if nothing is connected to them, go
+to the .glb by KHR_animation_pointer.
+
+    ... -- --out <dir> --bake-procedural [--bake-res 1024]
+
+bakes with Cycles what else feeds Base Color, Roughness or Normal (noise, ramps, mixes, bumps and so on) into images of
+--bake-res pixels square, which then go the way of all images; procedural Metallic is baked along with them. A mesh
+without UVs within [0, 1] gets new ones by Smart UV Project. A material is baked once per mesh; objects that share a mesh,
+without modifiers or materials of their own, share the images, too, and with them whatever differs between objects
+(Object Info, object and world coordinates).
+The .blend file stays as it is; the scene in memory does not, so do not save it after running this within Blender.
 """
 import argparse
+import contextlib
 import json
 import math
 import re
@@ -38,7 +51,13 @@ def parse_args(argv):
     parser.add_argument("--name", help="base name of the files; default: that of the .blend file")
     parser.add_argument("--frame-start", type=int, help="default: that of the scene")
     parser.add_argument("--frame-end", type=int, help="default: that of the scene")
-    return parser.parse_args(argv)
+    parser.add_argument("--bake-procedural", action="store_true",
+                        help="bake procedural base colour, roughness and normal into images")
+    parser.add_argument("--bake-res", type=int, default=1024, help="side of those images, 16 to 16384; default: 1024")
+    args = parser.parse_args(argv)
+    if not 16 <= args.bake_res <= 16384:
+        parser.error("--bake-res has to be from 16 to 16384")
+    return args
 
 
 def area_radiance(power, area):
@@ -181,16 +200,86 @@ def take_visibility(bpy, start, end, fps):
     return {name: changes(s, fps) for name, s in samples.items() if any(s) and not all(s)}
 
 
-def finish_glb(path, tracks, warnings):
+def thinned(samples, fps):
+    """The values, one per frame, that linear interpolation needs, with their times: the first, the last and all that
+    differ from a neighbour. So a value that rests does not start to move before its last frame."""
+    last = len(samples) - 1
+    return [(k / fps, v) for k, v in enumerate(samples)
+            if k == 0 or k == last or v != samples[k - 1] or v != samples[k + 1]]
+
+
+def take_material_tracks(bpy, start, end, fps, warnings):
+    """The animated Alpha and Emission Strength of the Principled BSDFs that are drawn:
+    name -> {"alpha": [(seconds, alpha)], "emission": (colour, [(seconds, strength)])}, for finish_glb()."""
+    moving = []  # (material, input)
+    materials = drawn_materials(bpy, [])  # its warnings are export_textures()' to give
+    for obj in bpy.context.scene.objects:  # text and curves become meshes in the .glb
+        if obj.type != "MESH" and not obj.hide_render:
+            materials.update((m.name, m) for m in used_materials(obj))
+    for material in materials.values():
+        shader = principled(material)
+        if shader is None:
+            continue
+        paths = {curve.data_path for curve in curves(material.node_tree)}
+        for socket in shader.inputs:
+            if socket.is_linked or socket.path_from_id("default_value") not in paths:
+                continue
+            if socket.name not in ("Alpha", "Emission Strength"):
+                warnings.append(f"{material.name}: the animation of its {socket.name} is lost, "
+                                "it stays as in the first frame")
+            elif socket.name == "Emission Strength" and shader.inputs["Emission Color"].is_linked:
+                warnings.append(f"{material.name}: the animation of its Emission Strength is lost, "
+                                "an Emission Color that is connected is not supported")
+            else:
+                moving.append((material, socket))
+    if not moving:
+        return {}
+    # Blender animates only what is shown, so something that certainly is holds all of these materials for a while.
+    mesh = bpy.data.meshes.new("sora_sampled")
+    for material in {m.name: m for m, _ in moving}.values():
+        mesh.materials.append(material)
+    holder = bpy.data.objects.new("sora_sampled", mesh)
+    bpy.context.scene.collection.objects.link(holder)
+    samples = [[] for _ in moving]
+    for frame in range(start, end + 1):
+        bpy.context.scene.frame_set(frame)
+        for values, (_, socket) in zip(samples, moving):
+            values.append(socket.default_value)
+    bpy.context.scene.frame_set(start)
+    tracks = {}
+    for values, (material, socket) in zip(samples, moving):
+        if socket.name == "Alpha":
+            values = [min(max(v, 0.0), 1.0) for v in values]
+        else:
+            color = list(principled(material).inputs["Emission Color"].default_value[:3])
+            peak = max(color)
+            if peak <= 0:
+                continue
+            scale = max(peak, 1.0)  # an emissiveFactor ends at 1, the strength takes the rest
+            color = [max(c, 0.0) / scale for c in color]
+            values = [max(v, 0.0) * scale for v in values]
+        if all(v == values[0] for v in values):
+            continue
+        track = tracks.setdefault(material.name, {})
+        if socket.name == "Alpha":
+            track["alpha"] = thinned(values, fps)
+        else:
+            track["emission"] = (color, thinned(values, fps))
+    bpy.data.objects.remove(holder)
+    bpy.data.meshes.remove(mesh)
+    return tracks
+
+
+def finish_glb(path, tracks, warnings, materials=None):
     """Makes one animation of all those in a .glb, since a scene has one timeline and sora-cli plays one animation, and
-    adds the tracks of take_visibility() to it, for KHR_node_visibility."""
+    adds to it the tracks of take_visibility(), for KHR_node_visibility, and those of take_material_tracks()."""
     data = path.read_bytes()
     size = struct.unpack_from("<I", data, 12)[0]
     document = json.loads(data[20:20 + size])
-    if not tracks and len(document.get("animations", [])) < 2:
+    if not tracks and not materials and len(document.get("animations", [])) < 2:
         return
     binary = bytearray(data[28 + size:28 + size + struct.unpack_from("<I", data, 20 + size)[0]])
-    nodes = document["nodes"]
+    nodes = document.get("nodes", [])
     channels, samplers, moved = [], [], set()
     for animation in document.pop("animations", []):
         for channel in animation["channels"]:
@@ -200,14 +289,27 @@ def finish_glb(path, tracks, warnings):
                 channels.append({**channel, "sampler": channel["sampler"] + len(samplers)})
         samplers += animation["samplers"]
 
-    def accessor(values, code, component_type, **more):
+    def accessor(values, code, component_type, kind="SCALAR", **more):
         binary.extend(b"\0" * (-len(binary) % 4))
         view = {"buffer": 0, "byteOffset": len(binary), "byteLength": struct.calcsize(f"<{len(values)}{code}")}
         binary.extend(struct.pack(f"<{len(values)}{code}", *values))
         document["bufferViews"].append(view)
         document["accessors"].append({"bufferView": len(document["bufferViews"]) - 1, "componentType": component_type,
-                                      "count": len(values), "type": "SCALAR", **more})
+                                      "count": len(values) // {"SCALAR": 1, "VEC4": 4}[kind], "type": kind, **more})
         return len(document["accessors"]) - 1
+
+    def use(*extensions):
+        used = document.setdefault("extensionsUsed", [])
+        used += [e for e in extensions if e not in used]
+
+    def animate(times, pointer, interpolation, *output):
+        """A channel of an extension; `output` are the arguments of the accessor() of its values."""
+        limits = [struct.unpack("<f", struct.pack("<f", t))[0] for t in (times[0], times[-1])]
+        samplers.append({"input": accessor(times, "f", 5126, min=limits[:1], max=limits[1:]),
+                         "output": accessor(*output), "interpolation": interpolation})
+        channels.append({"sampler": len(samplers) - 1,
+                         "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": pointer}}}})
+        use("KHR_animation_pointer")
 
     for name, track in tracks.items():
         index = next((i for i, n in enumerate(nodes) if n.get("name") == name and "mesh" in n), None)
@@ -224,15 +326,34 @@ def finish_glb(path, tracks, warnings):
                     channel["target"]["node"] = len(nodes) - 1
             index, node = len(nodes) - 1, nodes[-1]
         node.setdefault("extensions", {})["KHR_node_visibility"] = {"visible": track[0][1]}
-        times = [t for t, _ in track]
-        samplers.append({"input": accessor(times, "f", 5126, min=[struct.unpack("<f", struct.pack("<f", times[0]))[0]],
-                                           max=[struct.unpack("<f", struct.pack("<f", times[-1]))[0]]),
-                         "output": accessor([int(v) for _, v in track], "B", 5121), "interpolation": "STEP"})
-        pointer = f"/nodes/{index}/extensions/KHR_node_visibility/visible"
-        channels.append({"sampler": len(samplers) - 1,
-                         "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": pointer}}}})
-        used = document.setdefault("extensionsUsed", [])
-        used += [e for e in ("KHR_node_visibility", "KHR_animation_pointer") if e not in used]
+        use("KHR_node_visibility")
+        animate([t for t, _ in track], f"/nodes/{index}/extensions/KHR_node_visibility/visible", "STEP",
+                [int(v) for _, v in track], "B", 5121)
+
+    for name, track in (materials or {}).items():
+        found = [i for i, m in enumerate(document.get("materials", [])) if m.get("name") == name]
+        if not found:
+            warnings.append(f"{name}: its animation is lost, the .glb has no material of that name")
+        for index in found:
+            material = document["materials"][index]
+            if "alpha" in track:
+                keys = track["alpha"]
+                surface = material.setdefault("pbrMetallicRoughness", {})
+                rgb = surface.get("baseColorFactor", [1, 1, 1, 1])[:3]
+                # Both hold at the first frame; Blender writes an opaque material if it is opaque there.
+                surface["baseColorFactor"] = [*rgb, keys[0][1]]
+                if material.get("alphaMode") != "MASK":
+                    material["alphaMode"] = "BLEND"
+                animate([t for t, _ in keys], f"/materials/{index}/pbrMetallicRoughness/baseColorFactor", "LINEAR",
+                        [x for _, a in keys for x in (*rgb, a)], "f", 5126, "VEC4")
+            if "emission" in track:
+                color, keys = track["emission"]
+                material["emissiveFactor"] = color  # which Blender leaves out if the first strength is 0
+                material.setdefault("extensions", {})["KHR_materials_emissive_strength"] = \
+                    {"emissiveStrength": keys[0][1]}
+                use("KHR_materials_emissive_strength")
+                pointer = f"/materials/{index}/extensions/KHR_materials_emissive_strength/emissiveStrength"
+                animate([t for t, _ in keys], pointer, "LINEAR", [v for _, v in keys], "f", 5126)
     if channels:
         document["animations"] = [{"name": "scene", "channels": channels, "samplers": samplers}]
     binary.extend(b"\0" * (-len(binary) % 4))
@@ -464,14 +585,18 @@ def source(socket):
     return None, None
 
 
-def principled(material):
-    """The Principled BSDF that the surface of a material comes from, or None."""
+def surface_output(material):
+    """The Material Output that counts, or None."""
     nodes = material.node_tree.nodes if material.node_tree else []
     outputs = [n for n in nodes if n.type == "OUTPUT_MATERIAL"]
-    for output in sorted(outputs, key=lambda n: not n.is_active_output):
-        node, _ = source(output.inputs["Surface"])
-        return node if node is not None and node.type == "BSDF_PRINCIPLED" else None
-    return None
+    return min(outputs, key=lambda n: not n.is_active_output, default=None)
+
+
+def principled(material):
+    """The Principled BSDF that the surface of a material comes from, or None."""
+    output = surface_output(material)
+    node, _ = source(output.inputs["Surface"]) if output is not None else (None, None)
+    return node if node is not None and node.type == "BSDF_PRINCIPLED" else None
 
 
 def height_factor(socket):
@@ -684,6 +809,333 @@ def export_textures(bpy, folder, warnings):
     return textures, materials
 
 
+# What --bake-procedural makes images of. The first three make it bake; an image on any of the four is baked again if
+# its mesh gets other UVs.
+PROCEDURAL_INPUTS = ("Base Color", "Roughness", "Normal")
+BAKED_INPUTS = ("Base Color", "Roughness", "Metallic", "Normal")
+
+
+def plain_image(node):
+    """Whether an image can be written and lies on the mesh by its UVs alone."""
+    if node is None or node.type != "TEX_IMAGE" or not usable_image(node, "", []):
+        return False
+    mapping, output = source(node.inputs["Vector"])
+    return mapping is None or mapping.type == "UVMAP" or (mapping.type == "TEX_COORD" and output.name == "UV")
+
+
+def writable_image(shader, name):
+    """Whether material_images() writes what is connected to an input of a Principled BSDF."""
+    node, output = source(shader.inputs[name])
+    if node is None:
+        return False
+    if name == "Normal":
+        if node.type != "NORMAL_MAP" or node.space != "TANGENT":
+            return False
+        node, _ = source(node.inputs["Color"])
+        return plain_image(node)
+    channel = IMAGE_INPUTS[name][3]
+    if node.type in ("SEPARATE_COLOR", "SEPRGB") and channel is not None:
+        if output.name not in (channel, channel[0]):
+            return False
+        node, output = source(node.inputs[0])
+    return plain_image(node) and output.name == "Color"
+
+
+def procedural_inputs(material):
+    """The inputs of a material that only baking carries over."""
+    shader = principled(material)
+    if shader is None:
+        return []
+    return [name for name in PROCEDURAL_INPUTS
+            if source(shader.inputs[name])[0] is not None and not writable_image(shader, name)]
+
+
+def used_materials(obj):
+    """The materials of an object that something of it is drawn with."""
+    used = {p.material_index for p in obj.data.polygons} if obj.type == "MESH" else range(len(obj.material_slots))
+    return list({slot.material.name: slot.material for i, slot in enumerate(obj.material_slots)
+                 if i in used and slot.material}.values())
+
+
+def uvs_fit(mesh):
+    """Whether a mesh has UVs, and its first ones stay within the image."""
+    if not mesh.uv_layers:
+        return False
+    values = [0.0] * (2 * len(mesh.loops))
+    mesh.uv_layers[0].uv.foreach_get("vector", values)
+    return all(-1e-4 <= v <= 1 + 1e-4 for v in values)
+
+
+@contextlib.contextmanager
+def ready_to_bake(bpy, obj):
+    """Makes an object the only one that is selected and rendered, shown wherever it was hidden, with Cycles as the
+    engine. Puts everything back afterwards."""
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    active = layer.objects.active
+    selected = [o for o in layer.objects if o.select_get()]
+    rendered = [(o, o.hide_render) for o in scene.objects]
+    settings = [(owner, name, getattr(owner, name)) for owner, name in (
+        (scene.render, "engine"), (scene.cycles, "samples"), (scene.cycles, "use_denoising"),
+        (scene.render.bake, "use_multires"))]
+    linked = False
+
+    def link():
+        nonlocal linked
+        if obj.name not in scene.collection.objects:
+            scene.collection.objects.link(obj)
+            linked = True
+        layer.update()
+
+    if obj.name not in layer.objects:
+        link()
+    flags = obj.hide_viewport, obj.hide_get(), obj.hide_select
+    try:
+        obj.hide_viewport = obj.hide_select = False
+        obj.hide_set(False)
+        if not obj.visible_get():  # by a collection
+            link()
+        for other, _ in rendered:
+            other.hide_render = other != obj
+        for other in selected:
+            other.select_set(False)
+        obj.select_set(True)
+        layer.objects.active = obj
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples, scene.cycles.use_denoising, scene.render.bake.use_multires = 8, False, False
+        yield
+    finally:
+        if obj.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for owner, name, value in settings:
+            setattr(owner, name, value)
+        for other, hidden in rendered:
+            other.hide_render = hidden
+        obj.select_set(False)
+        obj.hide_set(flags[1])
+        obj.hide_viewport, obj.hide_select = flags[0], flags[2]
+        if linked:
+            scene.collection.objects.unlink(obj)
+        layer.update()
+        for other in selected:
+            other.select_set(True)
+        layer.objects.active = active
+
+
+def bake_channel(bpy, materials, images, channel, spare):
+    """One bake of all materials of the active object: `images` (material name -> image) get `channel`, an input of
+    their Principled BSDF, the others bake into `spare`, as Cycles wants an image in every material."""
+    added, surfaces = [], []  # (tree, node, node that was active), (surface input, socket that fed it)
+    try:
+        for material in materials:
+            tree = material.node_tree
+            before = tree.nodes.active
+            target = tree.nodes.new("ShaderNodeTexImage")
+            added.append((tree, target, before))
+            target.image = images.get(material.name, spare)
+            tree.nodes.active = target
+            if material.name in images and channel != "Normal":
+                # As the emission of the surface, the value comes out as it is, whatever the material is made of.
+                value = principled(material).inputs[channel].links[0].from_socket
+                surface = surface_output(material).inputs["Surface"]
+                emission = tree.nodes.new("ShaderNodeEmission")
+                added.append((tree, emission, before))
+                surfaces.append((tree, surface, surface.links[0].from_socket))
+                tree.links.new(value, emission.inputs["Color"])
+                tree.links.new(emission.outputs["Emission"], surface)
+        result = bpy.ops.object.bake(
+            type="NORMAL" if channel == "Normal" else "EMIT", target="IMAGE_TEXTURES", save_mode="INTERNAL", margin=16,
+            margin_type="EXTEND", use_clear=True, use_selected_to_active=False, use_split_materials=False,
+            use_automatic_name=False, uv_layer="", normal_space="TANGENT", normal_r="POS_X", normal_g="POS_Y",
+            normal_b="POS_Z")
+        if "FINISHED" not in result:
+            raise RuntimeError("Cycles did not finish")
+    finally:
+        for tree, surface, original in surfaces:
+            tree.links.new(original, surface)
+        for tree, node, before in reversed(added):
+            tree.nodes.remove(node)
+            tree.nodes.active = before
+
+
+def connect_image(material, name, image, carries_alpha):
+    """Puts an image in the place of what was connected to an input."""
+    tree, shader = material.node_tree, principled(material)
+    socket = shader.inputs[name]
+    node = tree.nodes.new("ShaderNodeTexImage")
+    node.image = image
+    for link in list(socket.links):
+        tree.links.remove(link)
+    if name == "Normal":
+        normal = tree.nodes.new("ShaderNodeNormalMap")
+        normal.space = "TANGENT"
+        normal.inputs["Strength"].default_value = 1
+        tree.links.new(node.outputs["Color"], normal.inputs["Color"])
+        tree.links.new(normal.outputs["Normal"], socket)
+    else:
+        tree.links.new(node.outputs["Color"], socket)
+    if carries_alpha:
+        tree.links.new(node.outputs["Alpha"], shader.inputs["Alpha"])
+
+
+def bake_mesh(bpy, obj, wanted, resolution, unwrap, warnings):
+    """Bakes `wanted` (material name -> inputs) of an object and connects the images; returns the names of the
+    materials. With `unwrap` the mesh gets new UVs, which replace all others. If that fails, the nodes and UVs
+    stay as they are, though another UV map may be active and hidden faces may be shown."""
+    import numpy as np
+
+    mesh = obj.data
+    materials = list({s.material.name: s.material for s in obj.material_slots if s.material}.values())
+    layers = [layer.name for layer in mesh.uv_layers]
+    rendered = next((layer.name for layer in mesh.uv_layers if layer.active_render), None)
+    # What is to bake: channel -> material name -> image. "Alpha" goes into the alpha channel of the base colour.
+    channels, made, new = {}, [], None
+    for material in materials:
+        shader = principled(material)
+        inputs = wanted.get(material.name, [])
+        alpha = source(shader.inputs["Alpha"])[0] if "Base Color" in inputs else None
+        carried = alpha is not None and alpha == source(shader.inputs["Base Color"])[0] and alpha.type == "TEX_IMAGE"
+        for name in inputs + (["Alpha"] if carried else []):
+            color = name == "Base Color"
+            image = bpy.data.images.new(f"{material.name}_{name.lower().replace(' ', '_')}", resolution, resolution,
+                                        alpha=True, is_data=not color)
+            image.alpha_mode = "CHANNEL_PACKED"
+            channels.setdefault(name, {})[material.name] = image
+            made.append(image)
+    spare = bpy.data.images.new("sora_spare", 4, 4, is_data=True)
+    try:
+        with ready_to_bake(bpy, obj):
+            if unwrap:
+                if len(layers) >= 8:
+                    raise RuntimeError("the mesh has no room for another UV map")
+                new = mesh.uv_layers.new(name="sora_bake").name
+                mesh.uv_layers.active = mesh.uv_layers[new]  # to bake into, while the nodes still follow `rendered`
+                if rendered:
+                    mesh.uv_layers[rendered].active_render = True
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.reveal()
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.01)
+                bpy.ops.object.mode_set(mode="OBJECT")
+            else:
+                mesh.uv_layers.active_index = 0
+            for channel, images in channels.items():
+                bake_channel(bpy, materials, images, channel, spare)
+    except Exception as error:  # whatever Blender raises, the export goes on with the nodes as they are
+        for name in wanted:
+            warnings.append(f"{name}: not baked, {str(error).strip()}")
+        for image in made:
+            bpy.data.images.remove(image)
+        if new in mesh.uv_layers.keys():
+            mesh.uv_layers.remove(mesh.uv_layers[new])
+        return []
+    finally:
+        bpy.data.images.remove(spare)
+    for name, alpha in channels.pop("Alpha", {}).items():
+        color = channels["Base Color"][name]
+        pixels, values = (np.empty(4 * resolution ** 2, dtype=np.float32) for _ in range(2))
+        color.pixels.foreach_get(pixels)
+        alpha.pixels.foreach_get(values)
+        pixels[3::4] = values[0::4]
+        color.pixels.foreach_set(pixels)
+        bpy.data.images.remove(alpha)
+        channels.setdefault("carried", {})[name] = color
+    carried = channels.pop("carried", {})
+    for channel, images in channels.items():
+        for material in materials:
+            if material.name in images:
+                images[material.name].pack()  # or Blender may drop the pixels of an image that has no file
+                alpha = channel == "Base Color" and material.name in carried
+                connect_image(material, channel, images[material.name], alpha)
+    if unwrap:
+        for name in layers:
+            mesh.uv_layers.remove(mesh.uv_layers[name])
+    # The export writes the first UV map, so the images are to follow that one in Blender, too.
+    mesh.uv_layers[0].active_render = True
+    mesh.uv_layers.active_index = 0
+    return list(wanted)
+
+
+@contextlib.contextmanager
+def object_mode(bpy):
+    """Leaves edit and other modes, in which the data of an object cannot be changed, for a while."""
+    active = bpy.context.view_layer.objects.active
+    mode = active.mode if active else "OBJECT"
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    try:
+        yield
+    finally:
+        if mode != "OBJECT":
+            bpy.context.view_layer.objects.active = active
+            bpy.ops.object.mode_set(mode=mode)
+
+
+def bake_procedural(bpy, resolution, warnings):
+    """Replaces what is procedural in the materials of the drawn meshes by baked images; returns the materials."""
+    drawn = [o for o in bpy.context.scene.objects if not o.hide_render and hasattr(o, "material_slots")]
+    meshes = [o for o in drawn if o.type == "MESH"]
+    for obj in drawn:
+        if obj.type != "MESH" and any(procedural_inputs(m) for m in used_materials(obj)):
+            warnings.append(f"{obj.name}: not baked, only meshes are")
+    for name in sorted({m.name for o in meshes for m in used_materials(o) if principled(m) is None}):
+        warnings.append(f"{name}: not baked, its surface is not a Principled BSDF")
+    needing = [o for o in meshes if any(procedural_inputs(m) for m in used_materials(o))]
+    # Only objects that look alike may keep sharing a mesh, which gets UVs and materials for their images.
+    shared = {o.data for o in needing}
+    for obj in meshes:
+        own = obj.modifiers or any(s.link != "DATA" for s in obj.material_slots)
+        if own and obj.data in shared and obj.data.users > 1:
+            obj.data = obj.data.copy()
+    groups = {}  # mesh, or another object -> the objects that show it
+    for obj in drawn:
+        groups.setdefault(obj.data if obj.type == "MESH" else obj, []).append(obj)
+    users = {}
+    for key, objects in groups.items():
+        for material in (m for o in objects for m in used_materials(o)):
+            users.setdefault(material.name, set()).add(key)
+    jobs = []  # (object, material name -> inputs, unwrap)
+    for mesh in dict.fromkeys(o.data for o in needing):
+        obj = groups[mesh][0]
+        unwrap = not uvs_fit(mesh)
+        # Also where the images so far follow another UV map than the one that is exported.
+        redo = unwrap or not mesh.uv_layers[0].active_render
+        wanted = {}
+        for material in used_materials(obj):
+            shader = principled(material)
+            if shader is None:
+                continue
+            procedural = procedural_inputs(material)
+            if procedural and source(shader.inputs["Metallic"])[0] is not None \
+                    and not writable_image(shader, "Metallic"):
+                procedural.append("Metallic")  # along with the others; on its own it does not make a material bake
+            inputs = [n for n in BAKED_INPUTS if n in procedural or redo and writable_image(shader, n)]
+            if inputs:
+                wanted[material] = inputs
+        jobs.append((obj, wanted, unwrap))
+    # All copies are made before the first bake changes a material.
+    for i, (obj, wanted, unwrap) in enumerate(jobs):
+        named = {}
+        for material, inputs in wanted.items():
+            if any(curve for curve in curves(material.node_tree)
+                   if not curve.data_path.startswith(f'nodes["{principled(material).name}"]')):
+                warnings.append(f"{material.name}: the animation of its nodes is lost, it is baked as in the first frame")
+            if len(groups[obj.data]) > 1 and any(n.type == "OBJECT_INFO" for n in material.node_tree.nodes):
+                warnings.append(f"{material.name}: objects that share a mesh share what is baked of Object Info, too")
+            own = material
+            if len(users[material.name]) > 1:  # the last one that is left keeps the original
+                users[material.name].discard(obj.data)
+                own = material.copy()
+                for slot in obj.material_slots:
+                    if slot.material == material:
+                        slot.material = own
+            named[own.name] = inputs
+        jobs[i] = (obj, named, unwrap)
+    baked = []
+    for obj, wanted, unwrap in jobs:
+        baked += bake_mesh(bpy, obj, wanted, resolution, unwrap, warnings)
+    return baked
+
+
 def camera_shot(bpy, frame_start, frame_end):
     """The camera at the first frame and whether it ever changes."""
     scene = bpy.context.scene
@@ -737,6 +1189,13 @@ def export(args):
     scene.frame_set(start)
     camera, camera_moves = camera_shot(bpy, start, end)
     fill_materials(bpy)
+    # Before modifiers are applied, which changes what procedural textures see, and before the tracks are taken, since
+    # baking copies materials that are shared.
+    baked = []
+    if args.bake_procedural:
+        with object_mode(bpy):
+            baked = bake_procedural(bpy, args.bake_res, warnings)
+    material_tracks = take_material_tracks(bpy, start, end, fps, warnings)
     apply = prepare_shape_keys(bpy, start, end, warnings)
     scene.frame_set(start)
     lights = convert_lights(bpy, warnings, visibility)
@@ -759,7 +1218,7 @@ def export(args):
     known = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
     bpy.ops.export_scene.gltf(**{k: v for k, v in options.items() if k in known})
     drawn = {o.name for o in scene.objects if not o.hide_render}
-    finish_glb(glb, {thing: track for thing, track in visibility.items() if thing in drawn}, warnings)
+    finish_glb(glb, {thing: track for thing, track in visibility.items() if thing in drawn}, warnings, material_tracks)
 
     # Values in a shot file win on every frame, so a moving camera stays out of it.
     shot = {"exposure_ev": scene.view_settings.exposure, "fps": fps}
@@ -781,6 +1240,8 @@ def export(args):
         "height": scene.render.resolution_y * scene.render.resolution_percentage // 100,
         "camera_animated": camera_moves, "lights": lights, "warnings": warnings,
     }
+    if args.bake_procedural:
+        report["baked"] = baked
     (args.out / f"{name}.export.json").write_text(json.dumps(report, indent=2) + "\n")
     for warning in warnings:
         print(f"export_blender_to_sora.py: {warning}", file=sys.stderr)

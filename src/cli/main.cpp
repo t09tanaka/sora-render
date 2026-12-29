@@ -743,8 +743,11 @@ int run(Options o, Report& report) {
         const float opens = time_of(begin) + base.shutter_open * frame_seconds,
                     closes = time_of(begin) + base.shutter_close * frame_seconds;
         sora::scene::SceneDelta posed = gltf ? gltf->evaluate_between(opens, closes) : delta;
-        if (gltf)  // what is not there yet counts as well
+        if (gltf) {  // what is not there yet counts as well
             for (const auto& [instance, node] : gltf->data->blinking) posed.set_visible(instance, true);
+            for (const auto& m : gltf->data->materials)
+                if (m.changes().emission) posed.edit_material(m.handle, {.emission = sora::vec3(1.0f)});
+        }
         return *probe.commit(posed).state;
     };
     // Puts a copy of the session into frame k as it is when the shutter opens, with the camera that sees it.
@@ -760,7 +763,7 @@ int run(Options o, Report& report) {
         const sora::scene::Camera& own = program.session.current().state->camera;
         const auto angle = shot.shutter_angle ? shot.shutter_angle : o.shutter_angle;
         const bool open = angle ? *angle > 0.0f : own.shutter_close > own.shutter_open;
-        const bool moves = own.end || (gltf ? gltf->data->animated() : o.frame || o.range) || handheld > 0.0f;
+        const bool moves = own.end || (gltf ? gltf->data->moves() : o.frame || o.range) || handheld > 0.0f;
         return sora::hal::dropped_features(o.config, state, base, open && moves);
     };
     preflight.dropped = dropped_now();

@@ -529,6 +529,179 @@ void visibility() {
     CHECK(test::throws([&] { s.load(cubic); }));
 }
 
+// A material that shines and fades by its animation: alpha goes from 1 to 0 within the first second and stays there, the strength
+// of the emission from 0 to 4 within the second one, and the colour of it jumps at 1.5 s.
+std::string lively(Shape& s, const std::string& mode = "BLEND", const std::string& more = "") {
+    const int fade = s.g.add(std::vector<float>{0, 1}, 5126, "SCALAR", 1), glow = s.g.add(std::vector<float>{1, 2}, 5126, "SCALAR", 1),
+              jump = s.g.add(std::vector<float>{0, 1.5f}, 5126, "SCALAR", 1);
+    const int colors = s.g.add(std::vector<float>{0.2f, 0.4f, 0.6f, 1, 0.4f, 0.4f, 0.6f, 0}, 5126, "VEC4", 4),
+              strengths = s.g.add(std::vector<float>{0, 4}, 5126, "SCALAR", 1),
+              emissive = s.g.add(std::vector<float>{1, 0.5f, 0, 0, 0.5f, 1}, 5126, "VEC3", 3);
+    const auto sampler = [](int in, int out, const char* how) {
+        return "{\"input\":" + n(in) + ",\"output\":" + n(out) + ",\"interpolation\":\"" + how + "\"}";
+    };
+    const auto channel = [](int k, const std::string& to) {
+        return "{\"sampler\":" + n(k) + ",\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"/materials/" + to + "\"}}}}";
+    };
+    std::string primitive = s.primitive;
+    primitive.insert(1, "\"material\":1,");
+    return "\"extensionsUsed\":[\"KHR_animation_pointer\",\"KHR_materials_emissive_strength\"],"
+           "\"materials\":[{\"name\":\"unused\"},{\"name\":\"ghost\",\"alphaMode\":\"" + mode + "\"" + more +
+           ",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.7}}],"
+           "\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[" + primitive + "]}],\"animations\":[{\"samplers\":[" +
+           sampler(fade, colors, "LINEAR") + "," + sampler(glow, strengths, "LINEAR") + "," + sampler(jump, emissive, "STEP") + "],\"channels\":[" +
+           channel(0, "1/pbrMetallicRoughness/baseColorFactor") + "," +
+           channel(1, "1/extensions/KHR_materials_emissive_strength/emissiveStrength") + "," + channel(2, "1/emissiveFactor") + "," +
+           channel(0, "0/pbrMetallicRoughness/baseColorFactor") + "," + channel(1, "1/pbrMetallicRoughness/roughnessFactor") + "]}]";
+}
+
+void animated_materials() {
+    std::printf("animated materials\n");
+    Shape s;
+    auto gltf = s.load(lively(s));
+    auto& session = gltf.program.session;
+    // Of the pointers one is not followed. The scene is dark at first, which is no reason to light it.
+    CHECK(gltf.data->warnings.size() == 2 && gltf.data->warnings[0].find("roughnessFactor") != std::string::npos);
+    CHECK(is_black(session.current().state->environment) && gltf.data->lamps_change());
+    CHECK(gltf.data->animated() && !gltf.data->deforms() && gltf.data->materials.size() == 1);
+    const auto at = [&](float t) -> MaterialDesc {
+        const auto snapshot = session.commit(gltf.program.evaluate(t));
+        CHECK(snapshot.dirty == DirtyBits::Material);
+        // The same kernels draw all of it.
+        CHECK(features(*snapshot.state) == kFeatureCutouts);
+        return *snapshot.state->materials[0].value;
+    };
+    CHECK(session.current().state->materials[0].value->opacity == 1 && features(*session.current().state) == kFeatureCutouts);
+    CHECK(at(0).opacity == 1 && at(0.25f).opacity == 0.75f && at(1).opacity == 0 && at(5).opacity == 0);
+    CHECK(near(at(0.5f).base_color, vec3(0.3f, 0.4f, 0.6f)) && at(0.5f).roughness == 0.7f);
+    CHECK(is_black(at(1).emission) && near(at(1.25f).emission, vec3(1, 0.5f, 0)) && near(at(1.75f).emission, vec3(0, 1.5f, 3)));
+    // An open shutter shows the middle, up to where something jumps.
+    const auto cuts = gltf.shutter_cuts(1.4f, 1.6f, 8);
+    CHECK(cuts.size() == 3 && near(cuts[1], 0.5f, 1e-3f));
+    session.commit(gltf.evaluate_between(0.0f, 0.5f));
+    CHECK(near(session.current().state->materials[0].value->opacity, 0.75f));
+
+    // Without an alpha mode, alpha says nothing.
+    Shape solid;
+    auto opaque = solid.load(lively(solid, "OPAQUE"));
+    opaque.program.session.commit(opaque.program.evaluate(1.0f));
+    const SceneState& state = *opaque.program.session.current().state;
+    CHECK(state.materials[0].value->opacity == 1 && near(state.materials[0].value->base_color, vec3(0.4f, 0.4f, 0.6f)) && features(state) == 0);
+    // Alpha that stays at one needs no kernels for holes, and what never shines leaves the scene dark, which gets it a light. Colours
+    // that change are no motion.
+    Shape dull;
+    std::string text = lively(dull);
+    const auto put = [&](const std::string& from, const std::string& to) { text.replace(text.find(from), from.size(), to); };
+    const int still = dull.g.add(std::vector<float>{0.2f, 0.4f, 0.6f, 1, 0.4f, 0.4f, 0.6f, 1}, 5126, "VEC4", 4);
+    put("\"output\":" + n(still - 3), "\"output\":" + n(still));
+    put("/materials/1/emissiveFactor", "/materials/1/nothing");
+    auto matt = dull.load(text);
+    CHECK(!matt.data->lamps_change() && !matt.data->moves() && matt.data->animated());
+    CHECK(matt.program.session.current().state->environment == vec3(0.8f) && features(*matt.program.session.current().state) == 0);
+    // An unlit material does not shine.
+    Shape flat;
+    auto unlit = flat.load(lively(flat, "MASK", ",\"extensions\":{\"KHR_materials_unlit\":{}}"));
+    unlit.program.session.commit(unlit.program.evaluate(2.0f));
+    CHECK(is_black(unlit.program.session.current().state->materials[0].value->emission) && !unlit.data->lamps_change());
+
+    // What a scene file says of a material holds in every frame; the animation goes on with the rest.
+    s.write(lively(s));
+    const auto load = [](const std::string& text) {
+        const std::string path = (directory / "lively.json").string();
+        io::write_text(path, text);
+        return io::load_scene_file(path);
+    };
+    auto file = load(R"({"gltf":"shape.glb","materials":{"ghost":{"base_color":[0.9,0.1,0.1],"clearcoat":1,"spot":{"beam_angle_deg":40}}}})");
+    CHECK(features(*file.scene.program.session.current().state) == (kFeatureCutouts | kFeatureSpots | kFeatureLayers | kFeatureCoating));
+    file.scene.program.session.commit(file.scene.program.evaluate(1.25f));
+    const MaterialDesc m = *file.scene.program.session.current().state->materials[0].value;
+    CHECK(near(m.base_color, vec3(0.9f, 0.1f, 0.1f)) && m.clearcoat == 1 && m.opacity == 0 && near(m.emission, vec3(1, 0.5f, 0)));
+    file = load(R"({"gltf":{"path":"shape.glb","material_overrides":{"ghost":{"opacity":0.5,"emission":2}}}})");
+    file.scene.program.session.commit(file.scene.program.evaluate(1.25f));
+    const MaterialDesc fixed = *file.scene.program.session.current().state->materials[0].value;
+    CHECK(fixed.opacity == 0.5f && fixed.emission == vec3(2) && near(fixed.base_color, vec3(0.4f, 0.4f, 0.6f)));
+
+    // Files that do not add up.
+    const auto pointing = [&](const std::string& from, const std::string& to) {
+        Shape other;
+        std::string text = lively(other);
+        text.replace(text.find(from), from.size(), to);
+        return test::throws([&] { other.load(text); });
+    };
+    CHECK(pointing("/materials/1/pbr", "/materials/2/pbr") && pointing("/materials/1/pbr", "/materials/x/pbr"));
+    CHECK(pointing("/materials/1/pbrMetallicRoughness/baseColorFactor", "/materials/1/emissiveFactor"));  // four numbers per key
+    SceneSession broken = session;
+    const Handle<MaterialDesc> handle{0, session.current().state->materials[0].generation};
+    CHECK(test::throws([&] { broken.commit(SceneDelta().edit_material(handle, {.opacity = 1.5f})); }));
+    CHECK(test::throws([&] { broken.commit(SceneDelta().edit_material({7, 1}, {.opacity = 0.5f})); }));
+}
+
+// A lamp that is turned up and a ball that fades: in the middle of a sequence the fast mode shows what `pt` does, and neither the
+// kernels nor the history start anew on the way.
+void fades() {
+    std::printf("fades within a sequence\n");
+    for (const bool layered : {false, true}) {
+        Stage stage;
+        MaterialDesc skin = make_material({0.7f, 0.3f, 0.2f}, 0.5f);
+        if (layered) skin.clearcoat = 1, skin.clearcoat_roughness = 0.2f, skin.sheen = 0.5f;
+        stage.add(make_quad(), matte(0.5f), scaling({6, 1, 6}));
+        const auto ball = stage.add(make_sphere(4), skin, translation({0, 0.8f, 0}) * scaling(vec3(0.7f)));
+        const auto lamp = stage.add(make_quad(), make_emitter(vec3(0.0f)), translation({-1.5f, 3, 1}) * rotation_x(kPi));
+        stage.delta.set_environment(vec3(0.15f)).set_camera({{0, 1.6f, 4}, {0, 0.7f, 0}, {0, 1, 0}, 40.0f});
+        stage.delta.expect_changes(ball.material, {.opacity = true}).expect_changes(lamp.material, {.emission = true});
+        stage.commit();
+        auto fast = hal::make_backend("metal");
+        test::Image shown(std::size_t{kWidth} * kHeight * 3, 0.0);
+        constexpr std::uint32_t kFrames = 20, kKept = 4;
+        for (std::uint32_t k = 0; k < kFrames; ++k) {
+            const float t = std::min(static_cast<float>(k) / 14.0f, 1.0f);  // then it rests
+            stage.delta.edit_material(ball.material, {.opacity = 1 - 0.6f * t}).edit_material(lamp.material, {.emission = vec3(9 * t)});
+            auto config = settings(2, hal::RenderMode::kFast);
+            config.seed = 40 + k;
+            config.continues = k > 0;
+            const auto out = render(*fast, stage.commit(), config);
+            if (k > 0) CHECK(out.stats.waves == 1);  // a sequence that starts takes many
+            if (k + kKept < kFrames) continue;
+            const test::Image image = test::to_image(out);
+            for (std::size_t i = 0; i < image.size(); ++i) shown[i] += image[i] / kKept;
+        }
+        const test::Image pt = average(stage.session.current(), hal::RenderMode::kPathTrace, 256, 4);
+        double worst = 0;
+        for (int y = 0; y < static_cast<int>(kHeight); y += 12)
+            for (int x = 0; x < static_cast<int>(kWidth); x += 16) {
+                const auto part = test::region_mean(kWidth, x, x + 16, y, y + 12, 3);
+                worst = std::max(worst, std::abs(part(shown) / part(pt) - 1));
+            }
+        const auto all = test::region_mean(kWidth, 0, kWidth, 0, kHeight, 3);
+        std::printf("  %-20s fast %.5f, pt %.5f, worst tile %.2f%%\n", layered ? "with layers" : "plain", all(shown), all(pt), 100 * worst);
+        CHECK(std::abs(all(shown) / all(pt) - 1) < 0.02 && worst < 0.1);
+    }
+}
+
+// The layers of clay, skin, cloth and lacquer in the fast mode, side by side with `pt`.
+void layers() {
+    std::printf("layers\n");
+    const auto scene = [](auto change) {
+        Stage stage;
+        MaterialDesc m = make_material({0.65f, 0.3f, 0.2f}, 0.6f);
+        change(m);
+        stage.add(make_quad(), matte(0.5f), scaling({6, 1, 6}));
+        stage.add(make_sphere(4), m, translation({0, 0.8f, 0}) * scaling(vec3(0.8f)));
+        stage.add(make_quad(), make_emitter(vec3(8.0f)), translation({-1.5f, 3, 1}) * rotation_x(kPi));
+        stage.delta.set_environment(vec3(0.3f)).set_camera({{0, 1.6f, 4}, {0, 0.7f, 0}, {0, 1, 0}, 40.0f});
+        return stage.commit();
+    };
+    compare_modes("coat", scene([](auto& m) { m.clearcoat = 1, m.clearcoat_roughness = 0.1f; }), 0.06);
+    compare_modes("coat on nothing", scene([](auto& m) { m.base_color = vec3(0.0f), m.specular = 0, m.clearcoat = 1, m.clearcoat_roughness = 0.3f; }), 0.08);
+    compare_modes("coat on metal", scene([](auto& m) { m.metallic = 1, m.clearcoat = 0.7f; }), 0.06);
+    compare_modes("sheen", scene([](auto& m) { m.sheen = 1; }), 0.06);
+    compare_modes("light below", scene([](auto& m) { m.subsurface = 0.7f, m.subsurface_color = {0.9f, 0.3f, 0.2f}; }), 0.06);
+    compare_modes("multiscatter", scene([](auto& m) { m.metallic = 1, m.roughness = 0.9f, m.multiscatter = 1; }), 0.06);
+    // What stays out leaves the surface as it is without.
+    const auto fast = [&](const Snapshot& s) { return render("metal", s, settings(2, hal::RenderMode::kFast)).linear; };
+    CHECK(fast(scene([](auto& m) { m.thin = 1, m.subsurface = 1; })) == fast(scene([](auto&) {})));
+}
+
 void scene_files() {
     std::printf("scene files\n");
     const auto load = [](const std::string& text) {
@@ -571,6 +744,7 @@ int main(int argc, char** argv) {
     const std::pair<std::string, void (*)()> parts[] = {
         {"tone", standard_tone_map}, {"hidden", hidden_lamps}, {"gradients", gradients}, {"vanish", things_that_vanish},
         {"morph", morph_targets}, {"visibility", visibility}, {"files", scene_files},
+        {"materials", animated_materials}, {"fades", fades}, {"layers", layers},
     };
     for (const auto& [name, run] : parts)
         if (argc == 1 || std::find(argv + 1, argv + argc, name) != argv + argc) run();
