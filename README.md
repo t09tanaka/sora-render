@@ -62,6 +62,9 @@ python3 examples/make_workshop.py out/workshop
 ./build/sora-cli --gltf scene.glb --spp 64 --frames 48 --out out/scene.png
 # images on Blender's materials, lights, the world and the frame rate need the files that the exporter writes beside it
 ./build/sora-cli --scene-file scene.scene.json --shot-json scene.sora_shot.json --frames 48 --out out/scene.png
+# the exporter keeps keyframes of Alpha and Emission Strength; with --bake-procedural it also bakes noise, ramps, bumps and
+# other nodes behind the base colour, roughness and normal into images (off by default; --bake-res is 1024)
+blender -b scene.blend --python-exit-code 1 -P scripts/export_blender_to_sora.py -- --out out/scene --bake-procedural
 
 # shafts of sunlight in a dusty room
 ./build/sora-cli --scene-file examples/sun_shafts.json --spp 512 --out out/sun_shafts.png
