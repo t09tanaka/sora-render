@@ -259,6 +259,8 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
         .add("inf_count", s.inf_count)
         .add("time_mismatch_count", s.time_mismatch_count)
         .add("mean_luminance", s.mean_luminance)
+        .add("clipped_white_pct", s.clipped_white_pct)
+        .add("crushed_black_pct", s.crushed_black_pct)
         .add("mrays_per_sec", s.render_ms > 0.0 ? static_cast<double>(rays) / (s.render_ms * 1e3) : 0.0);
     if (preflight) add_preflight(root, *preflight);
     return root.str() + "\n";

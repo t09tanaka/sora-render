@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "io/exr_writer.hpp"
+#include "io/image_qa.hpp"
 #include "io/io.hpp"
 #include "io/qoi.hpp"
 
@@ -83,6 +84,12 @@ void FrameWriter::run() {
             }
             write_aov(job.files.albedo, o, o.albedo);
             write_aov(job.files.normal, o, o.normal);
+            if (!job.files.clay.empty()) {
+                const auto clay = clay_rgba8(o.width, o.height, o.normal);
+                if (std::filesystem::path(job.files.clay).extension() == ".qoi")
+                    write_qoi(job.files.clay, o.width, o.height, clay);
+                else write_png(job.files.clay, o.width, o.height, clay);
+            }
         } catch (...) {
             error = std::current_exception();
         }

@@ -55,7 +55,7 @@ if fault and fault != "short":
     print("sora-cli: it broke\\nusage: a lot of text", file=sys.stderr)
     sys.exit(int(fault))
 seen = "".join(open(options[o]).read() for o in ("--shot-json", "--lut", "--lens-profile") if o in options)
-for option in ("--out", "--out-hdr", "--out-exr", "--out-albedo", "--out-normal"):
+for option in ("--out", "--out-hdr", "--out-exr", "--out-albedo", "--out-normal", "--out-clay"):
     if option in options:
         stem, suffix = os.path.splitext(options[option])
         for k in range(start, start + count - (fault == "short")):
@@ -288,7 +288,7 @@ class Runs(unittest.TestCase):
         self.check_run("--local", 2)
 
     def test_every_kind_of_image_comes_back(self):
-        images = {"--out-exr": "e.exr", "--out-albedo": "a.bin", "--out-normal": "n.exr"}
+        images = {"--out-exr": "e.exr", "--out-albedo": "a.bin", "--out-normal": "n.exr", "--out-clay": "c.png"}
         for nodes in (("--local", 1), ("--ssh", "one")):
             code, output = self.run_script(*nodes, "--frame-range", "3:3", "--chunk", 2,
                                            *(x for option, name in images.items() for x in (option, self.out / name)),
@@ -300,7 +300,7 @@ class Runs(unittest.TestCase):
             shutil.rmtree(self.out)
 
     def test_images_that_would_be_lost_are_refused(self):
-        for option in ("--out-exr", "--out-albedo", "--out-normal"):
+        for option in ("--out-exr", "--out-albedo", "--out-normal", "--out-clay"):
             code, output = self.run_script("--local", 1, "--frame-range", "0:1", "--out", self.out / "f.png",
                                            cli_args=("--aov", "on", option, "x.exr"))
             self.assertEqual(code, 2)

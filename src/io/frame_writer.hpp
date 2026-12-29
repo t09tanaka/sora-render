@@ -27,6 +27,7 @@ public:
         // Raw float32 as `hdr`, or an EXR file if the name ends in .exr.
         std::string albedo{}, normal{};
         bool exr_layers = false;  // the two are also layers of `exr`
+        std::string clay{};       // PNG, or QOI if the name ends in .qoi; made from the normal image
     };
 
     // `pending`: images that exist at once at most, from 2 to kImages. With 2, rendering is one frame ahead.
