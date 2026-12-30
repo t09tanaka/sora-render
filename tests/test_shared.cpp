@@ -1,5 +1,7 @@
 // Unit tests for the shared numeric headers, including a term-by-term comparison of the BRDF
 // with the oracle's independent implementation.
+#include <array>
+#include <numeric>
 #include <random>
 
 #include "sora/shared/tonemap.h"
@@ -84,6 +86,78 @@ void brdf() {
     CHECK(worst_norm < 0.012);
     CHECK(worst_weight < 1e-5);
     CHECK(highest_albedo <= 1.005);
+}
+
+// Mirror directions of GGX normals come from a cap that leaves out what would go below the surface. None that stays above it
+// may be left out, the density has to be that of the directions drawn, and it has to be worth the while.
+void bounded_reflections() {
+    double most_outside = -1.0, worst_norm = 0.0, worst_bin = 0.0, worst_loss = 0.0;
+    struct Widths {
+        float x, y;
+    };
+    for (const Widths a : {Widths{0.002f, 0.002f}, {0.05f, 0.05f}, {0.3f, 0.3f}, {0.7f, 0.7f}, {1.0f, 1.0f}, {0.8f, 0.1f}, {0.1f, 0.6f},
+                           {3.0f, 0.4f}, {2.0f, 1.0f}}) {
+        const float least = std::min(a.x, a.y);
+        const auto density = [&](Vec3 wo, Vec3 wi, bool bounded) {
+            const Vec3 h = normalize(wo + wi);
+            const double x = h.x / a.x, y = h.y / a.y, q = x * x + y * y + double{h.z} * h.z;
+            const double d = 1.0 / (kPi * a.x * a.y * q * q);
+            const double sx = a.x * wo.x / wo.z, sy = a.y * wo.y / wo.z, lambda = 0.5 * (std::sqrt(1.0 + sx * sx + sy * sy) - 1.0);
+            return bounded ? double{ggx_reflection_pdf(wo, least, static_cast<float>(d), static_cast<float>(lambda))}
+                           : d / (4.0 * wo.z * (1.0 + lambda));
+        };
+        for (int i = 0; i < 200000; ++i) {
+            const Vec3 wo = hemisphere(), wi = hemisphere();
+            // Back to the direction on the sphere of the stretched space from which this one is made.
+            const Vec3 h = normalize(wo + wi), vh = normalize(vec3(a.x * wo.x, a.y * wo.y, wo.z));
+            const Vec3 stretched = normalize(vec3(h.x / a.x, h.y / a.y, h.z));
+            const double height = 2.0 * dot(vh, stretched) * stretched.z - vh.z;
+            most_outside = std::max(most_outside, -double{ggx_bound(wo, least)} * vh.z - height);
+        }
+        for (const float cos_o : {0.98f, 0.6f, 0.25f, 0.05f}) {
+            const float phi_o = 0.7f, s = f_sqrt(1 - cos_o * cos_o);
+            const Vec3 wo = vec3(s * std::cos(phi_o), s * std::sin(phi_o), cos_o);
+            constexpr int kSamples = 200000, kZ = 6, kPhi = 8;
+            std::array<double, kZ * kPhi> drawn{}, expected{};
+            const auto bin = [&](Vec3 w) {
+                const int z = std::min(static_cast<int>(w.z * kZ), kZ - 1);
+                return z * kPhi + std::min(static_cast<int>((std::atan2(w.y, w.x) / (2 * kPi) + 0.5) * kPhi), kPhi - 1);
+            };
+            double kept = 0, kept_before = 0;
+            for (int i = 0; i < kSamples; ++i) {
+                const Vec3 wi = sample_ggx_reflection(wo, a.x, a.y, {uniform(), uniform()});
+                CHECK(std::abs(length(wi) - 1.0f) < 1e-4f);
+                if (wi.z <= 0) continue;
+                kept += 1.0 / kSamples;
+                drawn[static_cast<std::size_t>(bin(wi))] += 1.0 / kSamples;
+            }
+            if (least < 0.2f) continue;  // too narrow for the grid below; test_brdf() has those
+            constexpr int kSteps = 1200;
+            for (int i = 0; i < kSteps; ++i)
+                for (int j = 0; j < kSteps; ++j) {
+                    const float z = (static_cast<float>(i) + 0.5f) / kSteps, phi = 2 * kPi * (static_cast<float>(j) + 0.5f) / kSteps - kPi;
+                    const float r = f_sqrt(1 - z * z);
+                    const Vec3 wi = vec3(r * std::cos(phi), r * std::sin(phi), z);
+                    expected[static_cast<std::size_t>(bin(wi))] += density(wo, wi, true) * 2.0 * kPi / (double{kSteps} * kSteps);
+                    kept_before += density(wo, wi, false) * 2.0 * kPi / (double{kSteps} * kSteps);
+                }
+            worst_norm = std::max(worst_norm, std::abs(std::accumulate(expected.begin(), expected.end(), 0.0) - kept));
+            for (std::size_t k = 0; k < drawn.size(); ++k)
+                worst_bin = std::max(worst_bin, std::abs(drawn[k] - expected[k]) / std::sqrt(std::max(expected[k], 1e-4) / kSamples));
+            worst_loss = std::max(worst_loss, (1.0 - kept) - (1.0 - kept_before) - 0.005);
+        }
+    }
+    std::printf("bounded reflections: farthest outside of the cap %.1e  density against samples %.4f, by bins %.1f sigma\n",
+                most_outside, worst_norm, worst_bin);
+    CHECK(most_outside < 1e-5);
+    CHECK(worst_norm < 0.006);
+    CHECK(worst_bin < 5.0);
+    CHECK(worst_loss <= 0.0);
+    // Rough surfaces at grazing angles used to lose a good part of their rays.
+    const Vec3 wo = normalize(vec3(1.0f, 0.0f, 0.1f));
+    int below = 0;
+    for (int i = 0; i < 10000; ++i) below += sample_ggx_reflection(wo, 1.0f, 1.0f, {uniform(), uniform()}).z <= 0;
+    CHECK(below < 20);
 }
 
 // The density that sets the width of texture filters is a part of the image, so this is a copy of it that must not follow
@@ -242,6 +316,7 @@ void bit_tests() {
 
 int main() {
     brdf();
+    bounded_reflections();
     texture_filter_density();
     random_numbers();
     blue_noise();

@@ -14,6 +14,7 @@ static ScatterEval scattering(Material m, Vec3 wo, Vec3 wi) {
     ScatterEval s;
     s.value = e.f * wi.z;
     s.pdf = e.pdf;
+    s.filter_pdf = e.filter_pdf;
     return s;
 }
 

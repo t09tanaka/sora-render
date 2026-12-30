@@ -906,7 +906,7 @@ private:
     ScatterEval scattering(const Material& m, Vec3 wo, Vec3 wi) const {
         if (has(kFeatureLayers | kFeatureRoughGlass)) return eval_surface(m, wo, wi, 1.0f / m.ior);
         const BrdfEval e = eval_brdf(m, wo, wi);
-        return {e.f * wi.z, e.pdf};
+        return {e.f * wi.z, e.pdf, e.filter_pdf};
     }
 
     // One light sample of a rough surface by way of all mirrors: every point of them that reflects the light towards the
