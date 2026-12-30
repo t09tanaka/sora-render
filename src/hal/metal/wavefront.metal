@@ -47,6 +47,15 @@ static Sample2 path_random(FrameParams frame, WaveParams wave, u32 path, u32 dim
     return sample_2d(frame.sampler, frame.seed, pixel, sample, dimension);
 }
 
+// Where an instance is at shutter time t.
+static Affine place_at(device const GpuInstance& in, float t) {
+#if SORA_MOTION
+    return lerp(Affine(in.open), Affine(in.close), t);
+#else
+    return in.open;
+#endif
+}
+
 struct Triangle {
     Vec3 v0, v1, v2;
 };
@@ -147,7 +156,7 @@ static Vec3 pane_transmittance(Tlas tlas, World world, Vec3 origin, Vec3 directi
         if (kTextures && m.base_color_tex != kNoTexture)  // nothing else counts for a pane
             m.base_color = m.base_color * sample_texture(world.textures, m.base_color_tex,
                                                          surface_uv(in, hit.primitive, hit.b1, hit.b2), false).color;
-        const Triangle tri = world_triangle(in, hit.primitive, lerp(Affine(in.open), Affine(in.close), t));
+        const Triangle tri = world_triangle(in, hit.primitive, place_at(in, t));
         const float cosine = -dot(normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)), direction);
         c = cross_face(c, m, hit.distance, f_abs(cosine), cosine > 0.0f);
         if (is_black(c.transmittance)) break;
@@ -184,7 +193,7 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
     LightPoint p;
     p.item = world.lights[light];
     device const GpuInstance& in = world.instances[p.item.instance];
-    const Triangle tri = world_triangle(in, p.item.primitive, lerp(Affine(in.open), Affine(in.close), t));
+    const Triangle tri = world_triangle(in, p.item.primitive, place_at(in, t));
     const Sample2 b = sample_triangle(reuse_after_pick(u, p.item.cdf, p.item.pick_pdf));
     const Vec3 point = tri.v0 * (1.0f - b.x - b.y) + tri.v1 * b.x + tri.v2 * b.y;
     const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
@@ -192,7 +201,7 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
     p.normal = area_normal / p.double_area;
     p.position = offset_origin(point, p.normal);
     p.barycentrics = b;
-    if (kSpots) p.axis = lerp(Affine(in.open), Affine(in.close), t).c0;
+    if (kSpots) p.axis = place_at(in, t).c0;
     return p;
 }
 
@@ -596,7 +605,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     const float t = time[path];
     device const GpuInstance& in = world.instances[hit.instance];
     Material material = world.materials[in.material];
-    const Affine m = lerp(Affine(in.open), Affine(in.close), t);
+    const Affine m = place_at(in, t);
     const Triangle tri = world_triangle(in, hit.primitive, m);
     const Vec2 uv = kTextures ? surface_uv(in, hit.primitive, hit.b1, hit.b2) : vec2(0.0f, 0.0f);
     TextureFootprint footprint;
