@@ -1,4 +1,4 @@
-// Wavefront path tracing kernels: RayGen -> Intersect -> Medium -> Shade -> Shadow -> Accumulate.
+// Wavefront path tracing kernels: RayGen -> Intersect -> Medium -> (its shadow rays) -> Shade -> Shadow -> Accumulate.
 //
 // All arithmetic lives in include/sora/shared; this file only moves records between buffers and
 // drives the Metal intersector. Every ray is traced at time[path_id].
@@ -237,7 +237,8 @@ static Vec3 light_emission(World world, LightPoint p, Vec3 d) {
         const u32 texture = world.materials[in.material].emission_tex;
         if (texture != kNoTexture)
             emission = emission * sample_texture(world.textures, texture,
-                                                 surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y), false).color;
+                                                 surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y),
+                                                 false).color;
     }
     if (kCutouts)
         emission = emission * surface_coverage(world, in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
@@ -402,8 +403,8 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
     const RayItem ray = rays[i];
     hits[i] = trace(tlas, {instances, materials, lights, textures, nullptr, nullptr}, ray.origin, ray.direction, ray.t_max,
                     time[ray.path_id],
-                    {frame.seed, wave_pixel(wave, ray.path_id), wave_sample(wave, ray.path_id), path_segment(stage.depth)}, 0.0f,
-                    kHidden && stage.depth == 0 ? kCameraRays : kAllRays);
+                    {frame.seed, wave_pixel(wave, ray.path_id), wave_sample(wave, ray.path_id), path_segment(stage.depth)},
+                    0.0f, kHidden && stage.depth == 0 ? kCameraRays : kAllRays);
 }
 
 // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on
@@ -529,8 +530,9 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (kSun && frame.light_count == 0) return;
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
-    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, frame, wave, fog, stage.depth, ray,
-                                     end, fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id]);
+    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, frame, wave, fog,
+                                     stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end),
+                                     time[ray.path_id]);
     shadow.radiance = shadow.radiance * task.weight;
     const bool lit = !is_black(shadow.radiance);
     const u32 place = append_simd(&queues[kFogQueue], lit ? 1u : 0u);
@@ -573,8 +575,9 @@ kernel void fog_sunlight(constant FrameParams& frame [[buffer(kBufFrame)]],
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
     u32 shadow_rays = 0;
-    const Vec3 light = fog_sun(tlas, {instances, materials, lights, textures, nullptr, nullptr}, frame, wave, fog, sky, stage.depth, ray,
-                               end, fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id], shadow_rays);
+    const Vec3 light = fog_sun(tlas, {instances, materials, lights, textures, nullptr, nullptr}, frame, wave, fog, sky,
+                               stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id],
+                               shadow_rays);
     add_radiance(radiance, ray.path_id, light * task.weight);
     if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }
