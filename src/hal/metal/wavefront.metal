@@ -1,4 +1,4 @@
-// Wavefront path tracing kernels: RayGen -> Intersect -> Medium -> Shade -> Shadow -> Accumulate.
+// Wavefront path tracing kernels: RayGen -> Intersect -> Medium -> (its shadow rays) -> Shade -> Shadow -> Accumulate.
 //
 // All arithmetic lives in include/sora/shared; this file only moves records between buffers and
 // drives the Metal intersector. Every ray is traced at time[path_id].
@@ -32,7 +32,8 @@ struct World {
     device const Material* materials;
     device const LightItem* lights;
     device const GpuTexture* textures;
-    device const EmissionProfile* profiles;  // by material, only for shade() and medium()
+    device const EmissionProfile* profiles;  // by material, only for kernels that take light samples
+    device const LightTriangle* light_triangles;  // likewise, and as they are while the shutter opens
 };
 
 static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
@@ -45,6 +46,15 @@ static Sample2 path_random(FrameParams frame, WaveParams wave, u32 path, u32 dim
     const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path);
     if (kBlueNoise) return sample_2d_pixel(kSamplerBlueNoise, frame.seed, pixel, frame.width, sample, dimension);
     return sample_2d(frame.sampler, frame.seed, pixel, sample, dimension);
+}
+
+// Where an instance is at shutter time t.
+static Affine place_at(device const GpuInstance& in, float t) {
+#if SORA_MOTION
+    return lerp(Affine(in.open), Affine(in.close), t);
+#else
+    return in.open;
+#endif
 }
 
 struct Triangle {
@@ -77,17 +87,25 @@ static float surface_coverage(World world, device const GpuInstance& in, u32 pri
     return coverage(m, alpha);
 }
 
-// Closest hit farther away than `from`, or with `any` any hit, at shutter time t. A ray that finds a hole starts over
-// behind it. The closest hit is needed for that in any case, so that nothing in front of the hole is missed.
-static HitItem trace(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, bool any, u32 seed,
-                     u32 pixel, u32 sample, u32 segment, float from = 0.0f, u32 mask = kAllRays) {
+// What decides whether a ray meets a surface that is only partly there, see hole_random().
+struct RayName {
+    u32 seed, pixel, sample, segment;
+};
+static bool meets(World world, RayName name, u32 instance, u32 primitive, float b1, float b2) {
+    return hole_random(name.seed, name.pixel, name.sample, name.segment, instance, primitive) <
+           surface_coverage(world, world.instances[instance], primitive, b1, b2);
+}
+
+// Closest hit farther away than `from`, at shutter time t. A ray that finds a hole starts over behind it.
+static HitItem trace(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, RayName name,
+                     float from = 0.0f, u32 mask = kAllRays) {
     metal::raytracing::ray r = make_ray(origin, direction, t_max);
     if (kPanes) r.min_distance = from;
     HitItem hit;
     hit.b1 = 0.0f;
     hit.b2 = 0.0f;
     for (;;) {
-        const auto found = make_intersector(any && !kCutouts).intersect(r, tlas, mask SORA_AT_TIME(t));
+        const auto found = make_intersector(false).intersect(r, tlas, mask SORA_AT_TIME(t));
         hit.distance = found.distance;
         hit.instance = kNoHit;
         hit.primitive = 0;
@@ -96,32 +114,50 @@ static HitItem trace(Tlas tlas, World world, Vec3 origin, Vec3 direction, float 
         hit.primitive = found.primitive_id;
         hit.b1 = found.triangle_barycentric_coord.x;
         hit.b2 = found.triangle_barycentric_coord.y;
-        if (!kCutouts || hole_random(seed, pixel, sample, segment, hit.instance, hit.primitive) <
-                             surface_coverage(world, world.instances[hit.instance], hit.primitive, hit.b1, hit.b2))
-            return hit;
+        if (!kCutouts || meets(world, name, hit.instance, hit.primitive, hit.b1, hit.b2)) return hit;
         r.min_distance = behind_hole(hit.distance);
     }
 }
 
-// Share of the light that arrives from the distance t_max, at shutter time t: all, nothing, or what panes let through.
-static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, u32 seed, u32 pixel,
-                       u32 sample, u32 segment) {
-    if (!kPanes) {
-        const HitItem hit = trace(tlas, world, origin, direction, t_max, t, true, seed, pixel, sample, segment);
-        return vec3(hit.instance == kNoHit ? 1.0f : 0.0f);
+// Does anything but a pane block the way over the distance t_max, at shutter time t? Whatever has no holes is asked first,
+// as any hit there settles it.
+static bool blocked(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, RayName name) {
+    const u32 solid = kCutouts || kPanes ? kOpaqueRays : kAllRays;
+    if (make_intersector(true).intersect(make_ray(origin, direction, t_max), tlas, solid SORA_AT_TIME(t)).type !=
+        metal::raytracing::intersection_type::none)
+        return true;
+    if (!kCutouts) return false;
+#if SORA_MOTION
+    return trace(tlas, world, origin, direction, t_max, t, name, 0.0f, kCutoutRays).instance != kNoHit;
+#else
+    // Looks at every surface on the way, in no particular order, without starting over. There is no such query for scenes
+    // that move.
+    metal::raytracing::intersection_params params;
+    params.assume_geometry_type(metal::raytracing::geometry_type::triangle);
+    params.force_opacity(metal::raytracing::forced_opacity::non_opaque);
+    metal::raytracing::intersection_query<metal::raytracing::triangle_data, metal::raytracing::instancing> q;
+    q.reset(make_ray(origin, direction, t_max), tlas, kCutoutRays, params);
+    while (q.next()) {
+        const metal::float2 b = q.get_candidate_triangle_barycentric_coord();
+        if (meets(world, name, q.get_candidate_instance_id(), q.get_candidate_primitive_id(), b.x, b.y)) return true;
     }
+    return false;
+#endif
+}
+
+// What panes let through where nothing else is in the way. That depends on their order.
+static Vec3 pane_transmittance(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, RayName name) {
     PaneCrossing c = begin_crossing();
     float from = 0.0f;
     for (u32 face = 0; face < kMaxPaneFaces; ++face) {
-        const HitItem hit = trace(tlas, world, origin, direction, t_max, t, false, seed, pixel, sample, segment, from);
+        const HitItem hit = trace(tlas, world, origin, direction, t_max, t, name, from, kPaneRays);
         if (hit.instance == kNoHit) return end_crossing(c);
         device const GpuInstance& in = world.instances[hit.instance];
         Material m = world.materials[in.material];
-        if (!is_pane(m)) break;
         if (kTextures && m.base_color_tex != kNoTexture)  // nothing else counts for a pane
             m.base_color = m.base_color * sample_texture(world.textures, m.base_color_tex,
                                                          surface_uv(in, hit.primitive, hit.b1, hit.b2), false).color;
-        const Triangle tri = world_triangle(in, hit.primitive, lerp(Affine(in.open), Affine(in.close), t));
+        const Triangle tri = world_triangle(in, hit.primitive, place_at(in, t));
         const float cosine = -dot(normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)), direction);
         c = cross_face(c, m, hit.distance, f_abs(cosine), cosine > 0.0f);
         if (is_black(c.transmittance)) break;
@@ -130,9 +166,16 @@ static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, floa
     return vec3(0.0f);
 }
 
+// Share of the light that arrives from the distance t_max, at shutter time t: all, nothing, or what panes let through.
+static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, float t_max, float t, RayName name) {
+    if (blocked(tlas, world, origin, direction, t_max, t, name)) return vec3(0.0f);
+    return kPanes ? pane_transmittance(tlas, world, origin, direction, t_max, t, name) : vec3(1.0f);
+}
+
 // A point chosen on one of the lights, at shutter time t.
 struct LightPoint {
     LightItem item;
+    Vec3 emission;  // of the material, only where nothing moves
     Vec3 position, normal;
     Vec3 axis;  // of its instance, only with spots
     float double_area;
@@ -151,16 +194,28 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
     }
     LightPoint p;
     p.item = world.lights[light];
-    device const GpuInstance& in = world.instances[p.item.instance];
-    const Triangle tri = world_triangle(in, p.item.primitive, lerp(Affine(in.open), Affine(in.close), t));
     const Sample2 b = sample_triangle(reuse_after_pick(u, p.item.cdf, p.item.pick_pdf));
+    p.barycentrics = b;
+#if SORA_MOTION
+    device const GpuInstance& in = world.instances[p.item.instance];
+    const Affine m = place_at(in, t);
+    const Triangle tri = world_triangle(in, p.item.primitive, m);
     const Vec3 point = tri.v0 * (1.0f - b.x - b.y) + tri.v1 * b.x + tri.v2 * b.y;
     const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
     p.double_area = length(area_normal);
     p.normal = area_normal / p.double_area;
+    if (kSpots) p.axis = m.c0;
+#else
+    // The same without a look at the mesh.
+    const LightTriangle l = world.light_triangles[light];
+    const Vec3 point = light_corner(l) + l.edge1 * b.x + l.edge2 * b.y;
+    const float area = length(l.area_normal);
+    p.double_area = 2.0f * area;
+    p.normal = l.area_normal / area;
+    p.emission = l.emission;
+    if (kSpots) p.axis = world.instances[p.item.instance].open.c0;
+#endif
     p.position = offset_origin(point, p.normal);
-    p.barycentrics = b;
-    if (kSpots) p.axis = lerp(Affine(in.open), Affine(in.close), t).c0;
     return p;
 }
 
@@ -171,12 +226,19 @@ static float shape_of(World world, u32 material, Vec3 n, Vec3 axis, Vec3 d) {
 
 // Light that a point of an emitter sends towards d, on average over the rays that find a hole there.
 static Vec3 light_emission(World world, LightPoint p, Vec3 d) {
+#if SORA_MOTION
+    Vec3 emission = world.materials[world.instances[p.item.instance].material].emission;
+#else
+    Vec3 emission = p.emission;
+#endif
+    if (!kTextures && !kCutouts && !kSpots) return emission;
     device const GpuInstance& in = world.instances[p.item.instance];
-    Vec3 emission = world.materials[in.material].emission;
     if (kTextures) {
         const u32 texture = world.materials[in.material].emission_tex;
-        const Vec2 uv = surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
-        if (texture != kNoTexture) emission = emission * sample_texture(world.textures, texture, uv, false).color;
+        if (texture != kNoTexture)
+            emission = emission * sample_texture(world.textures, texture,
+                                                 surface_uv(in, p.item.primitive, p.barycentrics.x, p.barycentrics.y),
+                                                 false).color;
     }
     if (kCutouts)
         emission = emission * surface_coverage(world, in, p.item.primitive, p.barycentrics.x, p.barycentrics.y);
@@ -319,6 +381,7 @@ kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
     queues.ray_count[stage.in_queue ^ 1u] = 0;
     queues.shadow_count = 0;
     queues.mirror_count = 0;
+    queues.fog_count = queues.fog_sun_count = queues.pane_count = 0;
     stats.path_rays += rays;
     stats.shadow_rays += shadows;
 }
@@ -338,17 +401,17 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
                       u32 i [[thread_position_in_grid]]) {
     if (i >= queues.ray_count[stage.in_queue]) return;
     const RayItem ray = rays[i];
-    hits[i] = trace(tlas, {instances, materials, lights, textures, nullptr}, ray.origin, ray.direction, ray.t_max,
-                    time[ray.path_id], false, frame.seed, wave_pixel(wave, ray.path_id),
-                    wave_sample(wave, ray.path_id), path_segment(stage.depth), 0.0f,
-                    kHidden && stage.depth == 0 ? kCameraRays : kAllRays);
+    hits[i] = trace(tlas, {instances, materials, lights, textures, nullptr, nullptr}, ray.origin, ray.direction, ray.t_max,
+                    time[ray.path_id],
+                    {frame.seed, wave_pixel(wave, ray.path_id), wave_sample(wave, ray.path_id), path_segment(stage.depth)},
+                    0.0f, kHidden && stage.depth == 0 ? kCameraRays : kAllRays);
 }
 
 // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on
 // a lamp and one on the segment each. One is traced, chosen by the light that it would bring if nothing were in the way
-// (resampled importance sampling, Talbot et al. 2005).
-static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, RayItem ray,
-                      float end, float opacity, float t, thread u32& shadow_rays) {
+// (resampled importance sampling, Talbot et al. 2005): the shadow ray that is left to be traced, black if there is none.
+static ShadowRayItem fog_light(World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, RayItem ray,
+                               float end, float opacity, float t) {
     const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment, count = fog_candidates(depth);
     const Sample2 pick = path_random(frame, wave, path, dim + kDimMediumLight),
                   along = path_random(frame, wave, path, dim + kDimMediumDistance);
@@ -381,11 +444,14 @@ static Vec3 fog_light(Tlas tlas, World world, constant FrameParams& frame, WaveP
         way = wi;
         distance = length_;
     }
-    if (!(target > 0.0f)) return vec3(0.0f);
-    ++shadow_rays;
-    return value * contribution_weight(s.sum, target) *
-           visibility(tlas, world, place, way, distance, t, frame.seed, wave_pixel(wave, path), wave_sample(wave, path),
-                      fog_segment(depth, 0u));
+    ShadowRayItem shadow;
+    shadow.origin = place;
+    shadow.t_max = distance;
+    shadow.direction = way;
+    shadow.shutter_t = t;
+    shadow.radiance = target > 0.0f ? value * contribution_weight(s.sum, target) : vec3(0.0f);
+    shadow.path_id = path;
+    return shadow;
 }
 
 // The same for the sun.
@@ -401,22 +467,16 @@ static Vec3 fog_sun(Tlas tlas, World world, constant FrameParams& frame, WavePar
                                         rotate_r2(disc, k));
         if (is_black(s.radiance)) continue;
         ++shadow_rays;
-        sum = sum + s.radiance * visibility(tlas, world, s.point, s.direction, 1e30f, t, frame.seed, wave_pixel(wave, path),
-                                            wave_sample(wave, path), fog_segment(depth, 1u + k));
+        sum = sum + s.radiance * visibility(tlas, world, s.point, s.direction, 1e30f, t,
+                                            {frame.seed, wave_pixel(wave, path), wave_sample(wave, path),
+                                             fog_segment(depth, 1u + k)});
     }
     return sum / float(count);
 }
 
-// A segment that looks for light in its fog, and what the light that it finds is worth.
-struct FogTask {
-    Vec3 weight;
-    u32 ray;
-};
-
 // What the fog does to a segment of a path: it dims whatever lies at the end of it and adds the light that it scatters
-// once towards the start. The shadow rays for that are traced here, before any other stage touches the path. Few segments
-// but the first look for light, so a threadgroup shares out those that do among as few of its threads as possible. Exists
-// only for scenes with fog.
+// once towards the start. The shadow rays for that go to a queue. Few segments but the first look for light, so a
+// threadgroup shares out those that do among as few of its threads as possible. Exists only for scenes with fog.
 [[max_total_threads_per_threadgroup(kMediumGroupSize)]]
 kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
@@ -428,15 +488,15 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
                    device const u32* media [[buffer(kBufMedium)]],
                    device const RayItem* rays [[buffer(kBufRaysIn)]],
                    device const HitItem* hits [[buffer(kBufHits)]],
-                   device const QueueState& queues [[buffer(kBufQueues)]],
-                   device atomic_uint* stats [[buffer(kBufStats)]],
+                   device ShadowRayItem* shadows [[buffer(kBufShadows)]],
+                   device FogTask* sun_tasks [[buffer(kBufRaysOut)]],
+                   device atomic_uint* queues [[buffer(kBufQueues)]],
                    device const GpuInstance* instances [[buffer(kBufInstances)]],
                    device const Material* materials [[buffer(kBufMaterials)]],
                    device const LightItem* lights [[buffer(kBufLights)]],
                    device const GpuTexture* textures [[buffer(kBufTextures)]],
                    device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
-                   constant SkyLights& sky [[buffer(kBufSky)]],
-                   Tlas tlas [[buffer(kBufTlas)]],
+                   device const LightTriangle* light_triangles [[buffer(kBufLightTriangles)]],
                    threadgroup atomic_uint& task_count [[threadgroup(0)]],
                    threadgroup FogTask* tasks [[threadgroup(1)]],
                    u32 lane [[thread_index_in_threadgroup]],
@@ -444,7 +504,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     const Fog fog = fog_params;
     if (lane == 0) atomic_store_explicit(&task_count, 0u, memory_order_relaxed);
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    if (i < queues.ray_count[stage.in_queue] && media[rays[i].path_id] == kNoMedium) {
+    if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed) && media[rays[i].path_id] == kNoMedium) {
         const RayItem ray = rays[i];
         const u32 path = ray.path_id;
         const float end = hits[i].instance == kNoHit ? ray.t_max : hits[i].distance;
@@ -465,16 +525,59 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
     if (lane >= atomic_load_explicit(&task_count, memory_order_relaxed)) return;
 
-    const World world = {instances, materials, lights, textures, profiles};
     const FogTask task = tasks[lane];
+    if (kSun) sun_tasks[append_simd(&queues[kFogSunQueue], 1u)] = task;
+    if (kSun && frame.light_count == 0) return;
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
-    const float opacity = fog_opacity(fog, ray.origin, ray.direction, end), t = time[ray.path_id];
+    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, frame, wave, fog,
+                                     stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end),
+                                     time[ray.path_id]);
+    shadow.radiance = shadow.radiance * task.weight;
+    const bool lit = !is_black(shadow.radiance);
+    const u32 place = append_simd(&queues[kFogQueue], lit ? 1u : 0u);
+    if (lit) shadows[place] = shadow;
+}
+
+// Makes the shadow rays that medium() has left the ones to be traced.
+kernel void prepare_fog(device QueueState& queues [[buffer(kBufQueues)]],
+                        device WaveStats& stats [[buffer(kBufStats)]]) {
+    queues.shadow_pending = queues.fog_count;
+    queues.shadow_groups[0] = (queues.fog_count + kGroupSize - 1) / kGroupSize;
+    queues.fog_sun_groups[0] = (queues.fog_sun_count + kGroupSize - 1) / kGroupSize;
+    queues.fog_sun_groups[1] = queues.fog_sun_groups[2] = 1;
+    stats.shadow_rays += queues.fog_count;
+}
+
+// Light of the sun in the fog. A segment looks for it more than once, so one thread traces all of its rays: a path has a
+// single writer here as well.
+kernel void fog_sunlight(constant FrameParams& frame [[buffer(kBufFrame)]],
+                         constant WaveParams& wave [[buffer(kBufWave)]],
+                         constant StageParams& stage [[buffer(kBufStage)]],
+                         constant Fog& fog_params [[buffer(kBufFog)]],
+                         device const float* time [[buffer(kBufTime)]],
+                         device Vec3* radiance [[buffer(kBufRadiance)]],
+                         device const RayItem* rays [[buffer(kBufRaysIn)]],
+                         device const FogTask* tasks [[buffer(kBufRaysOut)]],
+                         device const HitItem* hits [[buffer(kBufHits)]],
+                         device const QueueState& queues [[buffer(kBufQueues)]],
+                         device atomic_uint* stats [[buffer(kBufStats)]],
+                         device const GpuInstance* instances [[buffer(kBufInstances)]],
+                         device const Material* materials [[buffer(kBufMaterials)]],
+                         device const LightItem* lights [[buffer(kBufLights)]],
+                         device const GpuTexture* textures [[buffer(kBufTextures)]],
+                         constant SkyLights& sky [[buffer(kBufSky)]],
+                         Tlas tlas [[buffer(kBufTlas)]],
+                         u32 i [[thread_position_in_grid]]) {
+    if (i >= queues.fog_sun_count) return;
+    const Fog fog = fog_params;
+    const FogTask task = tasks[i];
+    const RayItem ray = rays[task.ray];
+    const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
     u32 shadow_rays = 0;
-    Vec3 light = vec3(0.0f);
-    if (!kSun || frame.light_count > 0)
-        light = fog_light(tlas, world, frame, wave, fog, stage.depth, ray, end, opacity, t, shadow_rays);
-    if (kSun) light = light + fog_sun(tlas, world, frame, wave, fog, sky, stage.depth, ray, end, opacity, t, shadow_rays);
+    const Vec3 light = fog_sun(tlas, {instances, materials, lights, textures, nullptr, nullptr}, frame, wave, fog, sky,
+                               stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id],
+                               shadow_rays);
     add_radiance(radiance, ray.path_id, light * task.weight);
     if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }
@@ -526,7 +629,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     const float t = time[path];
     device const GpuInstance& in = world.instances[hit.instance];
     Material material = world.materials[in.material];
-    const Affine m = lerp(Affine(in.open), Affine(in.close), t);
+    const Affine m = place_at(in, t);
     const Triangle tri = world_triangle(in, hit.primitive, m);
     const Vec2 uv = kTextures ? surface_uv(in, hit.primitive, hit.b1, hit.b2) : vec2(0.0f, 0.0f);
     TextureFootprint footprint;
@@ -795,6 +898,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device const LightItem* lights [[buffer(kBufLights)]],
                   device const GpuTexture* textures [[buffer(kBufTextures)]],
                   device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
+                   device const LightTriangle* light_triangles [[buffer(kBufLightTriangles)]],
                   constant SkyLights& sky [[buffer(kBufSky)]],
                   device const SkyTexel* sky_table [[buffer(kBufSkyTable)]],
                   constant GpuMirrors& mirrors [[buffer(kBufMirrors), function_constant(kMirrors)]],
@@ -806,15 +910,15 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     s.continues = s.lit = s.searches = false;
     constant GpuMirrors* mirrors_or_null = nullptr;
     if (kMirrors) mirrors_or_null = &mirrors;
-    // QueueState seen as an array of atomics: [0], [1] ray counts, [2] shadow count.
+    // QueueState seen as an array of atomics, whose first two are the ray counts.
     if (i < atomic_load_explicit(&queues[stage.in_queue], memory_order_relaxed))
         s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, cones,
                     aov, fog,
-                    {instances, materials, lights, textures, profiles}, {sky, sky_table}, mirrors_or_null);
+                    {instances, materials, lights, textures, profiles, light_triangles}, {sky, sky_table}, mirrors_or_null);
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
     if (s.continues) next_rays[ray] = s.ray;
-    const u32 shadow = append({&group_totals[1], &group_bases[1], lane}, &queues[2], s.lit ? 1u : 0u);
+    const u32 shadow = append({&group_totals[1], &group_bases[1], lane}, &queues[kShadowQueue], s.lit ? 1u : 0u);
     if (s.lit) shadows[shadow] = s.shadow;
     if (kMirrors) {
         const u32 job = append({&group_totals[2], &group_bases[2], lane},
@@ -823,14 +927,32 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
     }
 }
 
-// A path has at most one shadow ray per bounce, so radiance[path_id] has a single writer.
+// Does the ray come near the box around the panes within the distance t_max? Never says no wrongly: the box is widened by
+// far more than rounding moves anything.
+static bool may_meet_panes(constant StageParams& stage, Vec3 origin, Vec3 direction, float t_max) {
+    const Vec3 low = stage.pane_low, high = stage.pane_high;
+    const float margin = 1e-5f * (1.0f + max_magnitude(origin) + f_max(max_magnitude(low), max_magnitude(high)));
+    const metal::float3 o(origin.x, origin.y, origin.z);
+    metal::float3 d(direction.x, direction.y, direction.z);
+    d = metal::select(d, metal::float3(1e-20f), metal::abs(d) < 1e-20f);
+    const metal::float3 a = (metal::float3(low.x, low.y, low.z) - margin - o) / d,
+                        b = (metal::float3(high.x, high.y, high.z) + margin - o) / d;
+    const metal::float3 near = metal::min(a, b), far = metal::max(a, b);
+    return metal::max(metal::max(near.x, near.y), metal::max(near.z, 0.0f)) <=
+           metal::min(metal::min(far.x, far.y), metal::min(far.z, t_max));
+}
+
+// Shadow rays that surfaces have left, or fog. A path has at most one of either at a time, so radiance[path_id] has a single
+// writer. The few that may have panes to go through, if nothing else is in the way, go to a queue of their own: the others
+// would wait for them.
 kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
                    constant WaveParams& wave [[buffer(kBufWave)]],
-                   constant StageParams& stage [[buffer(kBufStage)]],  // of the bounce after the one that left the rays
+                   constant StageParams& stage [[buffer(kBufStage)]],
                    device const float* time [[buffer(kBufTime)]],
                    device Vec3* radiance [[buffer(kBufRadiance)]],
                    device const ShadowRayItem* shadows [[buffer(kBufShadows)]],
-                   device const QueueState& queues [[buffer(kBufQueues)]],
+                   device u32* pane_rays [[buffer(kBufRaysOut)]],
+                   device QueueState& queues [[buffer(kBufQueues)]],
                    device atomic_uint* stats [[buffer(kBufStats)]],
                    device const GpuInstance* instances [[buffer(kBufInstances)]],
                    device const Material* materials [[buffer(kBufMaterials)]],
@@ -841,9 +963,42 @@ kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (i >= queues.shadow_pending) return;
     const ShadowRayItem s = shadows[i];
     if (s.shutter_t != time[s.path_id]) atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed);
-    const Vec3 visible = visibility(tlas, {instances, materials, lights, textures, nullptr}, s.origin, s.direction, s.t_max,
-                                    s.shutter_t, frame.seed, wave_pixel(wave, s.path_id),
-                                    wave_sample(wave, s.path_id), light_segment(stage.depth - 1));
+    if (blocked(tlas, {instances, materials, lights, textures, nullptr, nullptr}, s.origin, s.direction, s.t_max, s.shutter_t,
+                {frame.seed, wave_pixel(wave, s.path_id), wave_sample(wave, s.path_id), stage.shadow_segment}))
+        return;
+    const bool panes = kPanes && may_meet_panes(stage, s.origin, s.direction, s.t_max);
+    if (!panes) add_radiance(radiance, s.path_id, s.radiance);
+    if (!kPanes) return;
+    const u32 place = append_simd((device atomic_uint*)&queues.pane_count, panes ? 1u : 0u);
+    if (panes) pane_rays[place] = i;
+}
+
+kernel void prepare_panes(device QueueState& queues [[buffer(kBufQueues)]]) {
+    queues.shadow_pending = queues.pane_count;
+    queues.pane_groups[0] = (queues.pane_count + kGroupSize - 1) / kGroupSize;
+    queues.pane_groups[1] = queues.pane_groups[2] = 1;
+    queues.pane_count = 0;
+}
+
+// The rest of the way of those rays.
+kernel void shadow_panes(constant FrameParams& frame [[buffer(kBufFrame)]],
+                         constant WaveParams& wave [[buffer(kBufWave)]],
+                         constant StageParams& stage [[buffer(kBufStage)]],
+                         device Vec3* radiance [[buffer(kBufRadiance)]],
+                         device const ShadowRayItem* shadows [[buffer(kBufShadows)]],
+                         device const u32* pane_rays [[buffer(kBufRaysOut)]],
+                         device const QueueState& queues [[buffer(kBufQueues)]],
+                         device const GpuInstance* instances [[buffer(kBufInstances)]],
+                         device const Material* materials [[buffer(kBufMaterials)]],
+                         device const LightItem* lights [[buffer(kBufLights)]],
+                         device const GpuTexture* textures [[buffer(kBufTextures)]],
+                         Tlas tlas [[buffer(kBufTlas)]],
+                         u32 i [[thread_position_in_grid]]) {
+    if (i >= queues.shadow_pending) return;
+    const ShadowRayItem s = shadows[pane_rays[i]];
+    const Vec3 visible = pane_transmittance(
+        tlas, {instances, materials, lights, textures, nullptr, nullptr}, s.origin, s.direction, s.t_max, s.shutter_t,
+        {frame.seed, wave_pixel(wave, s.path_id), wave_sample(wave, s.path_id), stage.shadow_segment});
     if (!is_black(visible)) add_radiance(radiance, s.path_id, s.radiance * visible);
 }
 

@@ -217,6 +217,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
             .add("medium", s.stage_ms->medium)
             .add("shade", s.stage_ms->shade)
             .add("shadow", s.stage_ms->shadow)
+            .add("fog_shadow", s.stage_ms->fog_shadow)
             .add("accumulate", s.stage_ms->accumulate)
             .add("tonemap", s.stage_ms->tonemap);
     for (const hal::KernelTime& k : s.kernel_ms) stages.add(k.name, k.ms);

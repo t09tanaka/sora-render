@@ -37,6 +37,10 @@ public:
     // Largest colour component of any light, zero without lights.
     float brightest_light() const { return brightest_light_; }
 
+    // A box around all panes while the shutter is open, low above high without any.
+    Vec3 pane_low() const { return pane_low_; }
+    Vec3 pane_high() const { return pane_high_; }
+
     void bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger index) const;
 
     id<MTLBuffer> instances, materials, lights;  // GpuInstance, Material, LightItem
@@ -83,8 +87,9 @@ private:
     void sync_mesh(const scene::Slot<scene::MeshState>& slot, Mesh& mesh, UploadStats& stats);
     void sync_textures(const std::vector<scene::TextureView>& views, UploadStats& stats);
     void sync_sky(const scene::SceneState& state, const scene::DrawList& list);
+    void bound_panes(const scene::SceneState& state, const scene::DrawList& list);
     void build_instances(const scene::DrawList& list);
-    MTLInstanceAccelerationStructureDescriptor* describe_tlas(const scene::DrawList& list);
+    MTLInstanceAccelerationStructureDescriptor* describe_tlas(const scene::SceneState& state, const scene::DrawList& list);
     void build_lights(const scene::SceneState& state, const scene::DrawList& list);
     Build allocate(MTLAccelerationStructureDescriptor* descriptor);
     void run(const Build& build);
@@ -107,6 +112,7 @@ private:
     std::uint64_t light_revision_ = 0;
     std::vector<LightKey> light_keys_;
     bool moving_ = false;
+    Vec3 pane_low_{}, pane_high_{};
 };
 
 }  // namespace sora::hal

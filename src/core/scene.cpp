@@ -647,6 +647,11 @@ bool same_world(const SceneState& a, const SceneState& b) {
                         a.spots == b.spots && a.hidden_from_camera == b.hidden_from_camera && a.changing == b.changing);
 }
 
+bool has_holes(const SceneState& state, const MaterialDesc& m) {
+    return m.opacity < 1.0f || m.alpha_cutoff > 0.0f ||
+           (m.base_color_tex != kNoTexture && state.textures[m.base_color_tex].value->translucent);
+}
+
 std::uint32_t features(const SceneState& state) {
     std::uint32_t bits = 0;
     if (state.fog.density > 0.0f) bits |= kFeatureFog;
@@ -664,7 +669,7 @@ std::uint32_t features(const SceneState& state) {
         const MaterialChanges later = change != state.changing.end() ? change->second : MaterialChanges{};
         if (m.transmission > 0.0f) bits |= kFeatureGlass;
         if ((later.emission || !is_black(m.emission)) && state.spots.contains(slot.value->material.index)) bits |= kFeatureSpots;
-        if (later.opacity || m.opacity < 1.0f || m.alpha_cutoff > 0.0f) bits |= kFeatureCutouts;
+        if (later.opacity || has_holes(state, m)) bits |= kFeatureCutouts;
         if (m.normal_tex != kNoTexture) bits |= kFeatureNormalMaps;
         if (m.clearcoat > 0.0f || m.subsurface > 0.0f || m.sheen > 0.0f || m.anisotropy > 0.0f || m.multiscatter > 0.0f)
             bits |= kFeatureLayers;
@@ -676,8 +681,6 @@ std::uint32_t features(const SceneState& state) {
         if (is_pane(m)) bits |= kFeaturePanes;
         for (std::uint32_t texture : {m.base_color_tex, m.roughness_tex, m.metallic_tex, m.emission_tex, m.normal_tex})
             if (texture != kNoTexture) bits |= kFeatureTextures;
-        if (m.base_color_tex != kNoTexture && state.textures[m.base_color_tex].value->translucent)
-            bits |= kFeatureCutouts;
     }
     return bits;
 }

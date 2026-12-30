@@ -168,7 +168,8 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     build_lights(state, list);
     sync_sky(state, list);
     build_instances(list);
-    const Build top = allocate(describe_tlas(list));
+    bound_panes(state, list);
+    const Build top = allocate(describe_tlas(state, list));
     // Refits change structures that the scene before still uses, so they wait until nothing is left to be allocated.
     run_refits(stats);
     run(top);
@@ -339,7 +340,29 @@ void MetalScene::build_instances(const scene::DrawList& list) {
     instances = context_->shared_buffer(data);
 }
 
-MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scene::DrawList& list) {
+void MetalScene::bound_panes(const scene::SceneState& state, const scene::DrawList& list) {
+    pane_low_ = vec3(1e30f);
+    pane_high_ = vec3(-1e30f);
+    for (const scene::DrawInstance& in : list.instances) {
+        if (!is_pane(*state.materials[in.material].value)) continue;
+        // Points move along straight lines from one key to the other, so they stay within a box around both.
+        for (const Vec3 p : state.meshes[in.mesh].value->data->positions)
+            for (const Affine& key : {in.transform.open, in.transform.close}) {
+                const Vec3 q = transform_point(key, p);
+                pane_low_ = {std::min(pane_low_.x, q.x), std::min(pane_low_.y, q.y), std::min(pane_low_.z, q.z)};
+                pane_high_ = {std::max(pane_high_.x, q.x), std::max(pane_high_.y, q.y), std::max(pane_high_.z, q.z)};
+            }
+    }
+}
+
+static std::uint32_t ray_mask(const scene::SceneState& state, const scene::DrawInstance& in) {
+    const scene::MaterialDesc& m = *state.materials[in.material].value;
+    const std::uint32_t kind = is_pane(m) ? kPaneRays : scene::has_holes(state, m) ? kCutoutRays : kOpaqueRays;
+    return kind | (in.camera_visible ? kCameraRays : 0u);
+}
+
+MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scene::SceneState& state,
+                                                                    const scene::DrawList& list) {
     NSMutableArray<id<MTLAccelerationStructure>>* blases = [NSMutableArray array];
     std::vector<std::uint32_t> blas_index(meshes_.size(), 0);
     resident_.clear();
@@ -366,8 +389,8 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         std::vector<Affine> keys;
         for (const scene::DrawInstance& in : list.instances) {
             MTLAccelerationStructureMotionInstanceDescriptor d{};
+            d.mask = ray_mask(state, in);
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = in.camera_visible ? kAllRays : kAllRays & ~kCameraRays;
             d.accelerationStructureIndex = blas_index[in.mesh];
             d.motionTransformsStartIndex = static_cast<std::uint32_t>(keys.size());
             d.motionTransformsCount = 2;
@@ -387,8 +410,8 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         std::vector<MTLAccelerationStructureInstanceDescriptor> descriptors;
         for (const scene::DrawInstance& in : list.instances) {
             MTLAccelerationStructureInstanceDescriptor d{};
+            d.mask = ray_mask(state, in);
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = in.camera_visible ? kAllRays : kAllRays & ~kCameraRays;
             d.accelerationStructureIndex = blas_index[in.mesh];
             std::memcpy(&d.transformationMatrix, &in.transform.open, sizeof(Affine));
             descriptors.push_back(d);

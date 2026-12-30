@@ -88,12 +88,13 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
                           device const LightItem* lights [[buffer(kBufLights)]],
                           device const GpuTexture* textures [[buffer(kBufTextures)]],
                           device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
+                          device const LightTriangle* light_triangles [[buffer(kBufLightTriangles)]],
                           constant SkyLights& sky [[buffer(kBufSky)]],
                           constant GpuMirrors& mirrors [[buffer(kBufMirrors)]],
                           Tlas tlas [[buffer(kBufTlas)]],
                           u32 i [[thread_position_in_grid]]) {
     if (i >= queues.mirror_count) return;
-    const World world = {instances, materials, lights, textures, profiles};
+    const World world = {instances, materials, lights, textures, profiles, light_triangles};
     device const MirrorJob& job = mirrors.jobs[i];
     const u32 path = job.path_id, dim = kDimMirror + stage.depth * kDimsPerMirror;
     const Sample2 choice = path_random(frame, wave, path, dim + kDimMirrorChoice);
@@ -183,10 +184,10 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
     const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path);
     const Vec3 way = place - receiver.origin;
     const float distance = length(way);
-    const HitItem hit = trace(tlas, world, receiver.origin, way / distance, distance, t, true, frame.seed, pixel, sample,
-                              to_mirror_segment(stage.depth));
+    const RayName name = {frame.seed, pixel, sample, to_mirror_segment(stage.depth)};
     u32 rays = 1;
-    if (hit.instance == kNoHit) {
+    if (!blocked(tlas, world, receiver.origin, way / distance, distance, t, name) &&
+        !(kPanes && trace(tlas, world, receiver.origin, way / distance, distance, t, name, 0.0f, kPaneRays).instance != kNoHit)) {
         ++rays;
         Vec3 on = query.light;
         float to_light = 1e30f;
@@ -195,8 +196,8 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
             to_light = length(on);
             on = on / to_light;
         }
-        const Vec3 visible = visibility(tlas, world, place, on, to_light, t, frame.seed, pixel, sample,
-                                        from_mirror_segment(stage.depth));
+        const Vec3 visible = visibility(tlas, world, place, on, to_light, t,
+                                        {frame.seed, pixel, sample, from_mirror_segment(stage.depth)});
         if (!is_black(visible)) add_radiance(radiance, path, value * contribution_weight(s.sum, target) * visible);
     }
     atomic_fetch_add_explicit(&stats[1], rays, memory_order_relaxed);

@@ -325,6 +325,9 @@ struct SceneState {
     std::map<std::uint32_t, MaterialChanges> changing;  // likewise
 };
 
+// May rays pass through a surface of this material as if it were not there, see coverage()?
+bool has_holes(const SceneState& state, const MaterialDesc& material);
+
 // kFeature* bits of everything that is drawn.
 std::uint32_t features(const SceneState& state);
 

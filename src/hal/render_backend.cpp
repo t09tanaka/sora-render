@@ -164,7 +164,7 @@ void add(RenderStats& sum, const RenderStats& s) {
     if (s.stage_ms) {
         if (!sum.stage_ms) sum.stage_ms.emplace();
         for (double StageTimes::* stage : {&StageTimes::raygen, &StageTimes::trace, &StageTimes::medium, &StageTimes::shade,
-                                           &StageTimes::shadow, &StageTimes::accumulate, &StageTimes::tonemap})
+                                           &StageTimes::shadow, &StageTimes::fog_shadow, &StageTimes::accumulate, &StageTimes::tonemap})
             (*sum.stage_ms).*stage += (*s.stage_ms).*stage;
     }
     sum.samples += s.samples;

@@ -382,7 +382,8 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
   tone mapping of the denoised image and, unless OIDN uses the GPU, the denoising (0 without OIDN): `frame_ms` + `behind_ms` counts every part of a frame once.
 - GPU times come from hardware time stamps and include whatever other processes run in between.
 - `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path
-  tracer or every kernel of the fast mode.
+  tracer or every kernel of the fast mode. `fog_shadow` is the shadow rays that fog sends to lights, which the CPU backend
+  counts as part of `medium`.
 - `mean_spp` counts the extra samples of the fast mode, `spp` does not.
 - `mrays_per_sec` = (`path_rays` + `shadow_rays`) / `render_ms`.
 - `mean_luminance` is linear radiance before tone mapping.
@@ -474,7 +475,7 @@ src/io/, src/cli/      PNG, QOI, .cube, shot and diagnostics JSON, frame writer,
 tests/oracle/          Layer B: independent reference path tracer
 ```
 
-- **Wavefront.** `RayGen -> Intersect -> Shade -> Shadow -> Accumulate` over SOA path state in
+- **Wavefront.** `RayGen -> Intersect -> Medium -> Shade -> Shadow -> Accumulate` over SOA path state in
   fixed batches of at most 1,048,576 paths. Larger frames are tiled; small frames trace several
   samples per batch. Random numbers depend only on (seed, pixel, sample, dimension), so neither
   batching nor queue order changes the image. Eight batches share one compute encoder, separated by
