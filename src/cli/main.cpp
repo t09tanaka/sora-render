@@ -144,7 +144,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                Default: off
   --adaptive-min-spp <n>       samples that every pixel gets, default: 4
   --adaptive-threshold <e>     noise at which a pixel is done, as a standard error on the scale of the displayed
-                               image from 0 to 1, default: 0.02, or 0.04 with --denoise oidn. Lower is slower
+                               image from 0 to 1, default: 0.02, or 0.035 with --denoise oidn. Lower is slower
                                and cleaner
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
@@ -511,7 +511,7 @@ Options parse(int argc, char** argv) {
         throw UsageError{"--adaptive-min-spp and --adaptive-threshold need --adaptive on"};
     if (o.adaptive_min_spp && *o.adaptive_min_spp == 0) throw UsageError{"--adaptive-min-spp must be at least 1"};
     o.config.adaptive_min_spp = o.adaptive_min_spp.value_or(o.config.adaptive_min_spp);
-    o.config.adaptive_threshold = o.adaptive_threshold.value_or(o.oidn ? 0.04f : o.config.adaptive_threshold);
+    o.config.adaptive_threshold = o.adaptive_threshold.value_or(o.oidn ? 0.035f : o.config.adaptive_threshold);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)
