@@ -7,6 +7,7 @@
 
 #include "core/asset_cache.hpp"
 #include "core/baked_texture.hpp"
+#include "core/light_tree.hpp"
 #include "core/manifold.hpp"
 #include "hal/cpu_ref/bvh.hpp"
 #include "hal/cpu_ref/parallel.hpp"
@@ -127,6 +128,7 @@ public:
         profiles_ = scene::build_emission_profiles(state);
         mirrors_ = {};
         mirrors_built_ = false;
+        light_tree_.clear();
         instances_ = std::move(list.instances);
         lights_ = std::move(list.lights);
 
@@ -160,6 +162,11 @@ public:
             mirrors_built_ = true;
         }
         if (config.manifold_nee && mirrors_.lights.node_count > 0) features_ |= kFeatureMirrors;
+        if (config.light_tree && scene::wants_light_tree(*state_, lights_.size())) {
+            if (light_tree_.empty())
+                light_tree_ = scene::build_light_tree(scene::light_bounds(*state_, scene::build_draw_list(*state_))).nodes;
+            features_ |= kFeatureLightTree;
+        }
         fog_ = state_->fog;
         out.stats = {};
         out.stats.stage_ms.emplace();
@@ -467,10 +474,24 @@ private:
                              [](float x, const LightItem& l) { return x < l.cdf; }) -
             lights_.begin());
         const LightItem& item = lights_[light];
+        return light_point(item, sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf)), t);
+    }
+    struct LightNodes {
+        const LightNode* nodes;
+        LightNode node(std::uint32_t i) const { return nodes[i]; }
+    };
+    // The same with a lamp that suits a query. The chance of that takes the place of its share of all light.
+    LightPoint sample_light(const LightQuery& query, Sample2 u, float t) const {
+        const LightPick pick = sample_light_tree(LightNodes{light_tree_.data()}, query, u.x);
+        LightItem item = lights_[pick.light];
+        item.pick_pdf = pick.pdf;
+        u.x = pick.u;
+        return light_point(item, sample_triangle(u), t);
+    }
+    LightPoint light_point(const LightItem& item, Sample2 b, float t) const {
         const scene::DrawInstance& in = instances_[item.instance];
         const Affine m = lerp(in.transform.open, in.transform.close, t);
         const Triangle tri = world_triangle(in, item.primitive, m);
-        const Sample2 b = sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf));
         const Vec3 point = tri.v0 * (1.0f - b.x - b.y) + tri.v1 * b.x + tri.v2 * b.y;
         const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
         const float double_area = length(area_normal);
@@ -569,13 +590,14 @@ private:
         const std::uint32_t dim = kDimMedium + depth * kDimsPerSegment, count = fog_candidates(depth);
         const Sample2 pick = random(w, path, dim + kDimMediumLight), along = random(w, path, dim + kDimMediumDistance);
         const float t = time_[path];
+        const LightQuery query = light_along_segment(ray.origin, ray.direction, end, fog_.anisotropy_g);
         Selection s = begin_selection(along.y);
         Vec3 value = vec3(0.0f), place = vec3(0.0f), way = vec3(0.0f);
         float target = 0.0f, distance = 0.0f;
         for (std::uint32_t i = 0; i < count; ++i) {
             Sample2 u = rotate_r2(pick, i);
             u.x = (static_cast<float>(i) + pick.x) / static_cast<float>(count);
-            const LightPoint light = sample_light(u, t);
+            const LightPoint light = has(kFeatureLightTree) ? sample_light(query, u, t) : sample_light(u, t);
             const DistanceSample d = sample_fog_distance(fog_, ray.origin, ray.direction, end, opacity, light.position,
                                                          fraction(along.x + static_cast<float>(i) * 0.61803399f));
             if (!(d.pdf > 0.0f)) continue;
@@ -1036,6 +1058,7 @@ private:
     std::vector<EmissionProfile> profiles_;  // by material
     scene::MirrorScene mirrors_;             // built once it is asked for
     bool mirrors_built_ = false;
+    std::vector<LightNode> light_tree_;  // empty until it is wanted
     Bvh tlas_;
 
     FrameParams frame_{};

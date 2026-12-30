@@ -21,6 +21,7 @@ constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
 constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
 constant bool kHidden = (kFeatures & kFeatureHidden) != 0;
 constant bool kMirrors = (kFeatures & kFeatureMirrors) != 0;  // see manifold.metal
+constant bool kLightTree = (kFeatures & kFeatureLightTree) != 0;  // for lamps in fog
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 constant bool kAov [[function_constant(kConstantAov)]];
@@ -181,6 +182,7 @@ struct LightPoint {
     float double_area;
     Sample2 barycentrics;
 };
+static LightPoint light_point(World world, u32 light, LightItem item, Sample2 b, float t);
 static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t) {
     u32 light = 0;
     for (u32 count = light_count - 1; count > 0;) {  // first entry with u < cdf
@@ -192,9 +194,26 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
             count -= half_count + 1;
         }
     }
+    const LightItem item = world.lights[light];
+    return light_point(world, light, item, sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf)), t);
+}
+
+struct LightNodes {
+    device const LightNode* nodes;
+    LightNode node(u32 i) const { return nodes[i]; }
+};
+// The same with a lamp that suits a query. The chance of that takes the place of its share of all light.
+static LightPoint sample_light(World world, LightNodes tree, LightQuery query, Sample2 u, float t) {
+    const LightPick pick = sample_light_tree(tree, query, u.x);
+    LightItem item = world.lights[pick.light];
+    item.pick_pdf = pick.pdf;
+    u.x = pick.u;
+    return light_point(world, pick.light, item, sample_triangle(u), t);
+}
+
+static LightPoint light_point(World world, u32 light, LightItem item, Sample2 b, float t) {
     LightPoint p;
-    p.item = world.lights[light];
-    const Sample2 b = sample_triangle(reuse_after_pick(u, p.item.cdf, p.item.pick_pdf));
+    p.item = item;
     p.barycentrics = b;
 #if SORA_MOTION
     device const GpuInstance& in = world.instances[p.item.instance];
@@ -410,18 +429,19 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
 // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on
 // a lamp and one on the segment each. One is traced, chosen by the light that it would bring if nothing were in the way
 // (resampled importance sampling, Talbot et al. 2005): the shadow ray that is left to be traced, black if there is none.
-static ShadowRayItem fog_light(World world, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth, RayItem ray,
-                               float end, float opacity, float t) {
+static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth,
+                               RayItem ray, float end, float opacity, float t) {
     const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment, count = fog_candidates(depth);
     const Sample2 pick = path_random(frame, wave, path, dim + kDimMediumLight),
                   along = path_random(frame, wave, path, dim + kDimMediumDistance);
+    const LightQuery query = light_along_segment(ray.origin, ray.direction, end, fog.anisotropy_g);
     Selection s = begin_selection(along.y);
     Vec3 value = vec3(0.0f), place = vec3(0.0f), way = vec3(0.0f);
     float target = 0.0f, distance = 0.0f;
     for (u32 i = 0; i < count; ++i) {
         Sample2 u = rotate_r2(pick, i);
         u.x = (float(i) + pick.x) / float(count);
-        const LightPoint light = sample_light(world, frame.light_count, u, t);
+        const LightPoint light = kLightTree ? sample_light(world, tree, query, u, t) : sample_light(world, frame.light_count, u, t);
         const DistanceSample d = sample_fog_distance(fog, ray.origin, ray.direction, end, opacity, light.position,
                                                      fraction(along.x + float(i) * 0.61803399f));
         if (!(d.pdf > 0.0f)) continue;
@@ -530,9 +550,9 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (kSun && frame.light_count == 0) return;
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
-    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, frame, wave, fog,
-                                     stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end),
-                                     time[ray.path_id]);
+    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, {stage.light_tree},
+                                     frame, wave, fog, stage.depth, ray, end,
+                                     fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id]);
     shadow.radiance = shadow.radiance * task.weight;
     const bool lit = !is_black(shadow.radiance);
     const u32 place = append_simd(&queues[kFogQueue], lit ? 1u : 0u);

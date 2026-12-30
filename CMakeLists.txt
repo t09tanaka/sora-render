@@ -74,6 +74,7 @@ embed_shader(present kPresentShader strict ${shared_headers} include/sora/shared
 embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   include/sora/shared/restir.h
   include/sora/shared/lights.h
+  include/sora/shared/light_tree.h
   include/sora/shared/shutter.h
   include/sora/shared/manifold.h
   src/hal/metal/manifold_types.h
@@ -107,6 +108,7 @@ add_library(sora STATIC
   src/core/asset_cache.cpp
   src/core/temporal_qa.cpp
   src/core/lighting.cpp
+  src/core/light_tree.cpp
   src/core/manifold.cpp
   src/core/texture.cpp
   src/core/baked_texture.cpp

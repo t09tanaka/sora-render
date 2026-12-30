@@ -106,6 +106,18 @@ otherwise found only by scattered rays that happen to meet the mirror in the rig
 
 The mean of an image does not change. Without the option, or in scenes with no such mirror or light, no bit does.
 
+### 2.4 Lamps for the fog
+
+Path tracing mode, Metal and CPU, unless `--light-tree off`. With more than one emissive triangle in a scene with fog, the lamps
+for a segment of a path (section 9) are chosen with a binary tree over all of them. A node knows a box around its lamps and a cone around
+their normals, both for as long as the shutter is open, the widest angle at which they shine, and their share of all light. The
+chance of each half of a node goes by an estimate of what it scatters towards the start of the segment: distance and cosine at
+the lamp integrated over the segment, and the phase function. It is never below 1/16, and goes by the share of light where
+the estimate is zero for both. So every lamp has a chance above zero, the density of a sample is the exact product of the chances on
+the way to it, and the mean of an image does not depend on the estimate or on the tree. That is as exact as the 24 bits of a
+random number: with hundreds of thousands of lamps, those with a chance below 2^-24 are met a little more or less often than
+their density says, by about 0.1% of all choices at 100,000. All other light samples choose lamps by area times luminance.
+
 ## 3. BRDF
 
 Parameters: `base_color` (RGB), `roughness`, `metallic`, `specular`, `ior`. All are finite, and `ior > 0`.
@@ -375,7 +387,7 @@ path lengths. Its output is linear radiance as well, finite and never clamped. I
     environment map included, and light scattered more than once.
 - The sun shines through all of the fog above, so it makes shafts of light only if `height_falloff` is above zero. The fast
   mode dims the sun but does not scatter its light in fog.
-- Along a segment, one point of a lamp is tested for being hidden, chosen among several by the light that it would bring, and
+- Along a segment, one point of a lamp is tested for being hidden, chosen among several (2.4) by the light that it would bring, and
   the sun from up to four points. Later segments do so by chance, more often the more light they may bring; the light that
   is found counts for more in turn, so none of this changes the mean of an image.
 - Scattering in the fog counts as an event of section 6, after which the path ends. Light that reaches the fog through

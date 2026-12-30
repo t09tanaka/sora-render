@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "core/light_tree.hpp"
 #include "core/manifold.hpp"
 #include "hal/metal/manifold_types.h"
 #include "hal/metal/metal_context.hpp"
@@ -52,6 +53,7 @@ public:
             const bool same = scene::only_view_changed(scene_.state(), snapshot);
             const UploadStats stats = scene_.upload(snapshot);
             if (!same) forget_mirrors();
+            if (!same) light_tree_ = nil;
             return stats;
         }
     }
@@ -65,6 +67,10 @@ public:
             if (config.manifold_nee && scene_.state()) {
                 sync_mirrors();
                 if (mirrors_.lights.node_count > 0) features |= kFeatureMirrors;
+            }
+            if (uses_light_tree(config) && scene_.state() && scene::wants_light_tree(*scene_.state(), scene_.light_count())) {
+                sync_light_tree();
+                features |= kFeatureLightTree;
             }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
             else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise);
@@ -89,6 +95,11 @@ public:
             if (config.mode == RenderMode::kFast) {
                 sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures, state.instances.size());
                 return sum;
+            }
+            if (uses_light_tree(config)) {
+                const std::size_t lights = scene::build_draw_list(state).lights.size();
+                if (scene::wants_light_tree(state, lights))
+                    sum.geometry += MetalContext::buffer_size(scene::light_tree_nodes(lights) * sizeof(LightNode));
             }
             const WaveParams wave = plan_waves(config).front();
             sum.framebuffers += MetalContext::buffer_size(std::uint64_t{config.width} * config.height * sizeof(Vec3));
@@ -211,6 +222,15 @@ private:
         mirrors_built_ = true;
     }
 
+    static bool uses_light_tree(const RenderConfig& config) { return config.light_tree && config.mode == RenderMode::kPathTrace; }
+    // Likewise.
+    void sync_light_tree() {
+        if (light_tree_) return;
+        const scene::SceneState& state = *scene_.state();
+        const scene::DrawList list = scene::build_draw_list(state);
+        light_tree_ = context_.shared_buffer(scene::build_light_tree(scene::light_bounds(state, list)).nodes);
+    }
+
     static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
 
     // All that allocate() makes but the films. Keep the two alike.
@@ -306,7 +326,7 @@ private:
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
     void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
-        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high()};
+        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high(), light_tree_.gpuAddress};
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         [e setBuffer:rays_[stage_.in_queue] offset:0 atIndex:kBufRaysIn];
         [e setBuffer:rays_[stage_.in_queue ^ 1u] offset:0 atIndex:kBufRaysOut];
@@ -356,6 +376,7 @@ private:
             [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
             [e useResources:written count:std::size(written) usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
+        if (features_ & kFeatureLightTree) [e useResource:light_tree_ usage:MTLResourceUsageRead];
         // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
@@ -470,6 +491,7 @@ private:
     id<MTLBuffer> mirror_paths_, mirror_jobs_;  // by path, nil until a scene needs them
     // Of the scene.
     id<MTLBuffer> mirror_nodes_, mirror_triangles_, mirror_instances_;
+    id<MTLBuffer> light_tree_;  // LightNode, nil until it is wanted
     GpuMirrors mirrors_{};
     bool mirrors_built_ = false;
     Batch batches_[2];

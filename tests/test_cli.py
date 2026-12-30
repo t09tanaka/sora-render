@@ -560,6 +560,7 @@ class Images(unittest.TestCase):
                               (("--mode", "fast", "--denoise", "none"), "on or off"),
                               (("--mode", "fast", "--manifold-nee", "on"), "--mode pt"),
                               (("--manifold-nee", "maybe"), "--manifold-nee"),
+                              (("--mode", "fast", "--light-tree", "off"), "--mode pt"),
                               (("--mode", "fast", "--texture-filter-spp", "16"), "--mode pt"),
                               (("--texture-filter", "off", "--texture-filter-spp", "16"), "--texture-filter off"),
                               (("--texture-filter-spp", "0"), "at least 1"),
