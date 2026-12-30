@@ -463,6 +463,26 @@ the candidate is compared with the time that was locked. It decides the exit cod
 else runs on the machine (the same build measured 1.0x to 1.3x against it). On a busy machine that is exit 2 unless `--allow-contended`. Exit codes are as above.
 `--scene-file` gates a scene of your own; the files that it refers to are not checked for changes.
 
+A shot of your own usually needs more than the scene file. These are given while locking and kept with
+the lock, so that every later run uses them: `--shot-args` (optics and motion only, such as
+`--shutter-angle`, `--f-stop`, `--focus-distance`, `--sensor`, `--fps`), `--first-frame` (a part of a longer
+sequence) and `--denoise oidn` (every render but the golden; needs a build with `SORA_ENABLE_OIDN`).
+`--golden-cli` renders the golden with another build than the one that locks the baseline.
+
+```bash
+python3 scripts/bench_pt_gate.py --scene-file shot/scene.json --cli old/sora-cli --golden-cli build/sora-cli \
+    --shot-args='--shutter-angle 180 --f-stop 2.8' --first-frame 48 --denoise oidn --lock
+python3 scripts/bench_pt_gate.py --scene-file shot/scene.json --label spp8 --spp 8 --rounds 5 \
+    --current-cli build/sora-cli --baseline-cli old/sora-cli
+```
+
+`--current-cli` adds a second reference: that build at the samples of the lock, against the same golden.
+The candidate then also has to keep `temporal_flicker` within 1.15 times and `worst_tile_psnr_db` within
+1 dB of it. The verdicts against the lock and against the current build are reported apart
+(`PASS_vs_locked`, `PASS_vs_current`), and `QUALITY_PASS` needs both. A lock of a scene file is named after
+its directory and file plus a part that tells paths apart (`--name` chooses another), so shots that are all
+called `scene.json` do not overwrite each other.
+
 ## Design
 
 ```

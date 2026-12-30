@@ -343,8 +343,9 @@ if not base:
 elif "--frame" in options:
     write(base, frames[int(options["--frame"])])
 else:
+    first = int(options.get("--frame-range", "0:").split(":")[0])
     for k, image in enumerate(frames):
-        write(base + "_%04d" % k, image)
+        write(base + "_%04d" % (first + k), image)
 if "--diagnostics-json" in options:
     counters = [dict(nan_count=0, inf_count=0, time_mismatch_count=0, exposure_ev=0.0) for _ in frames]
     counters[0].update(config["counters"])
@@ -959,6 +960,139 @@ class PtGate(unittest.TestCase):
         code, output = self.main(self.dir, "--scene-file", str(scene), "--label", "run")
         self.assertEqual(code, 2, output)
         self.assertIn("scene file differs", output)
+
+    # --- shots of a scene file -------------------------------------------------------------------
+
+    SHOT = "--shot-args=--shutter-angle 180 --f-stop=2.8 --focus-distance 4.6"
+    SIZE = ["--width", "200", "--height", "136"]
+
+    def scene_file(self, *parts, text="{}"):
+        path = self.dir.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return str(path)
+
+    def calls(self, build):
+        """Options of every run of one build so far, and forgets them."""
+        path = self.dir / build / "calls.jsonl"
+        calls = [json.loads(line) for line in path.read_text().splitlines()]
+        path.unlink()
+        return calls
+
+    def shot_record(self, name):
+        return json.loads((self.dir / "bench" / "pt_gate" / name / "history.jsonl").read_text().splitlines()[-1])
+
+    def test_shot_options_reach_every_render_and_the_denoiser_all_but_the_golden(self):
+        for build in ("old", "now"):
+            self.stub(self.dir, build, Synthetic.rendered(self.golden, 1))
+        scene = self.scene_file("shot", "scene.json")
+        common = ["--scene-file", scene, "--name", "shot"]
+        code, output = self.main(self.dir, *common, "--lock", self.SHOT, "--first-frame", "48", "--denoise", "oidn",
+                                 "--golden-cli", str(self.dir / "now" / "sora-cli"), *self.SIZE, build="old")
+        self.assertEqual(code, 0, output)
+        golden, = self.calls("now")
+        locked = self.calls("old")
+        self.assertNotIn("--denoise", golden)
+        self.assertEqual({c.get("--denoise") for c in locked}, {"oidn"})
+        for call in [golden, *locked]:
+            self.assertEqual((call["--shutter-angle"], call["--f-stop"], call["--focus-distance"],
+                              call["--frame-range"]), ("180", "2.8", "4.6", "48:8"))
+            self.assertNotIn("--frames", call)
+
+        code, output = self.main(self.dir, *common, "--label", "run", "--spp", "8", "--rounds", "1",
+                                 "--baseline-cli", str(self.dir / "old" / "sora-cli"),
+                                 "--current-cli", str(self.dir / "now" / "sora-cli"), build="now")
+        self.assertEqual(code, 0, output)
+        for call in self.calls("old"):  # the other build is timed at the samples of the lock
+            self.assertEqual((call["--spp"], call["--denoise"], call["--shutter-angle"]), ("16", "oidn", "180"))
+            self.assertNotIn("--texture-filter-spp", call)
+        now = self.calls("now")
+        candidate = [c for c in now if c["--spp"] == "8"]
+        current = [c for c in now if c["--spp"] == "16"]
+        self.assertEqual((len(candidate), len(current)), (2, 2))  # each rendered and timed
+        for call in candidate:
+            self.assertEqual((call["--texture-filter-spp"], call["--denoise"]), ("16", "oidn"))
+        for call in current:
+            self.assertEqual(call["--denoise"], "oidn")
+            self.assertNotIn("--texture-filter-spp", call)
+        record = self.shot_record("shot")
+        self.assertTrue(record["PASS_vs_locked"] and record["PASS_vs_current"] and record["QUALITY_PASS"], output)
+        self.assertEqual((record["first_frame"], record["current"]["spp"], record["current"]["speedup"]), (48, 16, 1.0))
+        self.assertTrue(record["current"]["passes_locked_gates"])
+
+    def test_the_verdicts_against_the_lock_and_against_the_current_build_are_apart(self):
+        # The current build is far cleaner than the one that locked: the candidate is as good as the lock only.
+        self.stub(self.dir, "now", self.golden)
+        code, output = self.gate("--current-cli", str(self.dir / "now" / "sora-cli"))
+        self.assertEqual(code, 1, output)
+        record = self.record()
+        self.assertTrue(record["PASS_vs_locked"])
+        self.assertFalse(record["PASS_vs_current"] or record["QUALITY_PASS"])
+        self.assertEqual(self.failed(), {"current_temporal_flicker", "current_worst_tile_psnr_db"})
+        self.assertIsNone(record["current"]["speedup"])
+        self.assertIn("PASS_vs_current = false", output)
+
+    def test_the_limits_against_the_current_build(self):
+        current = {"temporal_flicker": 1.0, "worst_tile_psnr_db": 30.0}
+        for flicker, tile, failing in ((1.15, 29.0, []), (1.16, 29.0, ["current_temporal_flicker"]),
+                                       (1.0, 28.9, ["current_worst_tile_psnr_db"]),
+                                       (float("nan"), float("nan"),
+                                        ["current_temporal_flicker", "current_worst_tile_psnr_db"])):
+            gates = pt_gate.current_gates_of({"temporal_flicker": flicker, "worst_tile_psnr_db": tile}, current)
+            self.assertEqual([name for name, gate in gates.items() if not gate[0]], failing)
+
+    def test_scene_files_of_one_name_keep_apart(self):
+        scenes = [self.scene_file(episode, "shot1", "scene.json") for episode in ("a", "b")]
+        for scene in scenes:
+            code, output = self.main(self.dir, "--scene-file", scene, "--lock", *self.SIZE)
+            self.assertEqual(code, 0, output)
+        locks = sorted(p.name for p in (self.dir / "bench" / "pt_gate").glob("shot1_scene-*"))
+        self.assertEqual(len(locks), 2, output)
+        for scene in scenes:
+            code, output = self.main(self.dir, "--scene-file", scene, "--label", "run")
+            self.assertEqual(code, 0, output)
+
+    def test_a_name_is_not_taken_over_by_another_scene_or_shot(self):
+        first, second = self.scene_file("one.json"), self.scene_file("two.json", text='{"other": 1}')
+        common = ["--name", "shot", "--lock", *self.SIZE]
+        code, output = self.main(self.dir, "--scene-file", first, *common, self.SHOT)
+        self.assertEqual(code, 0, output)
+        for args, message in ((["--scene-file", second], "scene file differs"),
+                              (["--scene-file", first, "--shot-args=--f-stop 4"], "--shot-args differs"),
+                              (["--scene-file", first, "--first-frame", "1"], "--first-frame differs"),
+                              (["--scene-file", first, "--denoise", "oidn"], "--denoise differs")):
+            code, output = self.main(self.dir, *args, *common)
+            self.assertEqual(code, 2, f"{args}: {output}")
+            self.assertIn(message, output)
+        code, output = self.main(self.dir, "--scene-file", first, *common)  # nothing given: what was locked
+        self.assertEqual(code, 0, output)
+        self.assertIn("already locked", output)
+
+    def test_fewer_samples_of_a_scene_file_keep_the_texture_filter(self):
+        scene = self.scene_file("shot", "scene.json")
+        code, output = self.main(self.dir, "--scene-file", scene, "--name", "shot", "--lock", *self.SIZE)
+        self.assertEqual(code, 0, output)
+        code, output = self.main(self.dir, "--scene-file", scene, "--name", "shot", "--label", "run", "--spp", "8")
+        self.assertIn(code, (0, 1), output)
+        self.assertEqual(self.shot_record("shot")["cli_args"], ["--texture-filter-spp", "16"])
+
+    def test_a_lock_without_shot_options_still_loads(self):
+        for path, keys in (("golden/manifest.json", ("shot_args", "first_frame")), ("baseline.json", ("denoise",))):
+            data = json.loads((self.locked / path).read_text())
+            for key in keys:
+                del data[key]
+            (self.locked / path).write_text(json.dumps(data))
+        code, output = self.gate()
+        self.assertEqual(code, 0, output)
+
+    def test_shot_options_are_only_optics_and_motion(self):
+        for value in ("--spp 4", "--mode fast", "--out x.png", "--f-stop", "--f-stop --sensor", "2.8",
+                      "--f-stop 2.8 --seed 3", "--lens-profile lens.json"):
+            code, output = self.main(self.dir, "--lock", f"--shot-args={value}")
+            self.assertEqual(code, 2, f"{value}: {output}")
+        for args in (["--first-frame", "-1"], ["--name", "../x"]):
+            code, output = self.main(self.dir, "--lock", *args)
+            self.assertEqual(code, 2, f"{args}: {output}")
 
 
 @unittest.skipUnless(CLI.is_file(), "sora-cli is not built")
