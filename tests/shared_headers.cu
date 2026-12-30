@@ -2,6 +2,7 @@
 #ifndef __CUDA__
 #error "compile this file with -x cuda"
 #endif
+#include "sora/shared/adaptive.h"
 #include "sora/shared/coverage.h"
 #include "sora/shared/film.h"
 #include "sora/shared/filter.h"
@@ -87,6 +88,11 @@ __attribute__((device)) float use_light_tree(sora::LightNode n, sora::Vec3 p, so
     const sora::LightPick pick = sora::sample_light_tree(OneLight{n}, sora::light_along_segment(p, d, 1.0f, 0.5f), u);
     return pick.pdf * sora::light_tree_pdf(OneLight{n}, sora::light_query(sora::light_vertex(p, d, d, sora::Material{}, false)), pick.light) +
            sora::light_importance(n, sora::light_at_point(p));
+}
+
+__attribute__((device)) sora::u32 use_adaptive(sora::Vec3 c, sora::u32 n) {
+    const sora::PilotSums s = sora::add_shown({0.0f, 0.0f}, sora::shown_sample(c, 1.0f));
+    return sora::adaptive_samples(sora::pilot_variance(s, n), 0.02f, 4u, 16u);
 }
 
 struct OneTexel {

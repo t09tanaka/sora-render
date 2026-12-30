@@ -229,6 +229,8 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
     else root.add_string("sampler", info.config.sampler == kSamplerPcg     ? "pcg"
                                     : info.config.sampler == kSamplerSobol ? "sobol"
                                                                            : "blue-noise");
+    if (info.config.adaptive)
+        root.add("adaptive_min_spp", info.config.adaptive_min_spp).add("adaptive_threshold", info.config.adaptive_threshold);
     root.add("width", info.config.width)
         .add("height", info.config.height)
         .add("spp", info.config.spp)

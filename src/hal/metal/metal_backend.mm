@@ -31,6 +31,7 @@ struct Pipelines {
     id<MTLComputePipelineState> prepare_mirrors, trace_mirrors;  // nil without kFeatureMirrors
     id<MTLComputePipelineState> prepare_moving, intersect_moving, shadow_moving;  // nil without kFeatureStillApart
     id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
+    id<MTLComputePipelineState> measure_pilot, resolve_adaptive;  // nil without adaptive sampling
 };
 
 // Waves in one command buffer: enough to keep the GPU busy, few enough to let other programs draw in
@@ -78,7 +79,8 @@ public:
                 features |= kFeatureStillApart;
             }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
-            else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise, config.verify);
+            else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise, config.verify,
+                                      samples_adaptively(config));
         }
     }
 
@@ -115,6 +117,7 @@ public:
             sum.path_state = path_bytes(wave.pixel_count * wave.sample_count, features, config.aov);
             sum.framebuffers += MetalContext::buffer_size(aov_entries(std::uint64_t{config.width} * config.height, config.aov) *
                                                           sizeof(SurfaceAov));
+            if (samples_adaptively(config)) sum.framebuffers += adaptive_bytes(std::uint64_t{config.width} * config.height);
             return sum;
         }
     }
@@ -157,17 +160,19 @@ private:
         const std::size_t pixels = std::size_t{config.width} * config.height;
         out.albedo.resize(pixels);
         out.normal.resize(pixels);
+        const std::uint32_t* counts = samples_adaptively(config) ? contents<std::uint32_t>(sample_counts_) : nullptr;
         for (std::size_t i = 0; i < pixels; ++i) {
-            out.albedo[i] = film[i].albedo / static_cast<float>(config.spp);
-            out.normal[i] = film[i].normal / static_cast<float>(config.spp);
+            const float samples = static_cast<float>(counts ? counts[i] : config.spp);
+            out.albedo[i] = film[i].albedo / samples;
+            out.normal[i] = film[i].normal / samples;
         }
     }
 
     // Kernels contain only what the scene needs, so that nobody pays for what others use.
-    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise, bool verify) {
+    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise, bool verify, bool adaptive) {
         features_ = features;
         aov_wanted_ = aov;
-        Pipelines& p = compiled_[{moving, features, aov, blue_noise, verify}];
+        Pipelines& p = compiled_[{moving, features, aov, blue_noise, verify, adaptive}];
         if (p.accumulate) return p;
         if (!libraries_[moving])
             libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
@@ -177,6 +182,7 @@ private:
         [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
         [constants setConstantValue:&blue_noise type:MTLDataTypeBool atIndex:kConstantBlueNoise];
         [constants setConstantValue:&verify type:MTLDataTypeBool atIndex:kConstantVerify];
+        [constants setConstantValue:&adaptive type:MTLDataTypeBool atIndex:kConstantAdaptive];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
         const auto make_if = [&](bool wanted, NSString* name) { return wanted ? make(name) : nil; };
         const bool mirrors = (features & kFeatureMirrors) != 0, panes = (features & kFeaturePanes) != 0,
@@ -188,7 +194,8 @@ private:
              make_if(panes, @"prepare_panes"), make_if(panes, @"shadow_panes"),
              make_if(mirrors, @"prepare_mirrors"), make_if(mirrors, @"trace_mirrors"),
              make_if(apart, @"prepare_moving"), make_if(apart, @"intersect_moving"), make_if(apart, @"shadow_moving"),
-             make_if(aov, @"accumulate_aov")};
+             make_if(aov, @"accumulate_aov"),
+             make_if(adaptive, @"measure_pilot"), make_if(adaptive, @"resolve_adaptive")};
         return p;
     }
 
@@ -248,6 +255,22 @@ private:
         const scene::LightTree tree = scene::build_light_tree(scene::light_bounds(state, list));
         light_trails_ = context_.shared_buffer(tree.trails);
         light_tree_ = context_.shared_buffer(tree.nodes);  // last, as it tells that both are there
+    }
+
+    template <class T>
+    static T* contents(id<MTLBuffer> buffer) { return static_cast<T*>(buffer.contents); }
+
+    // Of adaptive sampling, by pixel: what the pilot tells, the samples in the end, and the list of those that get more.
+    static std::uint64_t adaptive_bytes(std::uint64_t pixels) {
+        return MetalContext::buffer_size(pixels * sizeof(PilotSums)) + 2 * MetalContext::buffer_size(pixels * sizeof(std::uint32_t));
+    }
+    void allocate_adaptive(std::size_t pixels) {
+        const auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t bytes) {  // the host reads and writes them
+            if (!buffer || buffer.length < bytes) buffer = context_.buffer(bytes, MTLResourceStorageModeShared);
+        };
+        grow(pilot_, pixels * sizeof(PilotSums));
+        grow(sample_counts_, pixels * sizeof(std::uint32_t));
+        grow(listed_pixels_, pixels * sizeof(std::uint32_t));
     }
 
     static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
@@ -311,19 +334,33 @@ private:
 
     void trace_paths(const RenderConfig& config, RenderStats& stats) {
         const auto waves = plan_waves(config);
-        stats.samples = std::uint64_t{config.width} * config.height * config.spp;
+        const bool adaptive = samples_adaptively(config);
+        const std::uint32_t pixels = config.width * config.height, capacity = waves.front().pixel_count * waves.front().sample_count;
         frame_ = make_frame_params(config, *scene_.state(), scene_.light_count());
         camera_motion_ = scene::camera_motion(scene_.state()->camera);
         profile_ = config.profile;
         if (profile_) stats.stage_ms.emplace();
-        stats.waves = static_cast<std::uint32_t>(waves.size());
-        allocate(waves.front().pixel_count * waves.front().sample_count, config.width * config.height);
+        allocate(capacity, pixels);
+        if (adaptive) allocate_adaptive(pixels);
         for (Batch& batch : batches_) batch.commands = nil;  // drops leftovers of a render() that threw
+        extra_ = false;
+        if (!adaptive) return run(waves, true, config, stats);
+        run(plan_pilot(config), false, config, stats);
+        const auto more = plan_extra_samples(config, {contents<PilotSums>(pilot_), pixels},
+                                             {contents<std::uint32_t>(sample_counts_), pixels},
+                                             {contents<std::uint32_t>(listed_pixels_), pixels}, capacity);
+        extra_ = true;
+        run(more, true, config, stats);
+    }
 
+    // Traces all waves and waits for them. The `last` ones of an image, which may be none, develop it.
+    void run(const std::vector<WaveParams>& waves, bool last, const RenderConfig& config, RenderStats& stats) {
+        stats.waves += static_cast<std::uint32_t>(waves.size());
+        stats.samples += path_count(waves);
         // Searches for mirrors take many times as long, and the system stops command buffers that keep others waiting.
         const std::size_t per_batch = profile_ || (features_ & kFeatureMirrors) ? 1 : kWavesPerBatch;
-        const std::size_t encoders = profile_ ? 3 + 6 * (std::size_t{config.max_bounces} + 1) : 2;
-        for (std::size_t first = 0; first < waves.size(); first += per_batch) {
+        const std::size_t encoders = profile_ ? 4 + 6 * (std::size_t{config.max_bounces} + 1) : 2;
+        for (std::size_t first = 0; first == 0 || first < waves.size(); first += per_batch) {
             Batch& batch = batches_[first / per_batch % std::size(batches_)];
             finish(batch, stats);
             @autoreleasepool {
@@ -333,7 +370,7 @@ private:
                 batch.commands = [context_.queue commandBuffer];
                 const std::size_t end = std::min(first + per_batch, waves.size());
                 for (std::size_t w = first; w < end; ++w) encode_wave(batch, waves[w]);
-                if (end == waves.size()) presenter_.encode(next_stage(batch, kPresent), config, film_, config.spp, frame_.camera);
+                if (last && end == waves.size()) develop_film(batch, config);
                 [batch.encoder endEncoding];
                 batch.encoder = nil;
                 [batch.commands commit];
@@ -342,8 +379,23 @@ private:
         for (Batch& batch : batches_) finish(batch, stats);
     }
 
+    void develop_film(Batch& batch, const RenderConfig& config) {
+        if (pipelines_.resolve_adaptive) {
+            id<MTLComputeCommandEncoder> e = next_stage(batch, kAccumulate);
+            [e setBuffer:sample_counts_ offset:0 atIndex:kBufSampleCounts];
+            dispatch(e, pipelines_.resolve_adaptive, NSUInteger{config.width} * config.height);
+        }
+        presenter_.encode(next_stage(batch, kPresent), config, film_, pipelines_.resolve_adaptive ? 1u : config.spp,
+                          frame_.camera);
+    }
+
     void set_wave(id<MTLComputeCommandEncoder> e, const WaveParams& wave) {
-        wave_ = wave;
+        wave_ = {wave.first_pixel, wave.pixel_count, wave.first_sample, wave.sample_count,
+                 extra_ ? listed_pixels_.gpuAddress : 0};
+        [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
+    }
+    // Leaves the wave as it is.
+    void set_wave(id<MTLComputeCommandEncoder> e) {
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
     void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
@@ -405,10 +457,11 @@ private:
             [e useResource:light_vertices_ usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
         // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
+        if (extra_) [e useResource:listed_pixels_ usage:MTLResourceUsageRead];
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
         scene_.bind_tlas(e, kBufTlas, (features_ & kFeatureStillApart) != 0);
-        set_wave(e, wave_);
+        set_wave(e);
         set_depth(e, stage_.depth);
         return e;
     }
@@ -486,6 +539,13 @@ private:
         if (p.accumulate_aov) {  // of other buffers, so beside it
             dispatch(batch.encoder, p.accumulate_aov, wave.pixel_count);
         }
+        if (p.measure_pilot && !extra_) {  // likewise
+            e = batch.encoder;
+            [e setBuffer:pilot_ offset:0 atIndex:kBufPilot];
+            [e setBytes:&frame_.exposure_scale length:sizeof frame_.exposure_scale atIndex:kBufStage];
+            dispatch(e, p.measure_pilot, wave.pixel_count);
+            [e setBytes:&frame_ length:sizeof frame_ atIndex:kBufFrame];  // for the next wave
+        }
     }
 
     // Waits for the batch, if one is running, and adds its counters to the totals of the frame.
@@ -522,13 +582,14 @@ private:
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
     id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
-    // By that, the features, aov, blue_noise and verify.
-    std::map<std::tuple<bool, std::uint32_t, bool, bool, bool>, Pipelines> compiled_;
+    // By that, the features, aov, blue_noise, verify and adaptive.
+    std::map<std::tuple<bool, std::uint32_t, bool, bool, bool, bool>, Pipelines> compiled_;
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
     id<MTLBuffer> aov_, aov_film_;  // SurfaceAov by path and by pixel, one entry each unless asked for
     id<MTLBuffer> mirror_paths_, mirror_jobs_;  // by path, nil until a scene needs them
+    id<MTLBuffer> pilot_, sample_counts_, listed_pixels_;  // see adaptive_bytes(), nil until they are wanted
     // Of the scene.
     id<MTLBuffer> mirror_nodes_, mirror_triangles_, mirror_instances_;
     id<MTLBuffer> light_tree_, light_trails_;  // LightNode and u32, nil until they are wanted
@@ -543,7 +604,8 @@ private:
     bool aov_wanted_ = false;
     FrameParams frame_{};
     CameraMotion camera_motion_{};
-    WaveParams wave_{};
+    GpuWave wave_{};
+    bool extra_ = false;  // is the wave one of the extra samples of adaptive sampling?
     StageParams stage_{};
     bool profile_ = false;
 };

@@ -37,6 +37,15 @@ void validate(const RenderConfig& c) {
         throw std::invalid_argument("albedo and normal images need the path tracing mode");
     if (c.manifold_nee && c.mode != RenderMode::kPathTrace)
         throw std::invalid_argument("light samples by way of mirrors need the path tracing mode");
+    if (c.adaptive) {
+        if (c.mode != RenderMode::kPathTrace) throw std::invalid_argument("adaptive sampling needs the path tracing mode");
+        // Its neighbours are related, so what they tell about a pixel would shift its mean.
+        if (c.sampler == kSamplerBlueNoise)
+            throw std::invalid_argument("adaptive sampling needs pixels that are independent, which those of the blue-noise sampler are not");
+        if (c.adaptive_min_spp < 2 || c.adaptive_min_spp > (1u << 20))
+            throw std::invalid_argument("adaptive sampling needs at least 2 samples per pixel to begin with");
+        if (!(c.adaptive_threshold >= 0.0f)) throw std::invalid_argument("the adaptive threshold must not be negative");
+    }
     if (c.texture_filter_spp > (1u << 20)) throw std::invalid_argument("the texture filter takes at most 1048576 spp");
     if (c.sampler > kSamplerBlueNoise) throw std::invalid_argument("unknown sampler");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
@@ -117,6 +126,69 @@ std::vector<WaveParams> plan_waves(const RenderConfig& c) {
         for (std::uint32_t p = 0; p < pixels; p += tile)
             waves.push_back({p, std::min(tile, pixels - p), s, std::min(samples, c.spp - s)});
     return waves;
+}
+
+bool samples_adaptively(const RenderConfig& c) { return c.adaptive && c.spp > c.adaptive_min_spp; }
+
+std::vector<WaveParams> plan_pilot(const RenderConfig& c) {
+    RenderConfig pilot = c;
+    pilot.spp = c.adaptive_min_spp;
+    return plan_waves(pilot);
+}
+
+std::vector<WaveParams> plan_extra_samples(const RenderConfig& c, std::span<const PilotSums> pilot,
+                                           std::span<std::uint32_t> counts, std::span<std::uint32_t> pixels,
+                                           std::uint32_t capacity) {
+    const int width = static_cast<int>(c.width), height = static_cast<int>(c.height);
+    const std::uint32_t count = c.width * c.height, least = c.adaptive_min_spp;
+    std::vector<float> variance(count);
+    parallel_for(count, [&](std::uint32_t i) { variance[i] = pilot_variance(pilot[i], least); });
+    parallel_for(count, [&](std::uint32_t i) {
+        const int x = static_cast<int>(i % c.width), y = static_cast<int>(i / c.width);
+        const int x0 = std::max(x - kGuideRadius, 0), x1 = std::min(x + kGuideRadius, width - 1);
+        const int y0 = std::max(y - kGuideRadius, 0), y1 = std::min(y + kGuideRadius, height - 1);
+        // The pixel itself is skipped, not subtracted from a sum: the rounding of that would still depend on it.
+        float sum = 0.0f;
+        for (int v = y0; v <= y1; ++v) {
+            const float* row = &variance[static_cast<std::size_t>(v) * c.width];
+            for (int u = x0; u <= x1; ++u)
+                if (u != x || v != y) sum += row[u];
+        }
+        const int neighbours = (x1 - x0 + 1) * (y1 - y0 + 1) - 1;
+        counts[i] = neighbours > 0 ? adaptive_samples(sum / static_cast<float>(neighbours), c.adaptive_threshold, least, c.spp)
+                                   : c.spp;
+    });
+
+    // Sorted by their number of samples, otherwise in the order of the image. Whoever takes sample s is then in front.
+    const std::uint32_t step = adaptive_step(least, c.spp), blocks = (c.spp - least + step - 1) / step;
+    const auto blocks_of = [&](std::uint32_t i) { return (counts[i] - least + step - 1) / step; };
+    std::vector<std::uint32_t> with(blocks + 1, 0);  // pixels with so many blocks of extra samples
+    for (std::uint32_t i = 0; i < count; ++i) ++with[blocks_of(i)];
+    std::vector<std::uint32_t> place(blocks + 1, 0);  // where those begin
+    for (std::uint32_t b = blocks; b > 1; --b) place[b - 1] = place[b] + with[b];
+    std::vector<WaveParams> waves;
+    for (std::uint32_t b = 0; b < blocks;) {
+        const std::uint32_t takers = place[b + 1] + with[b + 1];
+        std::uint32_t end = b + 1;
+        while (end < blocks && with[end] == 0) ++end;  // nobody stops here
+        const std::uint32_t first = least + b * step, last = std::min(least + end * step, c.spp);
+        b = end;
+        if (takers == 0) break;
+        const std::uint32_t samples = std::clamp(capacity / std::min(takers, capacity), std::min(4u, capacity), last - first);
+        const std::uint32_t tile = std::min(takers, capacity / samples);
+        for (std::uint32_t s = first; s < last; s += samples)
+            for (std::uint32_t p = 0; p < takers; p += tile)
+                waves.push_back({p, std::min(tile, takers - p), s, std::min(samples, last - s)});
+    }
+    for (std::uint32_t i = 0; i < count; ++i)
+        if (const std::uint32_t b = blocks_of(i)) pixels[place[b]++] = i;
+    return waves;
+}
+
+std::uint64_t path_count(const std::vector<WaveParams>& waves) {
+    std::uint64_t sum = 0;
+    for (const WaveParams& w : waves) sum += std::uint64_t{w.pixel_count} * w.sample_count;
+    return sum;
 }
 
 double mean_luminance(std::span<const Vec3> linear) {

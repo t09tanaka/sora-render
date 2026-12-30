@@ -181,19 +181,34 @@ public:
         aov_film_.assign(config.aov ? out.linear.size() : 0, no_aov());
         out.albedo = {};
         out.normal = {};
-        for (const WaveParams& w : waves) run_wave(w, out);
-        out.stats.waves = static_cast<std::uint32_t>(waves.size());
-        out.stats.samples = std::uint64_t{config.width} * config.height * config.spp;
+        const bool adaptive = samples_adaptively(config);
+        const std::size_t pixel_count = out.linear.size();
+        counts_.assign(adaptive ? pixel_count : 0, 0);
+        listed_.assign(adaptive ? pixel_count : 0, 0);
+        pilot_.assign(adaptive ? pixel_count : 0, {});
+        const auto run = [&](const std::vector<WaveParams>& some) {
+            for (const WaveParams& w : some) run_wave(w, out);
+            out.stats.waves += static_cast<std::uint32_t>(some.size());
+            out.stats.samples += path_count(some);
+        };
+        extra_ = false;
+        run(adaptive ? plan_pilot(config) : waves);
+        if (adaptive) {
+            const auto more = plan_extra_samples(config, pilot_, counts_, listed_, static_cast<std::uint32_t>(time_.size()));
+            extra_ = true;
+            run(more);
+        }
+        const auto samples_of = [&](std::uint32_t i) { return static_cast<float>(adaptive ? counts_[i] : config.spp); };
 
         const auto tone = Clock::now();
         const std::uint32_t pixels = static_cast<std::uint32_t>(out.linear.size());
-        parallel_for(pixels, [&](std::uint32_t i) { out.linear[i] = out.linear[i] / static_cast<float>(config.spp); });
+        parallel_for(pixels, [&](std::uint32_t i) { out.linear[i] = out.linear[i] / samples_of(i); });
         if (config.aov) {
             out.albedo.resize(pixels);
             out.normal.resize(pixels);
             parallel_for(pixels, [&](std::uint32_t i) {
-                out.albedo[i] = aov_film_[i].albedo / static_cast<float>(config.spp);
-                out.normal[i] = aov_film_[i].normal / static_cast<float>(config.spp);
+                out.albedo[i] = aov_film_[i].albedo / samples_of(i);
+                out.normal[i] = aov_film_[i].normal / samples_of(i);
             });
         }
         develop(config, frame_.camera, out);
@@ -287,17 +302,24 @@ private:
             out.stats.shadow_rays += extra_shadow_rays_;
         }
         timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate(w, i, out.linear); });
+        if (!pilot_.empty() && !extra_) timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { measure_pilot(w, i); });
         if (!aov_.empty()) timed(ms.accumulate, w.pixel_count, [&](std::uint32_t i) { accumulate_aov(w, i); });
     }
 
     bool has(std::uint32_t feature) const { return (features_ & feature) != 0; }
 
+    // Pixel `n` of a wave: from the list for the extra samples of adaptive sampling.
+    std::uint32_t nth_pixel(const WaveParams& w, std::uint32_t n) const {
+        return extra_ ? listed_[w.first_pixel + n] : w.first_pixel + n;
+    }
+    std::uint32_t pixel_of(const WaveParams& w, std::uint32_t path) const { return nth_pixel(w, path / w.sample_count); }
+
     Sample2 random(const WaveParams& w, std::uint32_t path, std::uint32_t dimension) const {
-        return sample_2d_pixel(frame_.sampler, frame_.seed, wave_pixel(w, path), frame_.width, wave_sample(w, path), dimension);
+        return sample_2d_pixel(frame_.sampler, frame_.seed, pixel_of(w, path), frame_.width, wave_sample(w, path), dimension);
     }
 
     void raygen(const WaveParams& w, std::uint32_t path) {
-        const std::uint32_t pixel = wave_pixel(w, path);
+        const std::uint32_t pixel = pixel_of(w, path);
         const Sample2 film = random(w, path, kDimFilm);
         const float x = static_cast<float>(pixel % frame_.width) + film.x;
         const float y = static_cast<float>(pixel / frame_.width) + film.y;
@@ -394,7 +416,7 @@ private:
         std::uint32_t pixel, sample, segment;
     };
     RayName ray_name(const WaveParams& w, std::uint32_t path, std::uint32_t segment) const {
-        return {wave_pixel(w, path), wave_sample(w, path), segment};
+        return {pixel_of(w, path), wave_sample(w, path), segment};
     }
 
     // Closest hit farther away than `from`, or any hit when `any` is set, in the world at shutter time t.
@@ -1049,7 +1071,14 @@ private:
                 sum = sum + c;
             }
         }
-        film[w.first_pixel + local_pixel] = film[w.first_pixel + local_pixel] + sum;
+        const std::uint32_t pixel = nth_pixel(w, local_pixel);
+        film[pixel] = film[pixel] + sum;
+    }
+
+    void measure_pilot(const WaveParams& w, std::uint32_t local_pixel) {
+        PilotSums& sums = pilot_[w.first_pixel + local_pixel];
+        for (std::uint32_t s = 0; s < w.sample_count; ++s)
+            sums = add_shown(sums, shown_sample(radiance_[local_pixel * w.sample_count + s], frame_.exposure_scale));
     }
 
     void accumulate_aov(const WaveParams& w, std::uint32_t local_pixel) {
@@ -1063,7 +1092,7 @@ private:
             sum.albedo = sum.albedo + a.albedo;
             sum.normal = sum.normal + a.normal;
         }
-        SurfaceAov& film = aov_film_[w.first_pixel + local_pixel];
+        SurfaceAov& film = aov_film_[nth_pixel(w, local_pixel)];
         film.albedo = film.albedo + sum.albedo;
         film.normal = film.normal + sum.normal;
     }
@@ -1098,6 +1127,10 @@ private:
     std::vector<RayCone> cones_;
     std::vector<HitItem> hits_;
     std::vector<SurfaceAov> aov_, aov_film_;  // by path and by pixel; empty unless asked for
+    // Of adaptive sampling, by pixel but for the list, and empty without it.
+    std::vector<PilotSums> pilot_;
+    std::vector<std::uint32_t> counts_, listed_;
+    bool extra_ = false;  // is the wave one of the extra samples?
     Queue<RayItem> rays_[2];
     Queue<ShadowRayItem> shadows_;
     std::vector<MirrorPath> mirror_paths_;  // these two only with kFeatureMirrors

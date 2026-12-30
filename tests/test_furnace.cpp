@@ -14,7 +14,7 @@ void check_image(const char* label, const test::Image& image) {
         lowest = std::min(lowest, v);
         highest = std::max(highest, v);
     }
-    std::printf("%-22s mean %.6f  error %.4f%%  pixels [%.4f, %.4f]\n", label, mean, 100 * std::abs(mean - 1), lowest,
+    std::printf("%-27s mean %.6f  error %.4f%%  pixels [%.4f, %.4f]\n", label, mean, 100 * std::abs(mean - 1), lowest,
                 highest);
     CHECK(std::abs(mean - 1.0) <= 0.005);
 }
@@ -47,10 +47,16 @@ void check_scene(const std::string& label, const scene::Snapshot& snapshot, std:
     for (const char* name : {"metal", "cpu"}) {
         auto backend = hal::make_backend(name);
         backend->upload_snapshot(snapshot);
-        hal::RenderOutput out;
-        backend->render(config, out);
-        CHECK(out.stats.nan_count == 0 && out.stats.inf_count == 0);
-        check_image((label + " " + name).c_str(), test::to_image(out));
+        for (const bool adaptive : {false, true}) {
+            config.adaptive = adaptive;
+            config.adaptive_threshold = 0.004f;
+            hal::RenderOutput out;
+            backend->render(config, out);
+            CHECK(out.stats.nan_count == 0 && out.stats.inf_count == 0);
+            check_image((label + " " + name + (adaptive ? " adaptive" : "")).c_str(), test::to_image(out));
+            if (adaptive)
+                std::printf("  at %.2f samples per pixel\n", static_cast<double>(out.stats.samples) / (kSize * kSize));
+        }
     }
     oracle::Settings settings;
     settings.width = settings.height = kSize;

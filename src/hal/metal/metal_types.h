@@ -93,6 +93,15 @@ struct WaveStats {
 };
 static_assert(sizeof(WaveStats) == 32, "WaveStats layout");
 
+// WaveParams, and where the pixels of the wave are listed: first_pixel is a place in there. Null if they follow each other,
+// and never looked at without kConstantAdaptive.
+struct GpuWave {
+    u32 first_pixel, pixel_count;
+    u32 first_sample, sample_count;
+    SORA_GPU_POINTER(u32) pixels;
+};
+static_assert(sizeof(GpuWave) == 24, "GpuWave layout");
+
 struct LightNode;    // light_tree.h
 struct LightVertex;  // likewise
 struct StageParams {
@@ -149,6 +158,9 @@ SORA_CONSTANT u32 kBufCones = 26u;  // of every path: RayCone, only with texture
 
 SORA_CONSTANT u32 kBufAov = 27u;       // of every path: SurfaceAov, only when asked for
 SORA_CONSTANT u32 kBufAovFilm = 28u;   // sums of them by pixel
+// Of measure_pilot() and resolve_adaptive() alone, in places that they have no other use for.
+SORA_CONSTANT u32 kBufPilot = 0u;         // PilotSums, by pixel
+SORA_CONSTANT u32 kBufSampleCounts = 0u;  // u32, by pixel
 SORA_CONSTANT u32 kBufLightTriangles = 30u;  // LightTriangle, by light; 29 is in manifold_types.h
 
 // Function constants of wavefront.metal: the kFeature* bits of the scene, and whether SurfaceAov is wanted.
@@ -156,6 +168,7 @@ SORA_CONSTANT u32 kConstantFeatures = 0u;
 SORA_CONSTANT u32 kConstantAov = 1u;
 SORA_CONSTANT u32 kConstantBlueNoise = 2u;  // is the sampler kSamplerBlueNoise?
 SORA_CONSTANT u32 kConstantVerify = 3u;  // see RenderConfig::verify
+SORA_CONSTANT u32 kConstantAdaptive = 4u;  // do some pixels get more samples than others?
 SORA_CONSTANT u32 kConstantStandard = 0u;  // of the present shader: is kFilmStandard wanted?
 
 // Display transform (present.metal).

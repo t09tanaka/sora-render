@@ -75,6 +75,7 @@ embed_shader(wavefront kWavefrontShader strict ${shared_headers}
   include/sora/shared/restir.h
   include/sora/shared/lights.h
   include/sora/shared/light_tree.h
+  include/sora/shared/adaptive.h
   include/sora/shared/shutter.h
   include/sora/shared/manifold.h
   src/hal/metal/manifold_types.h

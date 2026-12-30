@@ -82,7 +82,7 @@ static Vec3 mirrored_light(World world, LightNodes tree, constant GpuMirrors& mi
 // counts, and one is traced, chosen by the light that it would bring if nothing were in the way. No other stage touches the
 // radiance of a path meanwhile.
 kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
-                          constant WaveParams& wave [[buffer(kBufWave)]],
+                          constant GpuWave& wave [[buffer(kBufWave)]],
                           constant StageParams& stage [[buffer(kBufStage)]],
                           constant Fog& fog [[buffer(kBufFog)]],
                           device const float* time [[buffer(kBufTime)]],
