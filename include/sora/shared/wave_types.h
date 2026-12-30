@@ -69,6 +69,8 @@ SORA_CONSTANT u32 kFeatureSheets = 65536u;      // light that comes out on the o
 SORA_CONSTANT u32 kFeatureMirrors = 4096u;
 // Likewise: lamps are chosen with the tree of light_tree.h, as there are more than one.
 SORA_CONSTANT u32 kFeatureLightTree = 131072u;
+// For Metal: things move while the shutter is open, but few, and whatever stands still has an acceleration structure of its own.
+SORA_CONSTANT u32 kFeatureStillApart = 262144u;
 
 SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass
 

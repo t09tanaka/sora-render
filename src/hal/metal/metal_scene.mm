@@ -55,9 +55,43 @@ MTLPrimitiveAccelerationStructureDescriptor* describe_mesh(id<MTLBuffer> positio
     return descriptor;
 }
 
-bool any_motion(const scene::DrawList& list) {
-    return std::any_of(list.instances.begin(), list.instances.end(),
-                       [](const scene::DrawInstance& in) { return !(in.transform.open == in.transform.close); });
+bool moves(const scene::DrawInstance& in) { return !(in.transform.open == in.transform.close); }
+
+// Instances by their place in the draw list.
+struct Parts {
+    std::vector<std::uint32_t> all, still, moving;
+    // Rays past what stands still are cheap, but those near what moves have to go through two structures. In scenes of
+    // 6 to 1000 instances one for all was faster from about half of them moving on, by up to 6%.
+    bool apart() const { return !moving.empty() && 4 * moving.size() <= all.size(); }
+};
+Parts parts_of(const scene::DrawList& list) {
+    Parts p;
+    for (std::uint32_t i = 0; i < list.instances.size(); ++i) {
+        p.all.push_back(i);
+        (moves(list.instances[i]) ? p.moving : p.still).push_back(i);
+    }
+    return p;
+}
+
+// The sizes of a structure on top of `count` instances, and of what it is described by.
+struct TopLevel {
+    MTLAccelerationStructureSizes sizes;
+    std::uint64_t descriptors;
+};
+TopLevel top_level(id<MTLDevice> device, std::size_t count, bool motion) {
+    MTLInstanceAccelerationStructureDescriptor* top = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    top.instanceCount = count;
+    top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    top.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+    std::uint64_t keys = 0;
+    if (motion) {
+        top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
+        top.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
+        top.motionTransformCount = 2 * count;
+        keys = MetalContext::buffer_size(2 * count * sizeof(Affine));
+    }
+    return {[device accelerationStructureSizesWithDescriptor:top],
+            MetalContext::buffer_size(count * top.instanceDescriptorStride) + keys};
 }
 
 }  // namespace
@@ -97,17 +131,7 @@ void MetalScene::estimate(const scene::SceneState& state, const MemoryDemand& de
         scratch = std::max(scratch, buffer(refitted.buildScratchBufferSize, 1));
         if (refitted.refitScratchBufferSize > 0) sum.updates += buffer(refitted.refitScratchBufferSize, 1);
     }
-    MTLInstanceAccelerationStructureDescriptor* top = [MTLInstanceAccelerationStructureDescriptor descriptor];
-    top.instanceCount = list.instances.size();
-    std::uint64_t descriptors = buffer(list.instances.size(), sizeof(MTLAccelerationStructureInstanceDescriptor));
-    if (any_motion(list)) {
-        descriptors = buffer(list.instances.size(), sizeof(MTLAccelerationStructureMotionInstanceDescriptor)) +
-                      buffer(2 * list.instances.size(), sizeof(Affine));
-        top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
-        top.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
-        top.motionTransformCount = 2 * list.instances.size();
-    }
-    const MTLAccelerationStructureSizes sizes = [context_->device accelerationStructureSizesWithDescriptor:top];
+    const auto [sizes, descriptors] = top_level(context_->device, list.instances.size(), !parts_of(list).moving.empty());
     sum.acceleration_structures += buffer(sizes.accelerationStructureSize, 1);
     // The structure of the frame before is still there while the next one is made.
     if (!demand.deforming_meshes.empty()) sum.updates += buffer(sizes.accelerationStructureSize, 1);
@@ -127,6 +151,17 @@ void MetalScene::estimate(const scene::SceneState& state, const MemoryDemand& de
     }
     if (const auto& map = state.environment_map)
         sum.textures += buffer((std::uint64_t{map->width} + 1) * map->height, sizeof(SkyTexel));
+}
+
+std::uint64_t MetalScene::apart_bytes(const scene::SceneState& state) const {
+    const Parts parts = parts_of(scene::build_draw_list(state));
+    if (!parts.apart()) return 0;
+    std::uint64_t sum = 0;
+    for (const bool motion : {false, true}) {
+        const std::size_t count = (motion ? parts.moving : parts.still).size();
+        sum += MetalContext::buffer_size(top_level(context_->device, count, motion).sizes.accelerationStructureSize);
+    }
+    return sum;
 }
 
 UploadStats MetalScene::upload(const scene::Snapshot& snapshot) {
@@ -164,12 +199,16 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     const scene::TextureViews views = scene::texture_views(state);
     sync_textures(views.list, stats);
     materials = context_->shared_buffer(views.materials);
-    moving_ = any_motion(list);
+    const Parts parts = parts_of(list);
+    moving_ = !parts.moving.empty();
+    apart_ = parts.apart();
+    still_tlas_ = moving_tlas_ = nil;
     build_lights(state, list);
     sync_sky(state, list);
     build_instances(list);
-    bound_panes(state, list);
-    const Build top = allocate(describe_tlas(state, list));
+    panes_ = bound(state, list, [&](const scene::DrawInstance& in) { return is_pane(*state.materials[in.material].value); });
+    list_resident();
+    const Build top = allocate(describe_tlas(state, list, parts.all, moving_));
     // Refits change structures that the scene before still uses, so they wait until nothing is left to be allocated.
     run_refits(stats);
     run(top);
@@ -178,8 +217,23 @@ void MetalScene::replace(const scene::Snapshot& snapshot, UploadStats& stats) {
     state_ = snapshot.state;
 }
 
-void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger index) const {
-    [encoder setAccelerationStructure:tlas_ atBufferIndex:index];
+void MetalScene::sync_apart() {
+    if (still_tlas_) return;
+    const scene::SceneState& state = *state_;
+    const scene::DrawList list = scene::build_draw_list(state);
+    const Parts parts = parts_of(list);
+    moving_box_ = bound(state, list, moves);
+    const Build moving = allocate(describe_tlas(state, list, parts.moving, true));
+    run(moving);
+    const Build still = allocate(describe_tlas(state, list, parts.still, false));
+    run(still);
+    moving_tlas_ = moving.structure;
+    still_tlas_ = still.structure;  // last, as it tells that both are there
+}
+
+void MetalScene::bind_tlas(id<MTLComputeCommandEncoder> encoder, NSUInteger index, bool apart) const {
+    [encoder setAccelerationStructure:apart ? moving_tlas_ : tlas_ atBufferIndex:index];
+    if (apart) [encoder useResource:still_tlas_ usage:MTLResourceUsageRead];
     if (!resident_.empty()) [encoder useResources:resident_.data() count:resident_.size() usage:MTLResourceUsageRead];
 }
 
@@ -340,19 +394,20 @@ void MetalScene::build_instances(const scene::DrawList& list) {
     instances = context_->shared_buffer(data);
 }
 
-void MetalScene::bound_panes(const scene::SceneState& state, const scene::DrawList& list) {
-    pane_low_ = vec3(1e30f);
-    pane_high_ = vec3(-1e30f);
+template <typename Wanted>
+Bounds MetalScene::bound(const scene::SceneState& state, const scene::DrawList& list, Wanted wanted) {
+    Bounds box;
     for (const scene::DrawInstance& in : list.instances) {
-        if (!is_pane(*state.materials[in.material].value)) continue;
+        if (!wanted(in)) continue;
         // Points move along straight lines from one key to the other, so they stay within a box around both.
         for (const Vec3 p : state.meshes[in.mesh].value->data->positions)
             for (const Affine& key : {in.transform.open, in.transform.close}) {
                 const Vec3 q = transform_point(key, p);
-                pane_low_ = {std::min(pane_low_.x, q.x), std::min(pane_low_.y, q.y), std::min(pane_low_.z, q.z)};
-                pane_high_ = {std::max(pane_high_.x, q.x), std::max(pane_high_.y, q.y), std::max(pane_high_.z, q.z)};
+                box.low = {std::min(box.low.x, q.x), std::min(box.low.y, q.y), std::min(box.low.z, q.z)};
+                box.high = {std::max(box.high.x, q.x), std::max(box.high.y, q.y), std::max(box.high.z, q.z)};
             }
     }
+    return box;
 }
 
 static std::uint32_t ray_mask(const scene::SceneState& state, const scene::DrawInstance& in) {
@@ -361,16 +416,10 @@ static std::uint32_t ray_mask(const scene::SceneState& state, const scene::DrawI
     return kind | (in.camera_visible ? kCameraRays : 0u);
 }
 
-MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scene::SceneState& state,
-                                                                    const scene::DrawList& list) {
-    NSMutableArray<id<MTLAccelerationStructure>>* blases = [NSMutableArray array];
-    std::vector<std::uint32_t> blas_index(meshes_.size(), 0);
+void MetalScene::list_resident() {
     resident_.clear();
-    for (std::size_t i = 0; i < meshes_.size(); ++i) {
-        const Mesh& m = meshes_[i];
+    for (const Mesh& m : meshes_) {
         if (!m.blas) continue;
-        blas_index[i] = static_cast<std::uint32_t>(blases.count);
-        [blases addObject:m.blas];
         resident_.insert(resident_.end(), {m.blas, m.positions, m.indices});
         if (m.normals) resident_.push_back(m.normals);
         if (m.uvs) resident_.push_back(m.uvs);
@@ -379,27 +428,44 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         if (t.image) resident_.push_back(t.image);
         if (t.spread) resident_.push_back(t.spread);
     }
+}
+
+MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scene::SceneState& state,
+                                                                    const scene::DrawList& list,
+                                                                    const std::vector<std::uint32_t>& part, bool motion) {
+    NSMutableArray<id<MTLAccelerationStructure>>* blases = [NSMutableArray array];
+    std::vector<std::uint32_t> blas_index(meshes_.size(), 0);
+    for (std::size_t i = 0; i < meshes_.size(); ++i) {
+        if (!meshes_[i].blas) continue;
+        blas_index[i] = static_cast<std::uint32_t>(blases.count);
+        [blases addObject:meshes_[i].blas];
+    }
 
     static_assert(sizeof(MTLPackedFloat4x3) == sizeof(Affine));
     MTLInstanceAccelerationStructureDescriptor* descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];
     descriptor.instancedAccelerationStructures = blases;
-    descriptor.instanceCount = list.instances.size();
-    if (moving_) {
+    descriptor.instanceCount = part.size();
+    // What both kinds of descriptors have.
+    const auto describe = [&](auto& d, std::uint32_t i) {
+        d.mask = ray_mask(state, list.instances[i]);
+        d.options = MTLAccelerationStructureInstanceOptionOpaque;
+        d.accelerationStructureIndex = blas_index[list.instances[i].mesh];
+        d.userID = i;
+    };
+    if (motion) {
         std::vector<MTLAccelerationStructureMotionInstanceDescriptor> descriptors;
         std::vector<Affine> keys;
-        for (const scene::DrawInstance& in : list.instances) {
+        for (const std::uint32_t i : part) {
             MTLAccelerationStructureMotionInstanceDescriptor d{};
-            d.mask = ray_mask(state, in);
-            d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.accelerationStructureIndex = blas_index[in.mesh];
+            describe(d, i);
             d.motionTransformsStartIndex = static_cast<std::uint32_t>(keys.size());
             d.motionTransformsCount = 2;
             d.motionStartBorderMode = d.motionEndBorderMode = MTLMotionBorderModeClamp;
             d.motionStartTime = 0.0f;
             d.motionEndTime = 1.0f;
             descriptors.push_back(d);
-            keys.push_back(in.transform.open);
-            keys.push_back(in.transform.close);
+            keys.push_back(list.instances[i].transform.open);
+            keys.push_back(list.instances[i].transform.close);
         }
         descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
         descriptor.instanceDescriptorBuffer = context_->shared_buffer(descriptors);
@@ -407,15 +473,14 @@ MTLInstanceAccelerationStructureDescriptor* MetalScene::describe_tlas(const scen
         descriptor.motionTransformBuffer = context_->shared_buffer(keys);
         descriptor.motionTransformCount = keys.size();
     } else {
-        std::vector<MTLAccelerationStructureInstanceDescriptor> descriptors;
-        for (const scene::DrawInstance& in : list.instances) {
-            MTLAccelerationStructureInstanceDescriptor d{};
-            d.mask = ray_mask(state, in);
-            d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.accelerationStructureIndex = blas_index[in.mesh];
-            std::memcpy(&d.transformationMatrix, &in.transform.open, sizeof(Affine));
+        std::vector<MTLAccelerationStructureUserIDInstanceDescriptor> descriptors;
+        for (const std::uint32_t i : part) {
+            MTLAccelerationStructureUserIDInstanceDescriptor d{};
+            describe(d, i);
+            std::memcpy(&d.transformationMatrix, &list.instances[i].transform.open, sizeof(Affine));
             descriptors.push_back(d);
         }
+        descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
         descriptor.instanceDescriptorBuffer = context_->shared_buffer(descriptors);
         descriptor.instanceDescriptorStride = sizeof descriptors[0];
     }
