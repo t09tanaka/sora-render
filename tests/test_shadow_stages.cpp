@@ -30,6 +30,14 @@ struct Stage {
         delta.set_texture(h, std::move(t));
         return h.index;
     }
+    // Small things far out of sight that stand still. With enough of them, so little of the scene moves that the Metal backend
+    // has a structure of its own for that. They come last, so that they change nothing else, and all in one place, so that
+    // the size of the scene, on which the choice between lamps and the sun depends, is the same for any number of them.
+    void add_bystanders(int count) {
+        for (int i = 0; i < count; ++i)
+            add(make_box(), make_material(vec3(0.5f), 1.0f, 0.0f, 0.0f),
+                still(translation({0, -5000, 0}) * scaling(vec3(0.1f))));
+    }
     Snapshot commit() { return session.commit(std::exchange(delta, {})); }
 };
 
@@ -70,9 +78,13 @@ bool same_bits(const hal::RenderOutput& a, const hal::RenderOutput& b) {
 
 enum Blocker : unsigned { kSolid = 1, kLeaf = 2, kVeil = 4, kPane = 8, kTornPane = 16, kAllBlockers = 31 };
 enum Air { kClear, kLampInFog, kSunInFog, kBothInFog };
+// Nothing moves; much of the scene does; or little enough for a structure of its own.
+enum Motion { kStill, kMoving, kApart };
+constexpr int kBystanders = 60;
 
 // A lamp, or the sun, over a floor, and between them whatever is asked for, side by side with some overlap.
-Snapshot scene_of(unsigned blockers, Air air, bool moving, bool hidden) {
+Snapshot scene_of(unsigned blockers, Air air, Motion motion, bool hidden) {
+    const bool moving = motion != kStill;
     Stage s;
     s.add(make_quad(), matte(0.7f), still(scaling({6, 1, 6})));
     if (air != kSunInFog)
@@ -111,6 +123,7 @@ Snapshot scene_of(unsigned blockers, Air air, bool moving, bool hidden) {
     }
     if (air == kSunInFog || air == kBothInFog) s.delta.set_sun({{0.3f, 1, 0.2f}, 0.53f, vec3(20000.0f), true});
     s.delta.set_camera({{0, 1.8f, 5}, {0, 0.8f, 0}, {0, 1, 0}, 45.0f});
+    if (motion == kApart) s.add_bystanders(kBystanders);
     return s.commit();
 }
 
@@ -120,7 +133,7 @@ void test_combinations() {
     for (const unsigned blockers : {0u, +kSolid, +kLeaf, +kVeil, +kPane, +kTornPane, kSolid | kLeaf, kSolid | kPane, kLeaf | kPane,
                                     kVeil | kTornPane, +kAllBlockers})
         for (const Air air : {kClear, kLampInFog, kSunInFog, kBothInFog})
-            for (const bool moving : {false, true}) {
+            for (const Motion moving : {kStill, kMoving, kApart}) {
                 const Snapshot s = scene_of(blockers, air, moving, false);
                 const auto config = settings(64, 40, 8, 4);
                 const auto gpu = render(*metal, s, config), reference = render(*cpu, s, config);
@@ -138,7 +151,7 @@ void test_combinations() {
 void test_hidden() {
     std::printf("shadows of things that the camera does not see\n");
     for (const unsigned blocker : {kSolid, kLeaf, kVeil, kPane, kTornPane})
-        for (const bool moving : {false, true}) {
+        for (const Motion moving : {kStill, kMoving, kApart}) {
             const Snapshot s = scene_of(blocker, kLampInFog, moving, true);
             const auto config = settings(64, 40, 8, 1);
             const auto gpu = render(*metal, s, config);
@@ -207,10 +220,74 @@ void test_gap() {
     }
 }
 
+// One structure for everything against two, for what moves and what stands still: every ray has to meet the same surfaces.
+// All kinds are on both sides, a lamp as well, and overlap, so that the nearest hit, what is in the way and the order of panes
+// go back and forth between the two.
+void test_apart() {
+    std::printf("one structure and two\n");
+    const auto scene = [](Air air, bool moving_lamp, bool camera_moves, bool apart) {
+        Stage s;
+        s.add(make_quad(), matte(0.7f), still(scaling({6, 1, 6})));
+        const Affine over = translation({0.2f, 3, 0}) * rotation_x(kPi);
+        if (air != kSunInFog) {
+            s.add(make_quad(), make_emitter({9, 8, 6}), still(over));
+            const Affine beside = translation({-1.6f, 1.5f, 0.4f}) * rotation_z(-kPi / 2) * scaling(vec3(0.4f));
+            s.add(make_quad(), make_emitter({3, 5, 9}), {beside, moving_lamp ? translation({0, 0.4f, 0}) * beside : beside});
+        }
+        MaterialDesc leaf = matte(0.6f), veil = matte(0.5f), pane = make_glass(1.5f, {0.5f, 0.1f, 0.2f});
+        leaf.alpha_cutoff = 0.5f;
+        leaf.base_color_tex = s.texture({2, 2, {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1}, {}});
+        veil.opacity = 0.4f;
+        pane.thin = 1;
+        MaterialDesc torn = pane;
+        torn.opacity = 0.6f;
+        float height = 0.4f;
+        for (const bool moving : {false, true, false, true})
+            for (const MaterialDesc& m : {matte(0.4f), leaf, veil, pane, torn}) {
+                const bool box = is_pane(m) || m.opacity == 1.0f;
+                const Affine at = translation({0.25f * std::sin(9 * height), height, 0.4f * std::cos(7 * height)}) *
+                                  rotation_z(0.3f * std::sin(5 * height)) *
+                                  scaling(is_pane(m) ? Vec3{0.8f, 0.03f, 0.8f} : box && m.alpha_cutoff == 0 ? Vec3{0.3f, 0.1f, 0.3f} : vec3(0.7f));
+                const auto handle = s.add(box ? make_box() : make_quad(), m, {at, moving ? translation({0.2f, 0.04f, 0.1f}) * at : at});
+                if (height > 2.0f) s.delta.set_camera_visible(handle, false);
+                height += 0.1f;
+            }
+        if (air != kClear) {
+            FogDesc fog{};
+            fog.density = 0.12f;
+            fog.height_falloff = 0.3f;
+            fog.anisotropy_g = 0.3f;
+            s.delta.set_fog(fog);
+        }
+        if (air == kSunInFog || air == kBothInFog) s.delta.set_sun({{0.3f, 1, 0.2f}, 0.53f, vec3(20000.0f), true});
+        Camera camera{{0, 1.8f, 5}, {0, 1.0f, 0}, {0, 1, 0}, 45.0f};
+        if (camera_moves) {
+            camera.end = CameraPose{{0.1f, 1.8f, 5}, {0, 1.0f, 0}, {0, 1, 0}};
+            camera.shutter_close = 1.0f;
+        }
+        s.delta.set_camera(camera);
+        s.add_bystanders(apart ? kBystanders : 1);
+        return s.commit();
+    };
+    for (const Air air : {kClear, kLampInFog, kSunInFog, kBothInFog})
+        for (const bool moving_lamp : {false, true}) {
+            auto config = settings(96, 60, 16, 6);
+            config.manifold_nee = moving_lamp;
+            const auto one = render(*metal, scene(air, moving_lamp, moving_lamp, false), config);
+            const Snapshot apart = scene(air, moving_lamp, moving_lamp, true);
+            const auto two = render(*metal, apart, config);
+            const double error = relative_l1(two, one), against_cpu = relative_l1(two, render(*cpu, apart, config));
+            std::printf("  air %d, lamp moves %d: relative L1 %.2e, against the CPU %.2e\n", air, moving_lamp, error, against_cpu);
+            CHECK(error < 1e-3);
+            CHECK(against_cpu < 0.004);
+            CHECK(std::abs(double(two.stats.shadow_rays) / double(one.stats.shadow_rays) - 1) < 1e-3);
+        }
+}
+
 // Queues are filled in any order, but a path has a single writer at a time, so the bits do not depend on it.
 void test_repeats() {
     std::printf("the same bits every time\n");
-    for (const bool moving : {false, true}) {
+    for (const Motion moving : {kStill, kMoving, kApart}) {
         const Snapshot s = scene_of(kAllBlockers, kBothInFog, moving, false);
         auto config = settings(320, 200, 8, 6);
         const auto first = render(*metal, s, config);
@@ -234,6 +311,7 @@ int main() {
     test_hidden();
     test_static_against_moving();
     test_gap();
+    test_apart();
     test_repeats();
     return test::finish();
 }

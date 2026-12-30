@@ -192,9 +192,10 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
     const Vec3 way = place - receiver.origin;
     const float distance = length(way);
     const RayName name = {frame.seed, pixel, sample, to_mirror_segment(stage.depth)};
+    const Surfaces all = all_surfaces(tlas, stage);
     u32 rays = 1;
-    if (!blocked(tlas, world, receiver.origin, way / distance, distance, t, name) &&
-        !(kPanes && trace(tlas, world, receiver.origin, way / distance, distance, t, name, 0.0f, kPaneRays).instance != kNoHit)) {
+    if (!blocked(all, world, receiver.origin, way / distance, distance, t, name) &&
+        !(kPanes && trace(all, world, receiver.origin, way / distance, distance, t, name, 0.0f, kPaneRays).instance != kNoHit)) {
         ++rays;
         Vec3 on = query.light;
         float to_light = 1e30f;
@@ -203,7 +204,7 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
             to_light = length(on);
             on = on / to_light;
         }
-        const Vec3 visible = visibility(tlas, world, place, on, to_light, t,
+        const Vec3 visible = visibility(all, world, place, on, to_light, t,
                                         {frame.seed, pixel, sample, from_mirror_segment(stage.depth)});
         if (!is_black(visible)) add_radiance(radiance, path, value * contribution_weight(s.sum, target) * visible);
     }

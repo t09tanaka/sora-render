@@ -6,13 +6,16 @@
 #include "sora/shared/wave_types.h"
 
 #if defined(__METAL_VERSION__)
+#include <metal_raytracing>
 #define SORA_GPU_POINTER(type) device const type*
 #define SORA_GPU_OUTPUT(type) device type*
 #define SORA_GPU_TEXTURE metal::texture2d<float>
+#define SORA_GPU_STILL_TLAS metal::raytracing::acceleration_structure<metal::raytracing::instancing>
 #else
 #define SORA_GPU_POINTER(type) unsigned long long  // MTLBuffer.gpuAddress
 #define SORA_GPU_OUTPUT(type) unsigned long long
 #define SORA_GPU_TEXTURE unsigned long long        // MTLTexture.gpuResourceID
+#define SORA_GPU_STILL_TLAS unsigned long long     // MTLAccelerationStructure.gpuResourceID
 #endif
 
 namespace sora {
@@ -61,9 +64,13 @@ struct QueueState {
     u32 pane_count;     // of the shadow rays being traced, those that have panes to go through
     u32 fog_sun_groups[3];
     u32 pane_groups[3];
+    // With kFeatureStillApart, those that may meet something that moves, of the rays and of the shadow rays being traced.
+    u32 moving_ray_count, moving_shadow_count;
+    u32 moving_ray_groups[3];
+    u32 moving_shadow_groups[3];
     u32 pad[2];
 };
-static_assert(sizeof(QueueState) == 112, "QueueState layout");
+static_assert(sizeof(QueueState) == 144, "QueueState layout");
 // The queues that are filled from more than one thread at once, for a QueueState seen as an array.
 SORA_CONSTANT u32 kShadowQueue = 2u;
 SORA_CONSTANT u32 kFogQueue = 17u;
@@ -97,7 +104,17 @@ struct StageParams {
     SORA_GPU_POINTER(LightNode) light_tree;
     SORA_GPU_POINTER(u32) light_trails;            // by light, see light_tree_pdf()
     SORA_GPU_OUTPUT(LightVertex) light_vertices;  // of every path: the last surface that scattered it
+    // Only with kFeatureStillApart.
+    SORA_GPU_STILL_TLAS still_tlas;  // of what stands still
+    Vec3 moving_low, moving_high;    // a box around everything else
 };
+
+// Indices of rays that some kernel is to look at again. They are kept in the queue of rays that shade() is going to fill,
+// one list after the other, each with room for every path.
+SORA_CONSTANT u32 kPaneList = 0u;           // of shadow rays, for shadow_panes()
+SORA_CONSTANT u32 kMovingShadowList = 1u;  // likewise, for shadow_moving()
+SORA_CONSTANT u32 kMovingRayList = 2u;     // for intersect_moving()
+static_assert(3 * sizeof(u32) <= sizeof(RayItem), "the lists fit into a queue of rays");
 
 SORA_CONSTANT u32 kGroupSize = 64u;
 SORA_CONSTANT u32 kMediumGroupSize = 256u;  // more, as its threads share their work

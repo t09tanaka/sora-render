@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "core/builtin_scenes.hpp"
 #include "core/scene_builder.hpp"
@@ -130,6 +131,32 @@ void estimates_match_what_is_allocated() {
     }
 }
 
+// A scene of which little moves has two more acceleration structures at the top, for the path tracing mode only.
+void estimates_count_the_structures_of_what_moves() {
+    auto backend = hal::make_metal_backend();
+    const auto structures = [&](int moving, hal::RenderMode mode) {
+        scene::SceneSession session;
+        scene::SceneDelta delta;
+        const auto mesh = session.reserve_mesh();
+        delta.set_mesh(mesh, scene::make_box());
+        const auto material = session.reserve_material();
+        delta.set_material(material, scene::make_material(vec3(0.5f), 1.0f, 0.0f, 0.0f));
+        for (int i = 0; i < 4000; ++i) {
+            const Affine open = scene::translation({float(i), 0, 0}), close = scene::translation({float(i), 1, 0});
+            delta.set_instance(session.reserve_instance(), {mesh, material, {open, i < moving ? close : open}, true});
+        }
+        hal::RenderConfig config{};
+        config.mode = mode;
+        return backend->estimate_memory(config, *session.commit(std::move(delta)).state, {})->acceleration_structures;
+    };
+    constexpr auto kPt = hal::RenderMode::kPathTrace, kFast = hal::RenderMode::kFast;
+    const auto few = structures(1000, kPt), few_fast = structures(1000, kFast), many = structures(1001, kPt);
+    std::printf("structures of 4000 boxes: %.2f MiB if 1000 move, %.2f if one more does\n",
+                static_cast<double>(few) / 1048576.0, static_cast<double>(many) / 1048576.0);
+    CHECK(few_fast == many && structures(1001, kFast) == many);
+    CHECK(few > many * 3 / 2 && few < many * 5 / 2);
+}
+
 void estimates_tell_what_the_guard_refuses() {
     const char* before = std::getenv("SORA_MAX_GPU_MIB");
     const std::string saved = before ? before : "";
@@ -162,5 +189,6 @@ int main() {
     fast_mode_huge_spp_rejected_before_allocation();
     env_budget_override_blocks_oversized_render();
     acceleration_structures_are_checked_before_allocation();
+    estimates_count_the_structures_of_what_moves();
     return test::finish();
 }

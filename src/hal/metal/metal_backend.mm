@@ -29,6 +29,7 @@ struct Pipelines {
     id<MTLComputePipelineState> prepare_fog, fog_sunlight;    // nil without fog, and the second one without a sun
     id<MTLComputePipelineState> prepare_panes, shadow_panes;  // nil without panes
     id<MTLComputePipelineState> prepare_mirrors, trace_mirrors;  // nil without kFeatureMirrors
+    id<MTLComputePipelineState> prepare_moving, intersect_moving, shadow_moving;  // nil without kFeatureStillApart
     id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
 };
 
@@ -72,6 +73,10 @@ public:
                 sync_light_tree();
                 features |= kFeatureLightTree;
             }
+            if (config.mode == RenderMode::kPathTrace && scene_.apart()) {
+                scene_.sync_apart();
+                features |= kFeatureStillApart;
+            }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
             else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise, config.verify);
         }
@@ -96,6 +101,7 @@ public:
                 sum.fast_state = FastRenderer::estimate(config, features & kFastFeatures, state.instances.size());
                 return sum;
             }
+            sum.acceleration_structures += scene_.apart_bytes(state);
             if (uses_light_tree(config)) {
                 const std::size_t lights = scene::build_draw_list(state).lights.size();
                 if (scene::wants_light_tree(lights)) {
@@ -174,12 +180,15 @@ private:
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
         const auto make_if = [&](bool wanted, NSString* name) { return wanted ? make(name) : nil; };
         const bool mirrors = (features & kFeatureMirrors) != 0, panes = (features & kFeaturePanes) != 0,
-                   fog = (features & kFeatureFog) != 0, sun = (features & kFeatureSun) != 0;
+                   fog = (features & kFeatureFog) != 0, sun = (features & kFeatureSun) != 0,
+                   apart = (features & kFeatureStillApart) != 0;
         p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), make_if(fog, @"medium"),
              make(@"shade"),  make(@"shadow"),  make(@"accumulate"),
              make_if(fog, @"prepare_fog"), make_if(fog && sun, @"fog_sunlight"),
              make_if(panes, @"prepare_panes"), make_if(panes, @"shadow_panes"),
-             make_if(mirrors, @"prepare_mirrors"), make_if(mirrors, @"trace_mirrors"), make_if(aov, @"accumulate_aov")};
+             make_if(mirrors, @"prepare_mirrors"), make_if(mirrors, @"trace_mirrors"),
+             make_if(apart, @"prepare_moving"), make_if(apart, @"intersect_moving"), make_if(apart, @"shadow_moving"),
+             make_if(aov, @"accumulate_aov")};
         return p;
     }
 
@@ -338,8 +347,9 @@ private:
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
     void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
-        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high(),
-                  light_tree_.gpuAddress, light_trails_.gpuAddress, light_vertices_.gpuAddress};
+        stage_ = {depth, depth & 1u, 0, scene_.panes().low, scene_.panes().high,
+                  light_tree_.gpuAddress, light_trails_.gpuAddress, light_vertices_.gpuAddress,
+                  scene_.still_tlas().gpuResourceID._impl, scene_.moving_box().low, scene_.moving_box().high};
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         [e setBuffer:rays_[stage_.in_queue] offset:0 atIndex:kBufRaysIn];
         [e setBuffer:rays_[stage_.in_queue ^ 1u] offset:0 atIndex:kBufRaysOut];
@@ -397,7 +407,7 @@ private:
         // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
-        scene_.bind_tlas(e, kBufTlas);
+        scene_.bind_tlas(e, kBufTlas, (features_ & kFeatureStillApart) != 0);
         set_wave(e, wave_);
         set_depth(e, stage_.depth);
         return e;
@@ -415,12 +425,22 @@ private:
                                   threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
     }
 
+    // Traces the rays, or shadow rays, that the kernel before has listed as they may meet something that moves.
+    void trace_moving(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> kernel, NSUInteger groups) {
+        if (!kernel) return;
+        barrier(e);
+        dispatch(e, pipelines_.prepare_moving, 1);
+        barrier(e);
+        dispatch_queue(e, kernel, groups);
+    }
+
     // Traces the shadow rays that are pending, first past everything but panes and then through those. Until shade() runs,
-    // nobody needs the queue of rays that it fills, so that is where the ones with panes ahead are listed.
+    // nobody needs the queue of rays that it fills, so that is where the ones with panes ahead are listed, see kPaneList.
     void trace_shadows(id<MTLComputeCommandEncoder> e, std::uint32_t segment) {
         stage_.shadow_segment = segment;
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         dispatch_queue(e, pipelines_.shadow, offsetof(QueueState, shadow_groups));
+        trace_moving(e, pipelines_.shadow_moving, offsetof(QueueState, moving_shadow_groups));
         if (!pipelines_.shadow_panes) return;
         barrier(e);
         dispatch(e, pipelines_.prepare_panes, 1);
@@ -441,6 +461,7 @@ private:
             dispatch(e, p.prepare, 1);
             barrier(e);
             dispatch_queue(e, p.intersect, offsetof(QueueState, ray_groups));
+            trace_moving(e, p.intersect_moving, offsetof(QueueState, moving_ray_groups));
             if (depth > 0) trace_shadows(next_stage(batch, kShadow, true), light_segment(depth - 1));
             if (p.medium)
                 dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, medium_groups), kMediumGroupSize);
