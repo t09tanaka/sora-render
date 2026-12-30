@@ -435,7 +435,7 @@ private:
     }
 
     // Traces the shadow rays that are pending, first past everything but panes and then through those. Until shade() runs,
-    // nobody needs the queue of rays that it fills, so that is where the ones with panes ahead are listed, see RayList.
+    // nobody needs the queue of rays that it fills, so that is where the ones with panes ahead are listed, see kPaneList.
     void trace_shadows(id<MTLComputeCommandEncoder> e, std::uint32_t segment) {
         stage_.shadow_segment = segment;
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
