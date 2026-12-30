@@ -203,7 +203,11 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
 struct LightNodes {
     device const LightNode* nodes;
     device const u32* trails;
-    LightNode node(u32 i) const { return nodes[i]; }
+    LightNode node(u32 i) const {
+        LightNode n = nodes[i];
+        if (!kSpots) n.cos_edge = 0.0f;  // as it is, but this way the kernel need not ask
+        return n;
+    }
 };
 static LightNodes light_nodes(constant StageParams& stage) { return {stage.light_tree, stage.light_trails}; }
 // The same with a lamp that suits a query. The chance of that takes the place of its share of all light.
@@ -447,8 +451,8 @@ static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParam
         Sample2 u = rotate_r2(pick, i);
         u.x = (float(i) + pick.x) / float(count);
         const LightPoint light = kLightTree ? sample_light(world, tree, query, u, t) : sample_light(world, frame.light_count, u, t);
-        const DistanceSample d = sample_fog_distance(fog, ray.origin, ray.direction, end, opacity, light.position,
-                                                     fraction(along.x + float(i) * 0.61803399f));
+        const FogPoint d = sample_fog_point(fog, ray.origin, ray.direction, end, opacity, light.position,
+                                            fraction(along.x + float(i) * 0.61803399f));
         if (!(d.pdf > 0.0f)) continue;
         const Vec3 point = ray.origin + ray.direction * d.distance;
         const Vec3 to_light = light.position - point;
@@ -458,7 +462,8 @@ static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParam
                                                     -dot(light.normal, wi));
         if (!(light_pdf > 0.0f)) continue;
         const Vec3 v = light_emission(world, light, -wi) *
-                       (fog_scattering(fog, ray.origin, ray.direction, d.distance, point, wi, length_) /
+                       (d.reached * phase_hg(fog.anisotropy_g, dot(ray.direction, wi)) *
+                        fog_transmittance(fog, point, wi, length_) /
                         (light_pdf * d.pdf * float(count)));
         const float weight = luminance(v);
         s = select_finite(s, weight);
@@ -534,17 +539,17 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
         const u32 path = ray.path_id;
         const float end = hits[i].instance == kNoHit ? ray.t_max : hits[i].distance;
         const Vec3 throughput = throughputs[path];
-        const float transmittance = fog_transmittance(fog, ray.origin, ray.direction, end);
-        throughputs[path] = throughput * transmittance;
+        const FogPassage passage = fog_passage(fog, ray.origin, ray.direction, end);
+        throughputs[path] = throughput * passage.transmittance;
         if (stage.depth < frame.max_bounces) {
             const Vec3 scattered = throughput * fog.scatter_albedo;
-            add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - transmittance));
-            const float survival =
-                fog_survival(throughput, fog_opacity(fog, ray.origin, ray.direction, end), stage.depth);
+            add_radiance(radiance, path, scattered * fog.inscatter_radiance * (1.0f - passage.transmittance));
+            const float survival = fog_survival(throughput, passage.opacity, stage.depth);
             const u32 dim = kDimMedium + stage.depth * kDimsPerSegment;
             if ((kSun || frame.light_count > 0) &&
                 (survival >= 1.0f || path_random(frame, wave, path, dim + kDimMediumRoulette).y < survival))
-                tasks[atomic_fetch_add_explicit(&task_count, 1u, memory_order_relaxed)] = {scattered / survival, i};
+                tasks[atomic_fetch_add_explicit(&task_count, 1u, memory_order_relaxed)] = {scattered / survival, i,
+                                                                                           passage.opacity};
         }
     }
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
@@ -556,8 +561,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
     ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, light_nodes(stage),
-                                     frame, wave, fog, stage.depth, ray, end,
-                                     fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id]);
+                                     frame, wave, fog, stage.depth, ray, end, task.opacity, time[ray.path_id]);
     shadow.radiance = shadow.radiance * task.weight;
     const bool lit = !is_black(shadow.radiance);
     const u32 place = append_simd(&queues[kFogQueue], lit ? 1u : 0u);
@@ -601,8 +605,7 @@ kernel void fog_sunlight(constant FrameParams& frame [[buffer(kBufFrame)]],
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
     u32 shadow_rays = 0;
     const Vec3 light = fog_sun(tlas, {instances, materials, lights, textures, nullptr, nullptr}, frame, wave, fog, sky,
-                               stage.depth, ray, end, fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id],
-                               shadow_rays);
+                               stage.depth, ray, end, task.opacity, time[ray.path_id], shadow_rays);
     add_radiance(radiance, ray.path_id, light * task.weight);
     if (shadow_rays > 0) atomic_fetch_add_explicit(&stats[1], shadow_rays, memory_order_relaxed);
 }

@@ -552,21 +552,20 @@ private:
         if (medium_[path] != kNoMedium) return;
         const float end = hit.instance == kNoHit ? ray.t_max : hit.distance;
         const Vec3 throughput = throughput_[path];
-        const float transmittance = fog_transmittance(fog_, ray.origin, ray.direction, end);
-        throughput_[path] = throughput * transmittance;
+        const FogPassage passage = fog_passage(fog_, ray.origin, ray.direction, end);
+        throughput_[path] = throughput * passage.transmittance;
         if (depth >= frame_.max_bounces) return;
         const Vec3 scattered = throughput * fog_.scatter_albedo;
-        radiance_[path] = radiance_[path] + scattered * fog_.inscatter_radiance * (1.0f - transmittance);
+        radiance_[path] = radiance_[path] + scattered * fog_.inscatter_radiance * (1.0f - passage.transmittance);
         const bool lamps = frame_.light_count > 0, sun = has(kFeatureSun);
         if (!lamps && !sun) return;
 
         const std::uint32_t dim = kDimMedium + depth * kDimsPerSegment;
-        const float opacity = fog_opacity(fog_, ray.origin, ray.direction, end);
-        const float survival = fog_survival(throughput, opacity, depth);
+        const float survival = fog_survival(throughput, passage.opacity, depth);
         if (survival < 1.0f && random(w, path, dim + kDimMediumRoulette).y >= survival) return;
         Vec3 light = vec3(0.0f);
-        if (lamps) light = fog_light(w, depth, path, ray, end, opacity);
-        if (sun) light = light + fog_sun(w, depth, path, ray, end, opacity);
+        if (lamps) light = fog_light(w, depth, path, ray, end, passage.opacity);
+        if (sun) light = light + fog_sun(w, depth, path, ray, end, passage.opacity);
         radiance_[path] = radiance_[path] + light * (scattered / survival);
     }
 
@@ -605,8 +604,8 @@ private:
             Sample2 u = rotate_r2(pick, i);
             u.x = (static_cast<float>(i) + pick.x) / static_cast<float>(count);
             const LightPoint light = has(kFeatureLightTree) ? sample_light(query, u, t) : sample_light(u, t);
-            const DistanceSample d = sample_fog_distance(fog_, ray.origin, ray.direction, end, opacity, light.position,
-                                                         fraction(along.x + static_cast<float>(i) * 0.61803399f));
+            const FogPoint d = sample_fog_point(fog_, ray.origin, ray.direction, end, opacity, light.position,
+                                                fraction(along.x + static_cast<float>(i) * 0.61803399f));
             if (!(d.pdf > 0.0f)) continue;
             const Vec3 point = ray.origin + ray.direction * d.distance;
             const Vec3 to_light = light.position - point;
@@ -616,7 +615,8 @@ private:
                                                         -dot(light.normal, wi));
             if (!(light_pdf > 0.0f)) continue;
             const Vec3 v = light_emission(light, -wi) *
-                           (fog_scattering(fog_, ray.origin, ray.direction, d.distance, point, wi, length_) /
+                           (d.reached * phase_hg(fog_.anisotropy_g, dot(ray.direction, wi)) *
+                            fog_transmittance(fog_, point, wi, length_) /
                             (light_pdf * d.pdf * static_cast<float>(count)));
             const float weight = luminance(v);
             s = select_finite(s, weight);

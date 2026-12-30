@@ -255,6 +255,8 @@ void test_fog_distances() {
                         const Vec3 o{0, y, 0}, d{std::sqrt(1 - dy * dy), dy, 0};
                         const float opacity = fog_opacity(fog, o, d, end);
                         CHECK(opacity >= 0.0f && opacity <= 1.0f);
+                        const FogPassage passage = fog_passage(fog, o, d, end);
+                        CHECK(passage.opacity == opacity && passage.transmittance == fog_transmittance(fog, o, d, end));
                         const float all = fog_depth(fog, o, d, end);
                         CHECK(all >= 0.0f && std::isfinite(all));
                         for (float u : {0.0f, 1e-6f, 0.25f, 0.5f, 0.75f, 0.99999994f, 1.0f}) {
@@ -263,6 +265,12 @@ void test_fog_distances() {
                             CHECK(s.pdf >= 0.0f && std::isfinite(s.pdf));
                             const DistanceSample both = sample_fog_distance(fog, o, d, end, opacity, {2, 1, 0.5f}, u);
                             CHECK(both.pdf >= 0.0f && std::isfinite(both.pdf));
+                            // The same with everything that is known of the way back.
+                            const FogPoint point = sample_fog_point(fog, o, d, end, opacity, {2, 1, 0.5f}, u);
+                            CHECK((point.pdf > 0.0f) == (both.pdf > 0.0f) && point.distance == both.distance);
+                            CHECK(std::abs(point.pdf - both.pdf) <= 1e-4f * both.pdf);
+                            CHECK(point.reached == fog_density(fog, o.y + d.y * point.distance) *
+                                                       fog_transmittance(fog, o, d, point.distance));
                             // As much of the light has been stopped there as u says. Where a float cannot tell heights
                             // apart well enough, the depth cannot be, either.
                             if (s.pdf > 0.0f && opacity > 1e-20f && u < 0.9f && y < 100.0f && !(dy < 0.0f && end > 1e3f)) {

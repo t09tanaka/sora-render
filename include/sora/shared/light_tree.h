@@ -12,15 +12,15 @@
 namespace sora {
 
 struct LightNode {
-    Vec3 low;     // a box around the lamps for as long as the shutter is open
-    float power;  // share of all light; for a single lamp its LightItem::pick_pdf
-    Vec3 high;
-    float cos_normals;  // all normals are within this angle of the axis; -1 if they may point anywhere
+    Vec3 middle;   // of a sphere around the lamps for as long as the shutter is open
+    float radius;  // above zero
     Vec3 axis;
-    float cos_edge;  // no lamp shines farther away from its normal than this angle
-    u32 child;       // the first of two nodes side by side, or kLightLeaf and the index of the only lamp
+    float power;        // share of all light; for a single lamp its LightItem::pick_pdf
+    float cos_normals;  // all normals are within this angle of the axis; -1 if they may point anywhere
+    float cos_edge;     // no lamp shines farther away from its normal than this angle
+    u32 child;          // the first of two nodes side by side, or kLightLeaf and the index of the only lamp
 };
-static_assert(sizeof(LightNode) == 52, "LightNode layout");
+static_assert(sizeof(LightNode) == 44, "LightNode layout");
 SORA_CONSTANT u32 kLightLeaf = 0x80000000u;
 
 // Least chance of either half of a node, and the most levels of a tree. The product of all of them is a normal float.
@@ -124,87 +124,144 @@ SORA_HD float most_facing(float cosine, float cos_normals, float radius2, float 
     return cos_less(cos_less(f_clamp(cosine, -1.0f, 1.0f), cos_normals), f_sqrt(1.0f - radius2 / near2));
 }
 
-// How much light the lamps of a node may bring, up to a factor that is the same for all nodes. That is the light of a
-// small lamp in the middle of the box: one that faces along the axis, as far as all of them do and the box is far away,
-// and for the rest one that shines the same to all sides. Nothing here has to be exact, and rounding may differ between
-// targets, as the density goes by the same numbers as the choice.
-SORA_HD float light_importance(LightNode n, LightQuery q) {
-    Vec3 half_size = (n.high - n.low) * 0.5f, to = n.low + half_size - q.origin;
-    float radius2 = f_max(dot(half_size, half_size), 1e-12f);
-    float near2, facing, even;  // squared distance; light of either kind of lamp
+// A small lamp in the middle of a node as a query sees it, all but the way that it faces.
+struct LightView {
+    Vec3 from;    // of length one, from the lamp to the query; for a segment to the closest point of its line
+    float sin0, cos0, sin1, cos1;  // of the angles at the lamp from there to both ends of a segment
+    float even;   // light of a lamp that shines the same to all sides, but for `scale`
+    float scale;  // all that does not depend on the lamp
+    float size;   // of the node, as the sine of half the angle under which it is seen
+};
+
+SORA_HD LightView view_light(LightNode n, LightQuery q) {
+    LightView v;
+    Vec3 to = n.middle - q.origin;
+    float radius2 = n.radius * n.radius, near2;
     if (q.kind == kLightAlongSegment) {
         // Over the segment, the inverse squared distance adds up to an angle over a distance (Kulla & Fajardo 2012).
-        // With the cosine at a lamp there is a closed form as well. Angles at the lamp count from the closest point of
-        // the line, and are only used by their sines and cosines.
         float along = dot(to, q.direction), begin = -along, end = q.t_max - along;
         Vec3 across = to - q.direction * along;
         float across2 = dot(across, across), d2 = across2 + 0.1f * radius2, over_d = rough_inverse_sqrt(d2), d = d2 * over_d;
         float to_begin = rough_inverse_sqrt(d2 + begin * begin), to_end = rough_inverse_sqrt(d2 + end * end);
-        float sin0 = begin * to_begin, cos0 = d * to_begin, sin1 = end * to_end, cos1 = d * to_end;
+        v.sin0 = begin * to_begin;
+        v.cos0 = d * to_begin;
+        v.sin1 = end * to_end;
+        v.cos1 = d * to_end;
+        v.from = across * -over_d;
         // The chord in place of the angle, which costs less.
-        float sine = sin1 * cos0 - cos1 * sin0, less = 1.0f - cos0 * cos1 - sin0 * sin1;
-        even = f_sqrt(sine * sine + less * less) * over_d;
-        // The cosine at the lamp is p cos + s sin. It is the derivative of p sin - s cos, and changes its sign once at most.
-        float p = -dot(n.axis, across) * over_d, s = dot(n.axis, q.direction), most = f_sqrt(p * p + s * s);
-        bool lit0 = p * cos0 + s * sin0 > 0.0f, lit1 = p * cos1 + s * sin1 > 0.0f;
-        float from = lit0 ? p * sin0 - s * cos0 : -most, until = lit1 ? p * sin1 - s * cos1 : most;
-        facing = lit0 || lit1 ? f_max(until - from, 0.0f) * over_d : 0.0f;
+        float sine = v.sin1 * v.cos0 - v.cos1 * v.sin0, less = 1.0f - v.cos0 * v.cos1 - v.sin0 * v.sin1;
+        v.even = rough_sqrt(sine * sine + less * less);
         // The phase function in the middle of the angle.
-        float middle = sin0 + sin1, width = cos0 + cos1;
+        float middle = v.sin0 + v.sin1, width = v.cos0 + v.cos1;
         middle *= rough_inverse_sqrt(f_max(middle * middle + width * width, 1e-30f));
         float phase = rough_inverse_sqrt(1.0f + q.g * q.g + 2.0f * q.g * middle);
-        phase = phase * phase * phase;
-        facing *= phase;
-        even *= phase;
+        v.scale = over_d * (phase * phase * phase);
         float closest = f_clamp(0.0f, begin, end);
         near2 = across2 + closest * closest;
+        v.size = f_min(n.radius * rough_inverse_sqrt(f_max(near2, radius2)), 1.0f);
         if (n.cos_edge > 0.0f) {  // spots only
             // The axis comes closest to a point inside, or else to one of the ends.
-            p = -dot(n.axis, across);
+            float p = -dot(n.axis, across), s = dot(n.axis, q.direction);
             float cosine = f_max((p + s * begin) * rough_inverse_sqrt(f_max(across2 + begin * begin, 1e-30f)),
                                  (p + s * end) * rough_inverse_sqrt(f_max(across2 + end * end, 1e-30f)));
             if (p > 0.0f && s * across2 > begin * p && s * across2 < end * p) cosine = f_sqrt(p * p / across2 + s * s);
-            if (most_facing(cosine, n.cos_normals, radius2, near2) <= n.cos_edge) return 0.0f;
+            if (most_facing(cosine, n.cos_normals, radius2, near2) <= n.cos_edge) v.scale = 0.0f;
         }
-    } else {
-        near2 = dot(to, to);
-        float over = rough_inverse_sqrt(f_max(near2, 1e-30f)), cosine = -dot(n.axis, to) * over;
-        if (n.cos_edge > 0.0f && most_facing(cosine, n.cos_normals, radius2, near2) <= n.cos_edge) return 0.0f;
-        // Half the angle under which the box is seen, as its sine.
-        float size = f_min(radius2 * rough_inverse_sqrt(radius2) * over, 1.0f);
-        even = rough_inverse(f_max(near2, radius2));
-        if (q.kind == kLightOnSurface) {
-            // Of the box, some part may be above the horizon where its middle is not.
-            float above = dot(q.direction, to) * over, seen = f_clamp(above + size, 0.0f, 1.0f);
-            if (q.gloss > 0.0f) {
-                // The density of microfacets that mirror the middle of the box, blurred by the size of that. The half
-                // vector turns half as far as the light.
-                Vec3 h = to * over + q.view;
-                float along = dot(q.direction, h), along2 = f_max(along * along, 1e-6f);
-                float across2 = f_max(dot(h, h) - along2, 0.0f), width2 = q.width2 + 0.25f * size * size;
-                float share = width2 * along2 * rough_inverse(width2 * along2 + across2);
-                float highlight = above + size > 0.0f ? share * share * kInvPi * rough_inverse(width2) : 0.0f;
-                seen = f_lerp(seen, highlight, q.gloss);
-            }
-            even *= seen;
-        }
-        facing = even * f_max(cosine, 0.0f);
-        return n.power * f_lerp(facing, 0.25f * even, f_max(0.5f - 0.5f * n.cos_normals, size));
+        return v;
     }
-    float spread = f_max(0.5f - 0.5f * n.cos_normals, f_min(f_sqrt(radius2 / f_max(near2, radius2)), 1.0f));
-    return n.power * f_lerp(facing, 0.25f * even, spread);
+    near2 = dot(to, to);
+    float over = rough_inverse_sqrt(f_max(near2, 1e-30f));
+    v.sin0 = v.cos0 = v.sin1 = v.cos1 = 0.0f;
+    v.from = to * -over;
+    v.even = 1.0f;
+    v.size = f_min(n.radius * over, 1.0f);
+    v.scale = rough_inverse(f_max(near2, radius2));
+    if (n.cos_edge > 0.0f && most_facing(dot(n.axis, v.from), n.cos_normals, radius2, near2) <= n.cos_edge) v.scale = 0.0f;
+    if (q.kind == kLightOnSurface) {
+        // Of the node, some part may be above the horizon where its middle is not.
+        float above = -dot(q.direction, v.from), seen = f_clamp(above + v.size, 0.0f, 1.0f);
+        if (q.gloss > 0.0f) {
+            // The density of microfacets that mirror the middle of the node, blurred by the size of that. The half
+            // vector turns half as far as the light.
+            Vec3 h = q.view - v.from;
+            float along = dot(q.direction, h), along2 = f_max(along * along, 1e-6f);
+            float across2 = f_max(dot(h, h) - along2, 0.0f), width2 = q.width2 + 0.25f * v.size * v.size;
+            float share = width2 * along2 * rough_inverse(width2 * along2 + across2);
+            float highlight = above + v.size > 0.0f ? share * share * kInvPi * rough_inverse(width2) : 0.0f;
+            seen = f_lerp(seen, highlight, q.gloss);
+        }
+        v.scale *= seen;
+    }
+    return v;
 }
 
-// Chance of the first of two nodes side by side. Both sampling and its density go by this and nothing else.
-SORA_HD float first_light_share(LightNode first, LightNode second, LightQuery q) {
-    float a = light_importance(first, q), b = light_importance(second, q);
+// Light of the lamps of a node by the way that they face, but for the scale of the view.
+SORA_HD float facing_light(LightNode n, LightQuery q, LightView v) {
+    float p = dot(n.axis, v.from), facing;
+    if (q.kind == kLightAlongSegment) {
+        // With the cosine at a lamp there is a closed form as well. That cosine is p cos + s sin, the derivative of
+        // p sin - s cos, and changes its sign once at most.
+        float s = dot(n.axis, q.direction), most = rough_sqrt(p * p + s * s);
+        bool lit0 = p * v.cos0 + s * v.sin0 > 0.0f, lit1 = p * v.cos1 + s * v.sin1 > 0.0f;
+        float from = lit0 ? p * v.sin0 - s * v.cos0 : -most, until = lit1 ? p * v.sin1 - s * v.cos1 : most;
+        facing = lit0 || lit1 ? f_max(until - from, 0.0f) : 0.0f;
+    } else {
+        facing = f_max(p, 0.0f);
+    }
+    return n.power * f_lerp(facing, 0.25f * v.even, f_max(0.5f - 0.5f * n.cos_normals, v.size));
+}
+
+// How much light the lamps of a node may bring, up to a factor that is the same for all nodes. That is the light of a
+// small lamp in the middle of the node: one that faces along the axis, as far as all of them do and the node is far away,
+// and for the rest one that shines the same to all sides. Nothing here has to be exact, and rounding may differ between
+// targets, as the density goes by the same numbers as the choice.
+SORA_HD float light_importance(LightNode n, LightQuery q) {
+    LightView v = view_light(n, q);
+    return facing_light(n, q, v) * v.scale;
+}
+
+// A node that is seen under a smaller angle than this, as the sine of half of it, is far away: all of its lamps look the
+// same but for the way that they face, so one view does for everything below. Most levels of a tree are inside of single
+// lamps with many triangles, and most of the work of a level is that view.
+SORA_CONSTANT float kFarLight = 0.2f;
+
+// Whether a node is that far away. `v` is the view of the node.
+SORA_HD bool is_far_light(LightNode n, LightQuery q, LightView v) {
+    float limit = kFarLight;
+    if (q.kind == kLightOnSurface && q.gloss > 0.0f) limit *= f_min(4.0f * rough_sqrt(q.width2), 1.0f);
+    return v.size < limit && !(n.cos_edge > 0.0f);  // spots are asked one by one whether they shine this way at all
+}
+
+// Chance of the first of two nodes side by side that bring this much light. Both sampling and its density go by this and
+// nothing else.
+SORA_HD float first_light_share(LightNode first, LightNode second, float a, float b) {
     if (!(a + b > 0.0f) || is_inf_bits(a + b)) {
         a = first.power;
         b = second.power;
     }
-    float share = a / (a + b);
+    float share = a * rough_inverse(a + b);
     if (!(share >= 0.0f)) share = 0.5f;  // no power at all
     return f_clamp(share, kLeastLightShare, 1.0f - kLeastLightShare);
+}
+
+// The way down the tree: how far it has come, by which chances, and the number that goes on choosing.
+struct LightWalk {
+    u32 child;
+    float pdf, u;
+};
+SORA_HD LightWalk walk_on(LightWalk w, LightNode first, LightNode second, float share) {
+    bool other = !(w.u < share);
+    float chance = other ? 1.0f - share : share;
+    w.u = f_clamp((other ? w.u - share : w.u) * rough_inverse(chance), 0.0f, 0.99999994f);
+    w.pdf *= chance;
+    w.child = other ? second.child : first.child;
+    return w;
+}
+// The same where the way is known, see light_tree_pdf().
+SORA_HD LightWalk walk_along(LightWalk w, LightNode first, LightNode second, float share, bool other) {
+    w.pdf *= other ? 1.0f - share : share;
+    w.child = other ? second.child : first.child;
+    return w;
 }
 
 struct LightPick {
@@ -212,27 +269,32 @@ struct LightPick {
     float pdf;  // above zero
     float u;    // as good as new
 };
+// The second loop is for what is below a node that is far away: most levels are there, and have much less to do.
 template <class Nodes>
 SORA_HD LightPick sample_light_tree(Nodes nodes, LightQuery q, float u) {
-    LightPick pick;
-    pick.pdf = 1.0f;
-    u32 child = nodes.node(0u).child;
-    while ((child & kLightLeaf) == 0u) {
-        LightNode first = nodes.node(child), second = nodes.node(child + 1u);
-        float share = first_light_share(first, second, q);
-        if (u < share) {
-            u = u / share;
-            pick.pdf *= share;
-            child = first.child;
-        } else {
-            u = (u - share) / (1.0f - share);
-            pick.pdf *= 1.0f - share;
-            child = second.child;
-        }
-        u = f_clamp(u, 0.0f, 0.99999994f);
+    LightWalk w;
+    w.child = nodes.node(0u).child;
+    w.pdf = 1.0f;
+    w.u = u;
+    LightView view;
+    bool far = false;
+    while (!far && (w.child & kLightLeaf) == 0u) {
+        LightNode first = nodes.node(w.child), second = nodes.node(w.child + 1u);
+        LightView one = view_light(first, q), two = view_light(second, q);
+        float share = first_light_share(first, second, facing_light(first, q, one) * one.scale, facing_light(second, q, two) * two.scale);
+        bool other = !(w.u < share);
+        w = walk_on(w, first, second, share);
+        far = other ? is_far_light(second, q, two) : is_far_light(first, q, one);
+        if (far) view = other ? two : one;
     }
-    pick.light = child & ~kLightLeaf;
-    pick.u = u;
+    while ((w.child & kLightLeaf) == 0u) {
+        LightNode first = nodes.node(w.child), second = nodes.node(w.child + 1u);
+        w = walk_on(w, first, second, first_light_share(first, second, facing_light(first, q, view), facing_light(second, q, view)));
+    }
+    LightPick pick;
+    pick.light = w.child & ~kLightLeaf;
+    pick.pdf = w.pdf;
+    pick.u = w.u;
     return pick;
 }
 
@@ -240,17 +302,29 @@ SORA_HD LightPick sample_light_tree(Nodes nodes, LightQuery q, float u) {
 // every level from the root on, lowest first, set for the second of two nodes.
 template <class Nodes>
 SORA_HD float light_tree_pdf(Nodes nodes, LightQuery q, u32 trail) {
-    float pdf = 1.0f;
-    u32 child = nodes.node(0u).child;
-    while ((child & kLightLeaf) == 0u) {
-        LightNode first = nodes.node(child), second = nodes.node(child + 1u);
-        float share = first_light_share(first, second, q);
+    LightWalk w;
+    w.child = nodes.node(0u).child;
+    w.pdf = 1.0f;
+    w.u = 0.0f;
+    LightView view;
+    bool far = false;
+    while (!far && (w.child & kLightLeaf) == 0u) {
+        LightNode first = nodes.node(w.child), second = nodes.node(w.child + 1u);
+        LightView one = view_light(first, q), two = view_light(second, q);
+        float share = first_light_share(first, second, facing_light(first, q, one) * one.scale, facing_light(second, q, two) * two.scale);
         bool other = (trail & 1u) != 0u;
-        pdf *= other ? 1.0f - share : share;
-        child = other ? second.child : first.child;
+        w = walk_along(w, first, second, share, other);
+        far = other ? is_far_light(second, q, two) : is_far_light(first, q, one);
+        if (far) view = other ? two : one;
         trail >>= 1u;
     }
-    return pdf;
+    while ((w.child & kLightLeaf) == 0u) {
+        LightNode first = nodes.node(w.child), second = nodes.node(w.child + 1u);
+        w = walk_along(w, first, second, first_light_share(first, second, facing_light(first, q, view), facing_light(second, q, view)),
+                       (trail & 1u) != 0u);
+        trail >>= 1u;
+    }
+    return w.pdf;
 }
 
 }  // namespace sora

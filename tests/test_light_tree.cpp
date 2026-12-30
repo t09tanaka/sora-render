@@ -2,6 +2,7 @@
 // density names, whoever asks for it, and that images keep their mean and lose noise with it.
 #include "test_util.hpp"
 
+#include <array>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -77,8 +78,13 @@ std::uint32_t check_node(const LightTree& tree, const std::vector<LightBounds>& 
     for (std::size_t k = first; k < found.size(); ++k) {
         const LightBounds& l = lights[found[k]];
         power += l.power;
-        holds = holds && n.low.x <= l.low.x && n.low.y <= l.low.y && n.low.z <= l.low.z && n.high.x >= l.high.x &&
-                n.high.y >= l.high.y && n.high.z >= l.high.z && n.cos_edge <= l.edge_cos;
+        double far2 = 0.0;  // to the farthest corner of the box
+        for (const auto& [low, high, at] : {std::array{l.low.x, l.high.x, n.middle.x}, std::array{l.low.y, l.high.y, n.middle.y},
+                                            std::array{l.low.z, l.high.z, n.middle.z}}) {
+            const double off = std::max(std::abs(double(low) - at), std::abs(double(high) - at));
+            far2 += off * off;
+        }
+        holds = holds && std::sqrt(far2) <= n.radius * (1.0 + 1e-6) && n.cos_edge <= l.edge_cos;
         if (n.cos_normals > -1.0f) holds = holds && angle(n.axis, l.axis) + l.normal_angle <= std::acos(n.cos_normals) + 1e-6;
     }
     CHECK(holds);
@@ -173,6 +179,59 @@ void test_nothing_to_go_by() {
     for (const LightQuery& q : {light_at_point(vec3(1e25f)), light_along_segment(vec3(1e25f), {0, 1, 0}, 1e30f, 0.5f)})
         CHECK(std::abs(light_tree_pdf(Nodes{&tree.nodes}, q, tree.trails[0]) +
                        light_tree_pdf(Nodes{&tree.nodes}, q, tree.trails[1]) - 1.0f) < 1e-6f);
+}
+
+// What is left out below a node that is far away must not cost much. Samples of the light that arrives from balls of many
+// triangles have about as little variance as with a tree whose every node is looked at on its own.
+void test_far_away() {
+    std::printf("lamps of many triangles\n");
+    Random r(11);
+    std::vector<LightBounds> lights;
+    for (int ball = 0; ball < 6; ++ball) {
+        const Vec3 middle = direction(r) * uniform(r, 4, 9);
+        for (int i = 0; i < 300; ++i) {
+            const Vec3 out = direction(r);
+            lights.push_back(lamp(middle + out * 0.1f, 0.005f, out, uniform(r, 0.5f, 1.0f) / 1350.0));
+        }
+    }
+    const LightTree tree = build_light_tree(lights);
+    const Nodes nodes{&tree.nodes};
+    std::vector<LightNode> leaves(lights.size());
+    for (const LightNode& n : tree.nodes)
+        if (n.child & kLightLeaf) leaves[n.child & ~kLightLeaf] = n;
+    double found[3] = {}, wanted[3] = {};  // second moments, by the kind of the query
+    for (int i = 0; i < 100; ++i) {
+        const Vec3 at = direction(r) * uniform(r, 0, 2);
+        const Vec3 normal = direction(r), view = direction(r);
+        for (const LightQuery& q :
+             {light_at_point(at), light_along_segment(at, direction(r), uniform(r, 1, 20), 0.5f),
+              light_query(light_vertex(at, dot(normal, view) < 0.0f ? -normal : normal, view,
+                                       make_material(vec3(0.5f), uniform(r, 0.2f, 1.0f), 0.0f), false))}) {
+            double sum = 0.0, far = 0.0, near = 0.0;
+            for (std::uint32_t l = 0; l < lights.size(); ++l) {
+                double each = 1.0;
+                std::uint32_t child = tree.nodes[0].child;
+                for (std::uint32_t trail = tree.trails[l]; !(child & kLightLeaf); trail >>= 1) {
+                    const LightNode first = tree.nodes[child], second = tree.nodes[child + 1];
+                    const float share = first_light_share(first, second, light_importance(first, q), light_importance(second, q));
+                    each *= static_cast<double>(trail & 1u ? 1.0f - share : share);
+                    child = trail & 1u ? second.child : first.child;
+                }
+                const double light = static_cast<double>(light_importance(leaves[l], q));
+                sum += light;
+                far += light * light / static_cast<double>(light_tree_pdf(nodes, q, tree.trails[l]));
+                near += light * light / each;
+            }
+            if (!(sum > 0.0)) continue;
+            found[q.kind] += far / (sum * sum);
+            wanted[q.kind] += near / (sum * sum);
+        }
+    }
+    const char* const names[] = {"point", "surface", "segment"};
+    for (int kind = 0; kind < 3; ++kind) {
+        std::printf("  %-8s second moment %.3f, with every node looked at %.3f\n", names[kind], found[kind] / 100, wanted[kind] / 100);
+        CHECK(found[kind] < 1.05 * wanted[kind]);
+    }
 }
 
 // The importance has to know what makes a lamp bright from somewhere.
@@ -465,6 +524,7 @@ int main() {
     test_nodes_and_chances();
     test_nothing_to_go_by();
     test_importance();
+    test_far_away();
     test_motion();
     const auto cpu = hal::make_cpu_backend();
 #if defined(SORA_HAS_METAL)

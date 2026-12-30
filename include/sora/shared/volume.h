@@ -92,6 +92,18 @@ SORA_HD float equiangular_pdf(Vec3 origin, Vec3 direction, float t_max, Vec3 lig
     return b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f;
 }
 
+// Both at once.
+struct FogPassage {
+    float transmittance, opacity;
+};
+SORA_HD FogPassage fog_passage(Fog f, Vec3 origin, Vec3 direction, float distance) {
+    float depth = fog_depth(f, origin, direction, distance);
+    FogPassage p;
+    p.transmittance = f_exp(-depth);
+    p.opacity = depth < 1e-2f ? depth * (1.0f - depth * (0.5f - depth * (1.0f / 6.0f))) : 1.0f - p.transmittance;
+    return p;
+}
+
 // Density over distance of the points where light on its way along a segment is stopped, given that it is. `opacity` is
 // that of the whole segment.
 SORA_HD float fog_stop_pdf(Fog f, Vec3 origin, Vec3 direction, float distance, float opacity) {
@@ -107,13 +119,10 @@ SORA_HD float log_ratio(float x) {
 
 // Such a point, by the inverse of the distribution in closed form: first the depth that light gets through, then the
 // distance at which the fog is that deep. Works for segments without an end, which may still let light pass.
-SORA_HD DistanceSample sample_fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, float u) {
+SORA_HD float fog_stop_distance(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, float u) {
     float stopped = u * opacity, depth = stopped * log_ratio(stopped);
     float rate = f.height_falloff * direction.y, above = f.height_falloff * (origin.y - f.base_height);
-    DistanceSample r;
-    r.distance = t_max;
-    r.pdf = 0.0f;
-    if (!(opacity > 0.0f)) return r;  // so there is a density at the end where the fog is densest
+    if (!(opacity > 0.0f)) return t_max;  // so there is a density at the end where the fog is densest
     // The distance in fog that is as dense everywhere as at the origin, and what the change of density makes of it. Where
     // that is little, or the segment short, the two are the same, and samples are spread evenly over very thin fog.
     float here = fog_density(f, origin.y), even = f_min(depth / here, 1e38f), distance;
@@ -132,8 +141,11 @@ SORA_HD DistanceSample sample_fog_transmittance(Fog f, Vec3 origin, Vec3 directi
         float limit = rate > 0.0f ? f_max((-kFogLimit - above) / rate, 0.0f) : 0.0f, rest = even - limit;
         distance = rest > 0.0f ? limit + rest * log_ratio(f_min(rate * rest, 0.99999994f)) : even;
     }
-    distance = f_max(distance, 0.0f);
-    r.distance = f_min(distance, t_max);
+    return f_min(f_max(distance, 0.0f), t_max);
+}
+SORA_HD DistanceSample sample_fog_transmittance(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, float u) {
+    DistanceSample r;
+    r.distance = fog_stop_distance(f, origin, direction, t_max, opacity, u);
     r.pdf = fog_stop_pdf(f, origin, direction, r.distance, opacity);
     return r;
 }
@@ -158,6 +170,33 @@ SORA_HD DistanceSample sample_fog_distance(Fog f, Vec3 origin, Vec3 direction, f
 SORA_HD float fog_scattering(Fog f, Vec3 origin, Vec3 direction, float reached, Vec3 point, Vec3 wi, float way) {
     return fog_density(f, point.y) * phase_hg(f.anisotropy_g, dot(direction, wi)) *
            fog_transmittance(f, origin, direction, reached) * fog_transmittance(f, point, wi, way);
+}
+
+// sample_fog_distance() with what else a sample needs to know of the way back from there, and every part of it once.
+struct FogPoint {
+    float distance;
+    float pdf;      // zero when the sample is invalid
+    float reached;  // density of the fog there times the light that passes from there to the origin
+};
+SORA_HD FogPoint sample_fog_point(Fog f, Vec3 origin, Vec3 direction, float t_max, float opacity, Vec3 light, float u) {
+    float nearest = dot(light - origin, direction);
+    float d = f_max(length(origin + direction * nearest - light), 1e-4f);
+    float a = f_atan(-nearest / d), b = f_atan((t_max - nearest) / d), s;
+    bool by_light = u < 0.5f, valid = b > a;
+    FogPoint r;
+    if (by_light) {
+        s = d * f_tan(f_lerp(a, b, 2.0f * u));
+        r.distance = nearest + s;
+        valid = valid && r.distance >= 0.0f && r.distance <= t_max;
+    } else {
+        r.distance = fog_stop_distance(f, origin, direction, t_max, opacity, 2.0f * u - 1.0f);
+        s = r.distance - nearest;
+    }
+    r.reached = fog_density(f, origin.y + direction.y * r.distance) * fog_transmittance(f, origin, direction, r.distance);
+    float by_angle = b > a ? d / ((b - a) * (d * d + s * s)) : 0.0f, by_fog = opacity > 0.0f ? r.reached / opacity : 0.0f;
+    if (!by_light) valid = by_fog > 0.0f;
+    r.pdf = valid ? 0.5f * (by_angle + by_fog) : 0.0f;
+    return r;
 }
 
 }  // namespace sora
