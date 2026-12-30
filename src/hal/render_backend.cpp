@@ -175,7 +175,8 @@ std::vector<WaveParams> plan_extra_samples(const RenderConfig& c, std::span<cons
         const std::uint32_t first = least + b * step, last = std::min(least + end * step, c.spp);
         b = end;
         if (takers == 0) break;
-        const std::uint32_t samples = std::clamp(capacity / std::min(takers, capacity), std::min(4u, capacity), last - first);
+        // At least four of each pixel, if there are as many, so that neighbouring paths see much the same.
+        const std::uint32_t samples = std::min({last - first, capacity, std::max(capacity / takers, 4u)});
         const std::uint32_t tile = std::min(takers, capacity / samples);
         for (std::uint32_t s = first; s < last; s += samples)
             for (std::uint32_t p = 0; p < takers; p += tile)

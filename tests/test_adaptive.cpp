@@ -103,6 +103,7 @@ void test_plan() {
         std::vector<std::uint32_t> taken(std::size_t{n} * most, 0);
         std::uint64_t wanted = 0;
         for (const WaveParams& w : waves) {
+            CHECK(w.first_sample >= least && w.first_sample + w.sample_count <= most);
             CHECK(w.pixel_count > 0 && w.sample_count > 0 && w.pixel_count * w.sample_count <= capacity);
             for (std::uint32_t path = 0; path < w.pixel_count * w.sample_count; ++path)
                 ++taken[std::size_t{pixels[wave_pixel(w, path)]} * most + wave_sample(w, path)];
@@ -194,6 +195,14 @@ void test_backends_agree() {
     for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
         backend->upload_snapshot(snapshot);
         out[k++] = render(*backend, c);
+        // In waves of a few paths each, which take their pixels from all over the list, and with a stage per encoder.
+        hal::RenderConfig pieces = c;
+        pieces.max_wave_rays = 700;
+        pieces.profile = true;
+        const auto cut = render(*backend, pieces);
+        CHECK(cut.stats.waves > 50 && cut.stats.samples == out[k - 1].stats.samples && cut.stats.path_rays == out[k - 1].stats.path_rays);
+        CHECK(worst_difference(cut.linear, out[k - 1].linear) < 1e-4);
+        CHECK(worst_difference(cut.albedo, out[k - 1].albedo) < 1e-4);
     }
     std::printf("metal vs layer A: %.3f and %.3f samples per pixel\n", mean_spp(out[0]), mean_spp(out[1]));
     CHECK(mean_spp(out[0]) > 8 && mean_spp(out[0]) < 28);  // or this says nothing
