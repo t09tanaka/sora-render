@@ -63,3 +63,11 @@ static u32 append(Appender a, device atomic_uint* queue, u32 wanted) {
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     return *a.base + first + before;
 }
+// The same without the threadgroup: only the SIMD group touches the counter together. For threadgroups of which few
+// threads still have something to do, as the others need not stay for it.
+static u32 append_simd(device atomic_uint* queue, u32 wanted) {
+    const u32 before = metal::simd_prefix_exclusive_sum(wanted), sum = metal::simd_sum(wanted);
+    u32 first = 0;
+    if (metal::simd_is_first() && sum > 0) first = atomic_fetch_add_explicit(queue, sum, memory_order_relaxed);
+    return metal::simd_broadcast_first(first) + before;
+}

@@ -96,9 +96,9 @@ struct MemoryEstimate {
     bool fits() const { return total() <= budget; }
 };
 
-// Stages of the wavefront path tracer.
+// Stages of the wavefront path tracer. The CPU backend counts the shadow rays from fog as part of `medium`.
 struct StageTimes {
-    double raygen = 0, trace = 0, medium = 0, shade = 0, shadow = 0, accumulate = 0, tonemap = 0;
+    double raygen = 0, trace = 0, medium = 0, shade = 0, shadow = 0, fog_shadow = 0, accumulate = 0, tonemap = 0;
 };
 
 // GPU time of one kernel of the fast mode, summed over its dispatches.

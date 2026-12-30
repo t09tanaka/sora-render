@@ -18,6 +18,10 @@ namespace sora {
 // Masks of rays and instances. A ray meets the instances with which it has a bit in common.
 SORA_CONSTANT u32 kAllRays = 0xffu;
 SORA_CONSTANT u32 kCameraRays = 1u;  // before they have met anything that scatters them
+// What an instance is to shadow rays: every instance has one of these bits.
+SORA_CONSTANT u32 kOpaqueRays = 2u;  // blocks them wherever they meet it
+SORA_CONSTANT u32 kCutoutRays = 4u;  // may have holes, see coverage(), and blocks them elsewhere
+SORA_CONSTANT u32 kPaneRays = 8u;    // lets a part of the light through, see is_pane(); may have holes, too
 
 struct GpuInstance {
     Affine open, close;
@@ -50,9 +54,25 @@ struct QueueState {
     u32 medium_groups[3];  // of the rays again, for medium()
     u32 mirror_count;  // jobs of trace_mirrors(), all of the current bounce
     u32 mirror_groups[3];
-    u32 pad[3];
+    u32 fog_count;      // shadow rays from the fog of the current bounce, one a path at most
+    u32 fog_sun_count;  // FogTask, likewise
+    u32 pane_count;     // of the shadow rays being traced, those that have panes to go through
+    u32 fog_sun_groups[3];
+    u32 pane_groups[3];
+    u32 pad[2];
 };
-static_assert(sizeof(QueueState) == 80, "QueueState layout");
+static_assert(sizeof(QueueState) == 112, "QueueState layout");
+// The queues that are filled from more than one thread at once, for a QueueState seen as an array.
+SORA_CONSTANT u32 kShadowQueue = 2u;
+SORA_CONSTANT u32 kFogQueue = 17u;
+SORA_CONSTANT u32 kFogSunQueue = 18u;
+
+// A segment that looks for light in its fog, and what the light that it finds is worth.
+struct FogTask {
+    Vec3 weight;
+    u32 ray;
+};
+static_assert(sizeof(FogTask) == 16 && sizeof(FogTask) <= sizeof(RayItem), "FogTask layout");
 
 struct WaveStats {
     u32 path_rays, shadow_rays;
@@ -65,6 +85,8 @@ static_assert(sizeof(WaveStats) == 32, "WaveStats layout");
 struct StageParams {
     u32 depth;
     u32 in_queue;  // which of the two ray queues is being consumed
+    u32 shadow_segment;  // name of the shadow rays being traced, see hole_random()
+    Vec3 pane_low, pane_high;  // a box around all panes, low above high without any
 };
 
 SORA_CONSTANT u32 kGroupSize = 64u;

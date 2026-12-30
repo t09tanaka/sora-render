@@ -21,10 +21,12 @@ namespace sora::hal {
 
 namespace {
 
-enum Stage { kRaygen, kTrace, kMedium, kShade, kShadow, kAccumulate, kPresent, kStageCount };
+enum Stage { kRaygen, kTrace, kMedium, kFogShadow, kShade, kShadow, kAccumulate, kPresent, kStageCount };
 
 struct Pipelines {
     id<MTLComputePipelineState> raygen, prepare, intersect, medium, shade, shadow, accumulate;
+    id<MTLComputePipelineState> prepare_fog, fog_sunlight;    // nil without fog, and the second one without a sun
+    id<MTLComputePipelineState> prepare_panes, shadow_panes;  // nil without panes
     id<MTLComputePipelineState> prepare_mirrors, trace_mirrors;  // nil without kFeatureMirrors
     id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
 };
@@ -155,10 +157,14 @@ private:
         [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
         [constants setConstantValue:&blue_noise type:MTLDataTypeBool atIndex:kConstantBlueNoise];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
-        const bool mirrors = (features & kFeatureMirrors) != 0;
-        p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), (features & kFeatureFog) ? make(@"medium") : nil,
-             make(@"shade"),  make(@"shadow"),  make(@"accumulate"), mirrors ? make(@"prepare_mirrors") : nil,
-             mirrors ? make(@"trace_mirrors") : nil, aov ? make(@"accumulate_aov") : nil};
+        const auto make_if = [&](bool wanted, NSString* name) { return wanted ? make(name) : nil; };
+        const bool mirrors = (features & kFeatureMirrors) != 0, panes = (features & kFeaturePanes) != 0,
+                   fog = (features & kFeatureFog) != 0, sun = (features & kFeatureSun) != 0;
+        p = {make(@"raygen"), make(@"prepare"), make(@"intersect"), make_if(fog, @"medium"),
+             make(@"shade"),  make(@"shadow"),  make(@"accumulate"),
+             make_if(fog, @"prepare_fog"), make_if(fog && sun, @"fog_sunlight"),
+             make_if(panes, @"prepare_panes"), make_if(panes, @"shadow_panes"),
+             make_if(mirrors, @"prepare_mirrors"), make_if(mirrors, @"trace_mirrors"), make_if(aov, @"accumulate_aov")};
         return p;
     }
 
@@ -275,7 +281,7 @@ private:
 
         // Searches for mirrors take many times as long, and the system stops command buffers that keep others waiting.
         const std::size_t per_batch = profile_ || (features_ & kFeatureMirrors) ? 1 : kWavesPerBatch;
-        const std::size_t encoders = profile_ ? 3 + 5 * (std::size_t{config.max_bounces} + 1) : 2;
+        const std::size_t encoders = profile_ ? 3 + 6 * (std::size_t{config.max_bounces} + 1) : 2;
         for (std::size_t first = 0; first < waves.size(); first += per_batch) {
             Batch& batch = batches_[first / per_batch % std::size(batches_)];
             finish(batch, stats);
@@ -300,7 +306,7 @@ private:
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
     void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
-        stage_ = {depth, depth & 1u};
+        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high()};
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         [e setBuffer:rays_[stage_.in_queue] offset:0 atIndex:kBufRaysIn];
         [e setBuffer:rays_[stage_.in_queue ^ 1u] offset:0 atIndex:kBufRaysOut];
@@ -349,9 +355,9 @@ private:
             [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
             [e useResources:written count:std::size(written) usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        // Two counters each for the up to three queues that shade() fills; medium() has one, and 16 bytes for every thread.
+        // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
-        [e setThreadgroupMemoryLength:kMediumGroupSize * 16 atIndex:1];
+        [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
         scene_.bind_tlas(e, kBufTlas);
         set_wave(e, wave_);
         set_depth(e, stage_.depth);
@@ -370,6 +376,19 @@ private:
                                   threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
     }
 
+    // Traces the shadow rays that are pending, first past everything but panes and then through those. Until shade() runs,
+    // nobody needs the queue of rays that it fills, so that is where the ones with panes ahead are listed.
+    void trace_shadows(id<MTLComputeCommandEncoder> e, std::uint32_t segment) {
+        stage_.shadow_segment = segment;
+        [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
+        dispatch_queue(e, pipelines_.shadow, offsetof(QueueState, shadow_groups));
+        if (!pipelines_.shadow_panes) return;
+        barrier(e);
+        dispatch(e, pipelines_.prepare_panes, 1);
+        barrier(e);
+        dispatch_queue(e, pipelines_.shadow_panes, offsetof(QueueState, pane_groups));
+    }
+
     void encode_wave(Batch& batch, const WaveParams& wave) {
         const Pipelines& p = pipelines_;
         id<MTLComputeCommandEncoder> e = next_stage(batch, kRaygen);
@@ -383,10 +402,19 @@ private:
             dispatch(e, p.prepare, 1);
             barrier(e);
             dispatch_queue(e, p.intersect, offsetof(QueueState, ray_groups));
-            if (depth > 0)
-                dispatch_queue(next_stage(batch, kShadow, true), p.shadow, offsetof(QueueState, shadow_groups));
+            if (depth > 0) trace_shadows(next_stage(batch, kShadow, true), light_segment(depth - 1));
             if (p.medium)
                 dispatch_queue(next_stage(batch, kMedium), p.medium, offsetof(QueueState, medium_groups), kMediumGroupSize);
+            if (p.medium && depth < frame_.max_bounces && (frame_.light_count > 0 || p.fog_sunlight)) {
+                e = next_stage(batch, kFogShadow);
+                dispatch(e, p.prepare_fog, 1);
+                barrier(e);
+                if (p.fog_sunlight) {
+                    dispatch_queue(e, p.fog_sunlight, offsetof(QueueState, fog_sun_groups));
+                    barrier(e);
+                }
+                if (frame_.light_count > 0) trace_shadows(e, fog_segment(depth, 0));
+            }
             dispatch_queue(next_stage(batch, kShade), p.shade, offsetof(QueueState, ray_groups));
             if (!p.trace_mirrors) continue;
             e = next_stage(batch, kShadow);
@@ -415,7 +443,7 @@ private:
 
         double ms[kStageCount] = {};
         batch.timer.collect(commands, ms);
-        stats.trace_ms += ms[kRaygen] + ms[kTrace] + ms[kMedium] + ms[kShade] + ms[kShadow] + ms[kAccumulate];
+        stats.trace_ms += ms[kRaygen] + ms[kTrace] + ms[kMedium] + ms[kFogShadow] + ms[kShade] + ms[kShadow] + ms[kAccumulate];
         stats.post_ms += ms[kPresent];
         if (!stats.stage_ms) return;
         stats.stage_ms->raygen += ms[kRaygen];
@@ -423,6 +451,7 @@ private:
         stats.stage_ms->medium += ms[kMedium];
         stats.stage_ms->shade += ms[kShade];
         stats.stage_ms->shadow += ms[kShadow];
+        stats.stage_ms->fog_shadow += ms[kFogShadow];
         stats.stage_ms->accumulate += ms[kAccumulate];
         stats.stage_ms->tonemap += ms[kPresent];
     }
