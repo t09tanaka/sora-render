@@ -1233,14 +1233,13 @@ kernel void accumulate(constant GpuWave& wave [[buffer(kBufWave)]],
 kernel void measure_pilot(constant GpuWave& wave [[buffer(kBufWave)]],
                           constant float& exposure_scale [[buffer(kBufStage)]],
                           device const Vec3* radiance [[buffer(kBufRadiance)]],
-                          device PilotSums* pilot [[buffer(kBufPilot)]],
+                          device float* pilot [[buffer(kBufPilot)]],
                           u32 local_pixel [[thread_position_in_grid]]) {
     const u32 pixel = wave.first_pixel + local_pixel;
-    PilotSums sums = {0.0f, 0.0f};
-    if (wave.first_sample > 0) sums = pilot[pixel];
+    float sum = wave.first_sample > 0 ? pilot[pixel] : 0.0f;
     for (u32 s = 0; s < wave.sample_count; ++s)
-        sums = add_shown(sums, shown_sample(radiance[local_pixel * wave.sample_count + s], exposure_scale));
-    pilot[pixel] = sums;
+        sum += shown_sample(radiance[local_pixel * wave.sample_count + s], exposure_scale);
+    pilot[pixel] = sum;
 }
 
 // Turns the sums of the film into means.

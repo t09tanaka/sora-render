@@ -23,16 +23,11 @@
 
 namespace sora {
 
-SORA_CONSTANT int kGuideRadius = 2;  // the ring of a pixel is the square of 5 x 5 around it, without itself
-// Extra samples come in blocks of this size: multiples of four, which keeps the points of a pixel in aligned blocks of
-// their Sobol sequence, and at most about 16 different numbers of them, as each needs waves of its own.
-SORA_HD u32 adaptive_step(u32 least, u32 most) { return 4u * ((most - least + 63u) / 64u); }
-
-// Sums over the pilot of a pixel, of what its samples would look like on the display.
-struct PilotSums {
-    float shown, shown2;
-};
-static_assert(sizeof(PilotSums) == 8, "PilotSums layout");
+SORA_CONSTANT int kGuideRadius = 3;  // the ring of a pixel is the square of 7 x 7 around it, without itself
+// Extra samples come in blocks of this size: multiples of four, or of two after a shorter pilot, which keeps the points of a
+// pixel in aligned blocks of their Sobol sequence, and at most about 32 different numbers of them, as each needs waves of
+// its own.
+SORA_HD u32 adaptive_step(u32 least, u32 most) { return (least < 4u ? 2u : 4u) * ((most - least + 63u) / 64u); }
 
 // How bright a sample would be if it were a pixel, 0 to 1. Noise counts as it is seen that way: a very bright path does not
 // draw all samples to itself, and shadows get theirs. Samples that are not finite count as black, as in the film.
@@ -43,18 +38,26 @@ SORA_HD float shown_sample(Vec3 radiance, float exposure_scale) {
     return luminance(display_transform(0u, radiance, exposure_scale));
 }
 
-SORA_HD PilotSums add_shown(PilotSums s, float shown) {
-    s.shown += shown;
-    s.shown2 += shown * shown;
-    return s;
+// Sums over the ring of a pixel, of the means of its pilots by shown_sample().
+struct RingSums {
+    float mean, mean2;
+};
+SORA_HD RingSums add_neighbour(RingSums r, float mean) {
+    r.mean += mean;
+    r.mean2 += mean * mean;
+    return r;
 }
 
-// Variance of one sample, as far as `count` of them tell.
-SORA_HD float pilot_variance(PilotSums s, u32 count) {
-    return f_max(s.shown2 - s.shown * s.shown / (float)count, 0.0f) / (float)(count - 1u);
+// Variance that the samples of a pixel are taken to have, from `neighbours` pilots of `samples` each: as if whatever sets the
+// means of neighbours apart were noise. Where the image is flat, it is. Unlike the variance within pixels, it does not count
+// what the well spread points of a pixel even out, as they do at edges. And detail counts as well, noisy or not: that is
+// where noise does the most harm once a denoiser has to tell the two apart, and where thin edges are easy to miss.
+SORA_HD float ring_variance(RingSums r, u32 neighbours, u32 samples) {
+    const float n = (float)neighbours, mean = r.mean / n;
+    return f_max(r.mean2 / n - mean * mean, 0.0f) * (float)samples;
 }
 
-// Samples of a pixel whose ring has the mean variance `variance`: enough for a standard error of `threshold`, if `most`
+// Samples of a pixel whose samples have the variance `variance`: enough for a standard error of `threshold`, if `most`
 // allow that.
 SORA_HD u32 adaptive_samples(float variance, float threshold, u32 least, u32 most) {
     const float wanted = variance / (threshold * threshold);  // infinite or NaN for a threshold of zero

@@ -185,7 +185,7 @@ public:
         const std::size_t pixel_count = out.linear.size();
         counts_.assign(adaptive ? pixel_count : 0, 0);
         listed_.assign(adaptive ? pixel_count : 0, 0);
-        pilot_.assign(adaptive ? pixel_count : 0, {});
+        pilot_.assign(adaptive ? pixel_count : 0, 0.0f);
         const auto run = [&](const std::vector<WaveParams>& some) {
             for (const WaveParams& w : some) run_wave(w, out);
             out.stats.waves += static_cast<std::uint32_t>(some.size());
@@ -1076,9 +1076,9 @@ private:
     }
 
     void measure_pilot(const WaveParams& w, std::uint32_t local_pixel) {
-        PilotSums& sums = pilot_[w.first_pixel + local_pixel];
+        float& sum = pilot_[w.first_pixel + local_pixel];
         for (std::uint32_t s = 0; s < w.sample_count; ++s)
-            sums = add_shown(sums, shown_sample(radiance_[local_pixel * w.sample_count + s], frame_.exposure_scale));
+            sum += shown_sample(radiance_[local_pixel * w.sample_count + s], frame_.exposure_scale);
     }
 
     void accumulate_aov(const WaveParams& w, std::uint32_t local_pixel) {
@@ -1128,7 +1128,7 @@ private:
     std::vector<HitItem> hits_;
     std::vector<SurfaceAov> aov_, aov_film_;  // by path and by pixel; empty unless asked for
     // Of adaptive sampling, by pixel but for the list, and empty without it.
-    std::vector<PilotSums> pilot_;
+    std::vector<float> pilot_;
     std::vector<std::uint32_t> counts_, listed_;
     bool extra_ = false;  // is the wave one of the extra samples?
     Queue<RayItem> rays_[2];

@@ -42,8 +42,8 @@ void validate(const RenderConfig& c) {
         // Its neighbours are related, so what they tell about a pixel would shift its mean.
         if (c.sampler == kSamplerBlueNoise)
             throw std::invalid_argument("adaptive sampling needs pixels that are independent, which those of the blue-noise sampler are not");
-        if (c.adaptive_min_spp < 2 || c.adaptive_min_spp > (1u << 20))
-            throw std::invalid_argument("adaptive sampling needs at least 2 samples per pixel to begin with");
+        if (c.adaptive_min_spp == 0 || c.adaptive_min_spp > (1u << 20))
+            throw std::invalid_argument("adaptive sampling needs at least one sample per pixel to begin with");
         if (!(c.adaptive_threshold >= 0.0f)) throw std::invalid_argument("the adaptive threshold must not be negative");
     }
     if (c.texture_filter_spp > (1u << 20)) throw std::invalid_argument("the texture filter takes at most 1048576 spp");
@@ -136,27 +136,28 @@ std::vector<WaveParams> plan_pilot(const RenderConfig& c) {
     return plan_waves(pilot);
 }
 
-std::vector<WaveParams> plan_extra_samples(const RenderConfig& c, std::span<const PilotSums> pilot,
+std::vector<WaveParams> plan_extra_samples(const RenderConfig& c, std::span<const float> pilot,
                                            std::span<std::uint32_t> counts, std::span<std::uint32_t> pixels,
                                            std::uint32_t capacity) {
     const int width = static_cast<int>(c.width), height = static_cast<int>(c.height);
     const std::uint32_t count = c.width * c.height, least = c.adaptive_min_spp;
-    std::vector<float> variance(count);
-    parallel_for(count, [&](std::uint32_t i) { variance[i] = pilot_variance(pilot[i], least); });
+    std::vector<float> means(count);
+    parallel_for(count, [&](std::uint32_t i) { means[i] = pilot[i] / static_cast<float>(least); });
     parallel_for(count, [&](std::uint32_t i) {
         const int x = static_cast<int>(i % c.width), y = static_cast<int>(i / c.width);
         const int x0 = std::max(x - kGuideRadius, 0), x1 = std::min(x + kGuideRadius, width - 1);
         const int y0 = std::max(y - kGuideRadius, 0), y1 = std::min(y + kGuideRadius, height - 1);
         // The pixel itself is skipped, not subtracted from a sum: the rounding of that would still depend on it.
-        float sum = 0.0f;
+        RingSums ring{0.0f, 0.0f};
         for (int v = y0; v <= y1; ++v) {
-            const float* row = &variance[static_cast<std::size_t>(v) * c.width];
+            const float* row = &means[static_cast<std::size_t>(v) * c.width];
             for (int u = x0; u <= x1; ++u)
-                if (u != x || v != y) sum += row[u];
+                if (u != x || v != y) ring = add_neighbour(ring, row[u]);
         }
-        const int neighbours = (x1 - x0 + 1) * (y1 - y0 + 1) - 1;
-        counts[i] = neighbours > 0 ? adaptive_samples(sum / static_cast<float>(neighbours), c.adaptive_threshold, least, c.spp)
-                                   : c.spp;
+        const std::uint32_t neighbours = static_cast<std::uint32_t>((x1 - x0 + 1) * (y1 - y0 + 1) - 1);
+        counts[i] = neighbours > 0
+                        ? adaptive_samples(ring_variance(ring, neighbours, least), c.adaptive_threshold, least, c.spp)
+                        : c.spp;
     });
 
     // Sorted by their number of samples, otherwise in the order of the image. Whoever takes sample s is then in front.
@@ -290,6 +291,12 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
         const auto start = std::chrono::steady_clock::now();
         if (k == 0) camera = make_frame_params(config, *snapshot.state, 0).camera;
         step.spp = parts[k].samples;
+        if (config.adaptive) {
+            // The parts share the pilot. ring_variance() counts detail by the length of that, so a part asks for its share
+            // of the other samples by itself.
+            const float share = parts[k].weight / static_cast<float>(config.spp);
+            step.adaptive_min_spp = std::max(1u, static_cast<std::uint32_t>(static_cast<float>(config.adaptive_min_spp) * share + 0.5f));
+        }
         step.seed = config.seed + k * 0x9e3779b9u;  // far away from the seeds of the frames before and after
         backend.render(step, out);
         add(stats, out.stats);

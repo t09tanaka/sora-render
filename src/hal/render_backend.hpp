@@ -55,7 +55,7 @@ struct RenderConfig {
     // the image is the same, but for the cases in section 2.4 of docs/RENDERING_CONTRACT.md.
     bool light_tree = true;
     // Path tracing mode only: every pixel gets `adaptive_min_spp` samples, and more of them, up to `spp`, where its neighbours
-    // turned out noisy: until the standard error of the pixel is about `adaptive_threshold`, on the scale of the displayed
+    // turned out to differ: until the standard error of the pixel is about `adaptive_threshold`, on the scale of the displayed
     // image from 0 to 1. No pixel changes its mean, see adaptive.h. Not with kSamplerBlueNoise.
     bool adaptive = false;
     std::uint32_t adaptive_min_spp = 4;
@@ -198,10 +198,10 @@ std::vector<WaveParams> plan_waves(const RenderConfig& config);
 bool samples_adaptively(const RenderConfig& config);
 // The waves of the samples that all pixels get then.
 std::vector<WaveParams> plan_pilot(const RenderConfig& config);
-// Chooses the samples of every pixel by the pilots of its neighbours. Fills in `counts`, samples by pixel, and `pixels`, those
+// Chooses the samples of every pixel by the pilots of its neighbours, sums of shown_sample() by pixel. Fills in `counts`, samples by pixel, and `pixels`, those
 // that get more than the pilot, the ones with the most first. The waves have at most `capacity` paths, and their
 // first_pixel is a place in `pixels`.
-std::vector<WaveParams> plan_extra_samples(const RenderConfig& config, std::span<const PilotSums> pilot,
+std::vector<WaveParams> plan_extra_samples(const RenderConfig& config, std::span<const float> pilot,
                                            std::span<std::uint32_t> counts, std::span<std::uint32_t> pixels,
                                            std::uint32_t capacity);
 std::uint64_t path_count(const std::vector<WaveParams>& waves);

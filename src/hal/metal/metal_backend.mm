@@ -262,13 +262,13 @@ private:
 
     // Of adaptive sampling, by pixel: what the pilot tells, the samples in the end, and the list of those that get more.
     static std::uint64_t adaptive_bytes(std::uint64_t pixels) {
-        return MetalContext::buffer_size(pixels * sizeof(PilotSums)) + 2 * MetalContext::buffer_size(pixels * sizeof(std::uint32_t));
+        return MetalContext::buffer_size(pixels * sizeof(float)) + 2 * MetalContext::buffer_size(pixels * sizeof(std::uint32_t));
     }
     void allocate_adaptive(std::size_t pixels) {
         const auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t bytes) {  // the host reads and writes them
             if (!buffer || buffer.length < bytes) buffer = context_.buffer(bytes, MTLResourceStorageModeShared);
         };
-        grow(pilot_, pixels * sizeof(PilotSums));
+        grow(pilot_, pixels * sizeof(float));
         grow(sample_counts_, pixels * sizeof(std::uint32_t));
         grow(listed_pixels_, pixels * sizeof(std::uint32_t));
     }
@@ -346,7 +346,7 @@ private:
         extra_ = false;
         if (!adaptive) return run(waves, true, config, stats);
         run(plan_pilot(config), false, config, stats);
-        const auto more = plan_extra_samples(config, {contents<PilotSums>(pilot_), pixels},
+        const auto more = plan_extra_samples(config, {contents<float>(pilot_), pixels},
                                              {contents<std::uint32_t>(sample_counts_), pixels},
                                              {contents<std::uint32_t>(listed_pixels_), pixels}, capacity);
         extra_ = true;
@@ -456,8 +456,8 @@ private:
             [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
             [e useResource:light_vertices_ usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         if (extra_) [e useResource:listed_pixels_ usage:MTLResourceUsageRead];
+        // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
         scene_.bind_tlas(e, kBufTlas, (features_ & kFeatureStillApart) != 0);

@@ -81,18 +81,19 @@ Snapshot stage(SceneSession& session, bool textured = true) {
 void test_plan() {
     std::mt19937 random(7);
     for (const auto [width, height, least, most, capacity] :
-         {std::array<std::uint32_t, 5>{37, 23, 4, 16, 1000}, {1, 1, 4, 16, 8}, {64, 3, 2, 7, 64 * 3 * 7}, {29, 7, 4, 100, 3}, {16, 16, 6, 300, 700}}) {
+         {std::array<std::uint32_t, 5>{37, 23, 4, 16, 1000}, {1, 1, 4, 16, 8}, {64, 3, 1, 7, 64 * 3 * 7}, {29, 7, 4, 100, 3}, {16, 16, 6, 300, 700}}) {
         hal::RenderConfig c = settings(most, 0.1f);
         c.width = width;
         c.height = height;
         c.adaptive_min_spp = least;
         const std::uint32_t n = width * height;
-        std::vector<PilotSums> pilot(n);
-        const float scale = static_cast<float>(most) * 8.0f * 0.01f * static_cast<float>(least - 1);
+        std::vector<float> pilot(n);
+        const float scale = static_cast<float>(most) * 8.0f * 0.01f, samples = static_cast<float>(least);
         // Smooth, so that neighbours agree and all numbers of samples occur.
         for (std::uint32_t i = 0; i < n; ++i) {
             const float across = static_cast<float>(i % width) / static_cast<float>(width);
-            pilot[i] = {0.0f, scale * across * across * across * (static_cast<float>(random() % 1000) / 1000.0f)};
+            const float variance = scale * across * across * across * (static_cast<float>(random() % 1000) / 1000.0f);
+            pilot[i] = (random() % 2 ? 1.0f : -1.0f) * std::sqrt(variance * samples);
         }
         std::vector<std::uint32_t> counts(n), pixels(n);
         const auto plan = [&] { return hal::plan_extra_samples(c, pilot, counts, pixels, capacity); };
@@ -123,8 +124,8 @@ void test_plan() {
         const auto before = counts;
         for (std::uint32_t k = 0; k < 8; ++k) {
             const std::uint32_t p = random() % n;
-            const PilotSums kept = pilot[p];
-            pilot[p] = {0.0f, 1e6f};
+            const float kept = pilot[p];
+            pilot[p] = 1e4f;
             plan();
             CHECK(counts[p] == before[p]);
             const std::uint32_t beside = p % width > 0 ? p - 1 : p + 1;
@@ -160,6 +161,19 @@ void test_extremes() {
             CHECK(mean_spp(few) == c.adaptive_min_spp && few.stats.path_rays == few_uniform.stats.path_rays);
             CHECK(worst_difference(few.linear, few_uniform.linear) < 1e-4);
             CHECK(worst_difference(few.albedo, few_uniform.albedo) < 1e-4);
+        }
+        // A frame in parts, each with a share of the pilot.
+        for (const float threshold : {0.0f, 10.0f}) {
+            hal::RenderConfig c = settings(16, threshold), uniform = c;
+            uniform.adaptive = false;
+            if (threshold > 0.0f) uniform.spp = c.adaptive_min_spp;
+            uniform.texture_filter_spp = c.spp;
+            hal::RenderOutput parts, uniform_parts;
+            const auto same = [](float, float) { return SceneDelta(); };
+            hal::render_in_steps(*backend, session, c, 2u, same, parts);
+            hal::render_in_steps(*backend, session, uniform, 2u, same, uniform_parts);
+            CHECK(parts.stats.samples == uniform_parts.stats.samples);
+            CHECK(worst_difference(parts.linear, uniform_parts.linear) < 1e-4);
         }
         // Nothing to share out: as if it were off, bit for bit.
         hal::RenderConfig c = settings(4, 0.02f);
@@ -241,14 +255,16 @@ void test_unbiased() {
         const hal::RenderOutput first[] = {at(1), at(2), at(3), at(4)}, more[] = {at(8), at(12), at(16)};
         std::vector<double> image;
         for (std::size_t p = 0; p < first[0].linear.size(); ++p) {
-            PilotSums sums{0.0f, 0.0f};
+            float shown = 0.0f, shown2 = 0.0f;
             Vec3 before = vec3(0.0f);
             for (int s = 0; s < 4; ++s) {
                 const Vec3 sum = first[s].linear[p] * static_cast<float>(s + 1), x = sum - before;
-                sums = add_shown(sums, shown_sample({f_max(x.x, 0), f_max(x.y, 0), f_max(x.z, 0)}, 1.0f));
+                const float y = shown_sample({f_max(x.x, 0), f_max(x.y, 0), f_max(x.z, 0)}, 1.0f);
+                shown += y;
+                shown2 += y * y;
                 before = sum;
             }
-            const std::uint32_t n = adaptive_samples(pilot_variance(sums, 4), kThreshold, 4, 16);
+            const std::uint32_t n = adaptive_samples(f_max(shown2 - shown * shown / 4, 0.0f) / 3, kThreshold, 4, 16);
             naive_spent += n / (static_cast<double>(first[0].linear.size()) * kReplicates);
             const Vec3 v = n == 4 ? first[3].linear[p] : more[n / 4 - 2].linear[p];
             image.insert(image.end(), {v.x, v.y, v.z});
@@ -296,7 +312,7 @@ void test_limits() {
     CHECK(!refused([](hal::RenderConfig&) {}));
     CHECK(refused([](hal::RenderConfig& c) { c.sampler = kSamplerBlueNoise; }));
     CHECK(refused([](hal::RenderConfig& c) { c.mode = hal::RenderMode::kFast; }));
-    CHECK(refused([](hal::RenderConfig& c) { c.adaptive_min_spp = 1; }));
+    CHECK(refused([](hal::RenderConfig& c) { c.adaptive_min_spp = 0; }));
     CHECK(refused([](hal::RenderConfig& c) { c.adaptive_threshold = -0.1f; }));
     CHECK(refused([](hal::RenderConfig& c) { c.adaptive_threshold = NAN; }));
     CHECK(!refused([](hal::RenderConfig& c) { c.sampler = kSamplerPcg; }));
@@ -310,7 +326,7 @@ void test_limits() {
     c.adaptive = false;
     const auto off = metal->estimate_memory(c, *snapshot.state, {});
     const std::uint64_t pixels = std::uint64_t{c.width} * c.height, extra = on->total() - off->total();
-    CHECK(extra >= 16 * pixels && extra <= 16 * pixels + 65536);
+    CHECK(extra >= 12 * pixels && extra <= 12 * pixels + 65536);
 
     // What it says is what it takes.
     metal->upload_snapshot(snapshot);

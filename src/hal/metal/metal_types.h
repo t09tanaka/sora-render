@@ -159,7 +159,7 @@ SORA_CONSTANT u32 kBufCones = 26u;  // of every path: RayCone, only with texture
 SORA_CONSTANT u32 kBufAov = 27u;       // of every path: SurfaceAov, only when asked for
 SORA_CONSTANT u32 kBufAovFilm = 28u;   // sums of them by pixel
 // Of measure_pilot() and resolve_adaptive() alone, in places that they have no other use for.
-SORA_CONSTANT u32 kBufPilot = 0u;         // PilotSums, by pixel
+SORA_CONSTANT u32 kBufPilot = 0u;         // sums of shown_sample() by pixel
 SORA_CONSTANT u32 kBufSampleCounts = 0u;  // u32, by pixel
 SORA_CONSTANT u32 kBufLightTriangles = 30u;  // LightTriangle, by light; 29 is in manifold_types.h
 

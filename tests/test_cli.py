@@ -566,7 +566,7 @@ class Images(unittest.TestCase):
                               (("--texture-filter-spp", "0"), "at least 1"),
                               (("--mode", "fast", "--adaptive", "on"), "--mode pt"),
                               (("--adaptive", "on", "--sampler", "blue-noise"), "blue-noise"),
-                              (("--adaptive", "on", "--adaptive-min-spp", "1"), "at least 2"),
+                              (("--adaptive", "on", "--adaptive-min-spp", "0"), "at least 1"),
                               (("--adaptive-threshold", "0.05"), "need --adaptive on"),
                               (("--adaptive", "on", "--adaptive-threshold", "-1"), "--adaptive-threshold"),
                               (("--mode", "fast", "--sampler", "blue-noise"), "--mode pt"),

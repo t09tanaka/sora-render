@@ -91,8 +91,8 @@ __attribute__((device)) float use_light_tree(sora::LightNode n, sora::Vec3 p, so
 }
 
 __attribute__((device)) sora::u32 use_adaptive(sora::Vec3 c, sora::u32 n) {
-    const sora::PilotSums s = sora::add_shown({0.0f, 0.0f}, sora::shown_sample(c, 1.0f));
-    return sora::adaptive_samples(sora::pilot_variance(s, n), 0.02f, 4u, 16u);
+    const sora::RingSums r = sora::add_neighbour({0.0f, 0.0f}, sora::shown_sample(c, 1.0f));
+    return sora::adaptive_samples(sora::ring_variance(r, n, 4u), 0.02f, 4u, 16u);
 }
 
 struct OneTexel {
