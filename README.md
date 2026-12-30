@@ -89,7 +89,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
 | `--texture-filter-spp` | `--spp` by default: blur textures as an image of so many samples does. Set it to the same number to compare images of different `--spp`, which otherwise converge to slightly different ones |
-| `--light-tree` | `on` (default) or `off`: `pt` chooses lamps by where they are and which way they face, not by their power alone. The mean of the image is the same |
+| `--light-tree` | `on` (default) or `off`: `pt` chooses lamps by where they are and which way they face, not by their power alone. The mean of the image is the same, but for [rare cases](docs/RENDERING_CONTRACT.md#24-which-lamp-a-light-sample-takes) |
 | `--manifold-nee` | `off` (default) or `on`: `pt` also aims at small lamps and the sun by way of glossy surfaces, see [below](#caustics); Metal and CPU |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |

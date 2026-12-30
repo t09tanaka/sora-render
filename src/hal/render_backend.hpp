@@ -51,7 +51,7 @@ struct RenderConfig {
     // rays that find them there are very bright dots. The mean of the image is the same.
     bool manifold_nee = false;
     // Path tracing mode only: choose lamps by where they are and which way they face, not by their power alone. The mean of
-    // the image is the same.
+    // the image is the same, but for the cases in section 2.4 of docs/RENDERING_CONTRACT.md.
     bool light_tree = true;
     // For tests of the path tracing mode, in RenderStats::light_mismatch_count: is the chance with which a light sample
     // chooses its lamp the one that a scattered ray from there would reckon with?

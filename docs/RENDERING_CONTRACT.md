@@ -120,7 +120,7 @@ angle at which they shine, and their share of all light. The chance of each half
 
 That chance is never below 1/16, and goes by the share of light where the estimate is zero for both. So every lamp has a chance
 above zero, the density of a sample is the exact product of the chances on the way to it, and the mean of an image does not
-depend on the estimate or on the tree. That is as exact as the 24 bits of a random number: with hundreds of thousands of lamps,
+depend on the estimate or on the tree, but for the three cases below. That is as exact as the 24 bits of a random number: with hundreds of thousands of lamps,
 those with a chance below 2^-24 are met a little more or less often than their density says, by about 0.1% of all choices at
 100,000.
 
@@ -130,7 +130,7 @@ through panes. Light samples by way of mirrors (2.3) choose lamps by area times 
 `--light-tree off`. All weights count each kind with its own chance.
 
 There are three places where the mean does depend on how lamps are chosen, as the weights of both ways to find one do not add up
-to one there. Neither is new, but the tree changes how much each way counts.
+to one there. None of them is new, but the tree changes how much each way counts.
 
 - Rays leave a surface, and light samples end, 1e-4 (times the largest coordinate, if that is above one) in front of the triangle.
   So both ways see distances that differ by that much. Where a lamp is only a few hundred times that away, the brightness
@@ -139,7 +139,8 @@ to one there. Neither is new, but the tree changes how much each way counts.
   close to the pane.
 - Behind panes at the limit of section 6, scattered rays end earlier than light samples (3.8). In a test scene with panes close
   to its lamps, the mean of the image differs by 0.4% between `--light-tree on` and `off` with `max_bounces` of 1 or 2, by 0.1%
-  with 4, and by less than the noise of that test with the default of 8.
+  with 4, and by less than the noise of that test with the default of 8. That is the mean of the whole image; in single parts of
+  it, lit through a pane, it was up to 8% with 1 or 2.
 
 ## 3. BRDF
 
