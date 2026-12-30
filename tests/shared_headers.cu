@@ -5,6 +5,7 @@
 #include "sora/shared/coverage.h"
 #include "sora/shared/film.h"
 #include "sora/shared/filter.h"
+#include "sora/shared/light_tree.h"
 #include "sora/shared/lights.h"
 #include "sora/shared/manifold.h"
 #include "sora/shared/layered_point.h"
@@ -76,6 +77,16 @@ __attribute__((device)) float use_mirrors(sora::MirrorTriangle t, sora::MirrorNo
     const sora::MirrorSolution s = sora::settle_mirror(patch, q, sora::next_mirror(patch, q, 1u));
     const sora::Vec3 density = sora::mirror_density(t.shape, s.b1, s.b2, q.from, q.light, t.width);
     return sora::mis_with_mirrors(0.5f, sora::mirror_density_at(density, 0.0f)) * sora::mirror_weight(u.x, 1.0f, 1.0f, u.y);
+}
+
+struct OneLight {
+    sora::LightNode lamp;
+    __attribute__((device)) sora::LightNode node(sora::u32) const { return lamp; }
+};
+__attribute__((device)) float use_light_tree(sora::LightNode n, sora::Vec3 p, sora::Vec3 d, float u) {
+    const sora::LightPick pick = sora::sample_light_tree(OneLight{n}, sora::light_along_segment(p, d, 1.0f, 0.5f), u);
+    return pick.pdf * sora::light_tree_pdf(OneLight{n}, sora::light_on_surface(p, d), pick.light) +
+           sora::light_importance(n, sora::light_at_point(p));
 }
 
 struct OneTexel {

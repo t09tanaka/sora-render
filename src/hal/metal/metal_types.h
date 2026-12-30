@@ -82,11 +82,13 @@ struct WaveStats {
 };
 static_assert(sizeof(WaveStats) == 32, "WaveStats layout");
 
+struct LightNode;  // light_tree.h
 struct StageParams {
     u32 depth;
     u32 in_queue;  // which of the two ray queues is being consumed
     u32 shadow_segment;  // name of the shadow rays being traced, see hole_random()
     Vec3 pane_low, pane_high;  // a box around all panes, low above high without any
+    SORA_GPU_POINTER(LightNode) light_tree;  // with kFeatureLightTree
 };
 
 SORA_CONSTANT u32 kGroupSize = 64u;

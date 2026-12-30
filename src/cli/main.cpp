@@ -132,6 +132,8 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --manifold-nee <on|off>      pt mode: light samples by way of glossy surfaces, for small lamps and
                                the sun. Slower, but without the bright dots that caustics leave;
                                the mean stays the same. Default: off
+  --light-tree <on|off>        pt mode: choose lamps for the fog by where they are and which way they face,
+                               instead of by their power alone; the mean stays the same. Default: on
   --texture-filter <on|off>    pt mode: look textures up over what a ray stands for, default: on.
                                off is for unfiltered references with many samples
   --texture-filter-spp <n>     pt mode: blur textures as an image of n samples per pixel does, so that images of
@@ -188,7 +190,7 @@ struct Options {
     std::vector<std::string> subject;
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise, texture_filter, manifold_nee;
+    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree;
     std::optional<std::uint32_t> sampler, texture_filter_spp;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
@@ -405,6 +407,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--shutter-angle") o.shutter_angle = parse_non_negative(flag, value);
         else if (flag == "--shutter-steps") o.shutter_steps = parse_count(flag, value);
         else if (flag == "--manifold-nee") o.manifold_nee = parse_switch(flag, value);
+        else if (flag == "--light-tree") o.light_tree = parse_switch(flag, value);
         else if (flag == "--texture-filter") o.texture_filter = parse_switch(flag, value);
         else if (flag == "--texture-filter-spp") o.texture_filter_spp = parse_count(flag, value);
         else if (flag == "--sampler") o.sampler = parse_sampler(value);
@@ -448,7 +451,7 @@ Options parse(int argc, char** argv) {
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
                               o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
-                              o.manifold_nee || o.texture_filter || o.texture_filter_spp || o.sampler;
+                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -475,6 +478,8 @@ Options parse(int argc, char** argv) {
     o.config.spp = o.spp.value_or(o.config.mode != sora::hal::RenderMode::kFast ? o.config.spp : quick ? 4u : 1u);
     if (o.manifold_nee && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--manifold-nee needs --mode pt"};
     o.config.manifold_nee = o.manifold_nee.value_or(false);
+    if (o.light_tree && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--light-tree needs --mode pt"};
+    o.config.light_tree = o.light_tree.value_or(true);
     if (o.texture_filter && o.config.mode == sora::hal::RenderMode::kFast)
         throw UsageError{"--texture-filter needs --mode pt"};
     o.config.texture_filter = o.texture_filter.value_or(true);
