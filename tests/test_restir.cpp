@@ -321,7 +321,7 @@ void split_brdf() {
                 const BrdfTerms parts = eval_brdf_terms(m, brdf_point(m, wo, kLeastSpecular), wi);
                 const Vec3 f = m.base_color * parts.diffuse + parts.specular;
                 worst = std::max<double>(worst, std::abs(f.y - whole.f.y) / whole.f.y);
-                worst = std::max<double>(worst, std::abs(parts.pdf - whole.pdf) / whole.pdf);
+                worst = std::max<double>(worst, std::abs(parts.pdf - whole.filter_pdf) / whole.filter_pdf);
             }
         }
     std::printf("split BRDF: worst relative difference %.1e\n", worst);

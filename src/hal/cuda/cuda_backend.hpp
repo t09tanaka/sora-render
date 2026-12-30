@@ -64,11 +64,14 @@ struct Geometry {
     Buffer<scene::DrawInstance> instances;
     Buffer<Material> materials;
     Buffer<LightItem> lights;
+    Buffer<LightNode> light_tree;  // with the next, empty until it is wanted
+    Buffer<u32> light_trails;
     u32 light_count = 0;
     float brightest_light = 0;
     bool motion = false;
 
     UploadStats upload(const scene::Snapshot& snapshot);
+    void sync_light_tree();
     std::size_t bytes() const;
     World world() const { return {nodes.get(), meshes.get(), instances.get(), materials.get(), lights.get()}; }
 };
@@ -120,6 +123,7 @@ SORA_HD Surface surface(World w, HitItem h, Vec3 wo, float time) {
 
 struct Counters {
     unsigned long long paths, shadows, nan, inf, mismatch, samples;
+    unsigned long long light_mismatch;  // see RenderConfig::verify
     unsigned long long wanted;  // extra samples that the pixels of a fast frame ask for, times 256
 };
 
@@ -256,10 +260,11 @@ struct Workspace {
     Buffer<ShadowRayItem> shadows;
     Buffer<Vec3> throughput, radiance;
     Buffer<float> time, pdf;
+    Buffer<LightVertex> vertices;
     Buffer<u32> sizes;
     std::size_t bytes() const {
         return rays[0].bytes() + rays[1].bytes() + hits.bytes() + shadows.bytes() + throughput.bytes() +
-               radiance.bytes() + time.bytes() + pdf.bytes() + sizes.bytes();
+               radiance.bytes() + time.bytes() + pdf.bytes() + vertices.bytes() + sizes.bytes();
     }
 };
 

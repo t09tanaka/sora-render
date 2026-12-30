@@ -175,6 +175,7 @@ void add(RenderStats& sum, const RenderStats& s) {
     sum.nan_count += s.nan_count;
     sum.inf_count += s.inf_count;
     sum.time_mismatch_count += s.time_mismatch_count;
+    sum.light_mismatch_count += s.light_mismatch_count;
 }
 
 // A part of the shutter interval. `weight` is what its mean counts for; all of them add up to the samples of the frame.

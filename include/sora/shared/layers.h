@@ -127,6 +127,7 @@ SORA_HD Vec3 multiscatter_gain(Material m, float cos_o, Widths a) {
 struct ScatterEval {
     Vec3 value;
     float pdf;
+    float filter_pdf;  // see BrdfSample
 };
 
 SORA_HD float coat_fresnel(Material m, float cosine) {
@@ -175,7 +176,7 @@ SORA_HD LobeChances lobe_chances(Material m, float cos_o) {
 SORA_HD ScatterEval eval_layers(Material m, Vec3 wo, Vec3 wi) {
     ScatterEval e;
     e.value = vec3(0.0f);
-    e.pdf = 0.0f;
+    e.pdf = e.filter_pdf = 0.0f;
     if (wo.z <= 0.0f || wi.z == 0.0f) return e;
     LobeChances p = lobe_chances(m, wo.z);
     float cos_i = f_abs(wi.z);
@@ -187,29 +188,31 @@ SORA_HD ScatterEval eval_layers(Material m, Vec3 wo, Vec3 wi) {
     if (wi.z < 0.0f) {
         if (p.back <= 0.0f) return e;
         e.value = m.subsurface_color * (m.subsurface * diffuse);
-        e.pdf = p.back * cos_i * kInvPi;
+        e.pdf = e.filter_pdf = p.back * cos_i * kInvPi;
         return e;
     }
     if (p.diffuse > 0.0f) {
         Vec3 albedo = m.base_color * (1.0f - m.subsurface);
         if (!lets_light_through(m)) albedo = albedo + m.subsurface_color * (m.subsurface * softened(cos_i));
         e.value = albedo * diffuse + vec3(under_coat * m.sheen * 10.0f * rim_o * rim_i * cos_i * kInvPi);
-        e.pdf = p.diffuse * cos_i * kInvPi;
+        e.pdf = e.filter_pdf = p.diffuse * cos_i * kInvPi;
     }
     Vec3 h = normalize(wo + wi);
     float cos_h = dot(wo, h);
     if (p.specular > 0.0f) {
         Widths a = ggx_widths(m);
-        float d = ggx_d(h, a) / (4.0f * wo.z), lambda_o = ggx_lambda(wo, a);
+        float density = ggx_d(h, a), d = density / (4.0f * wo.z), lambda_o = ggx_lambda(wo, a);
         e.value = e.value + fresnel_specular(m, cos_h) * multiscatter_gain(m, wo.z, a) *
                                 (base * d / (1.0f + lambda_o + ggx_lambda(wi, a)));
-        e.pdf += p.specular * d / (1.0f + lambda_o);
+        e.pdf += p.specular * ggx_reflection_pdf(wo, f_min(a.x, a.y), density, lambda_o);
+        e.filter_pdf += p.specular * d / (1.0f + lambda_o);
     }
     if (p.coat > 0.0f) {
         float a = ggx_alpha(m.clearcoat_roughness);
-        float d = ggx_d(h, a) / (4.0f * wo.z), lambda_o = ggx_lambda(wo, a);
+        float density = ggx_d(h, a), d = density / (4.0f * wo.z), lambda_o = ggx_lambda(wo, a);
         e.value = e.value + vec3(coat_fresnel(m, cos_h) * d / (1.0f + lambda_o + ggx_lambda(wi, a)));
-        e.pdf += p.coat * d / (1.0f + lambda_o);
+        e.pdf += p.coat * ggx_reflection_pdf(wo, a, density, lambda_o);
+        e.filter_pdf += p.coat * d / (1.0f + lambda_o);
     }
     return e;
 }
@@ -225,10 +228,10 @@ SORA_HD Vec3 sample_layers(Material m, Vec3 wo, float u_lobe, Sample2 u) {
         Vec3 wi = sample_cosine_hemisphere(u);
         return u_lobe < p.back ? vec3(wi.x, wi.y, -wi.z) : wi;
     }
-    Vec3 h = p.specular > 0.0f && u_lobe < p.diffuse + p.back + p.specular
-                 ? sample_ggx_vndf(wo, ggx_widths(m), u)
-                 : sample_ggx_vndf(wo, ggx_alpha(p.coat > 0.0f ? m.clearcoat_roughness : m.roughness), u);
-    return only_above(normalize(h * (2.0f * dot(wo, h)) - wo));
+    Widths a = ggx_widths(m);
+    if (!(p.specular > 0.0f && u_lobe < p.diffuse + p.back + p.specular))
+        a.x = a.y = ggx_alpha(p.coat > 0.0f ? m.clearcoat_roughness : m.roughness);
+    return only_above(sample_ggx_reflection(wo, a.x, a.y, u));
 }
 
 // --- Rough glass -----------------------------------------------------------------------------
@@ -243,7 +246,7 @@ SORA_HD bool rough_glass(Material m) {
 SORA_HD ScatterEval eval_rough_glass(Material m, Vec3 wo, Vec3 wi, float eta) {
     ScatterEval e;
     e.value = vec3(0.0f);
-    e.pdf = 0.0f;
+    e.pdf = e.filter_pdf = 0.0f;
     if (wo.z <= 0.0f || wi.z == 0.0f) return e;
     bool reflected = wi.z > 0.0f;
     Vec3 h = reflected ? wo + wi : wo * eta + wi;
@@ -264,6 +267,7 @@ SORA_HD ScatterEval eval_rough_glass(Material m, Vec3 wo, Vec3 wi, float eta) {
         e.pdf = (1.0f - reflectance) * visible * cos_o * -cos_i / (j * j);
         e.value = m.base_color * (e.pdf / (1.0f + lambda_i));
     }
+    e.filter_pdf = e.pdf;
     return e;
 }
 
@@ -282,10 +286,12 @@ SORA_HD ScatterEval eval_surface(Material m, Vec3 wo, Vec3 wi, float eta) {
     float opaque = 1.0f - m.transmission;
     e.value = e.value * opaque;
     e.pdf *= opaque;
+    e.filter_pdf *= opaque;
     if (rough_glass(m)) {
         ScatterEval g = eval_rough_glass(m, wo, wi, eta);
         e.value = e.value + g.value * m.transmission;
         e.pdf += g.pdf * m.transmission;
+        e.filter_pdf += g.filter_pdf * m.transmission;
     }
     return e;
 }
@@ -303,7 +309,8 @@ SORA_HD BrdfSample sample_surface(Material m, Vec3 wo, float eta, float u_lobe, 
                : sample_layers(m, wo, (u_lobe - m.transmission) / (1.0f - m.transmission), u);
     ScatterEval e = eval_surface(m, wo, s.wi, eta);
     if (!(e.pdf > 0.0f)) return s;
-    s.pdf = s.filter_pdf = e.pdf;
+    s.pdf = e.pdf;
+    s.filter_pdf = e.filter_pdf;
     // Where the smooth glass has been chosen instead, the caller deals with it, so only the rest is weighed here.
     s.weight = e.value / e.pdf;
     return s;

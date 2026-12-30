@@ -45,6 +45,8 @@ UploadStats Geometry::upload(const scene::Snapshot& snapshot) {
         const auto list = scene::build_draw_list(src);
         instances.upload(list.instances);
         lights.upload(list.lights);
+        light_tree = {};
+        light_trails = {};
         light_count = static_cast<u32>(list.lights.size());
         brightest_light = 0;
         for (const auto& l : list.lights)
@@ -60,8 +62,16 @@ UploadStats Geometry::upload(const scene::Snapshot& snapshot) {
     return stats;
 }
 
+void Geometry::sync_light_tree() {
+    if (light_tree.get()) return;
+    const auto tree = scene::build_light_tree(scene::light_bounds(*state, scene::build_draw_list(*state)));
+    light_trails.upload(tree.trails);
+    light_tree.upload(tree.nodes);  // last, as it tells that both are there
+}
+
 std::size_t Geometry::bytes() const {
-    std::size_t total = nodes.bytes() + meshes.bytes() + instances.bytes() + materials.bytes() + lights.bytes();
+    std::size_t total = nodes.bytes() + meshes.bytes() + instances.bytes() + materials.bytes() + lights.bytes() +
+                        light_tree.bytes() + light_trails.bytes();
     for (const auto& m : storage)
         total += m.nodes.bytes() + m.positions.bytes() + m.normals.bytes() + m.indices.bytes();
     return total;

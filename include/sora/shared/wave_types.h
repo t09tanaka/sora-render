@@ -67,7 +67,7 @@ SORA_CONSTANT u32 kFeatureAnisotropy = 32768u;  // stretched highlights
 SORA_CONSTANT u32 kFeatureSheets = 65536u;      // light that comes out on the other side
 // Not of a scene alone: light samples by way of mirrors are wanted, and there are mirrors and lights for them.
 SORA_CONSTANT u32 kFeatureMirrors = 4096u;
-// Likewise: lamps for the fog are chosen with the tree of light_tree.h, as there are more than one.
+// Likewise: lamps are chosen with the tree of light_tree.h, as there are more than one.
 SORA_CONSTANT u32 kFeatureLightTree = 131072u;
 
 SORA_CONSTANT u32 kNoMedium = 0xffffffffu;  // a path outside of any glass

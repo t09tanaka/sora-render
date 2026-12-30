@@ -112,6 +112,8 @@ inline Estimate estimate(const Replicates& r, const std::function<double(const I
 }
 
 inline double z_score(const Estimate& a, const Estimate& b) {
+    // Images are sums of FP32 numbers. Where a colour is always the same, only their rounding differs.
+    if (std::abs(a.mean - b.mean) <= 1e-6 * std::max(std::abs(a.mean), std::abs(b.mean))) return 0.0;
     const double sigma = std::sqrt(a.variance_of_mean + b.variance_of_mean);
     if (sigma > 0) return (a.mean - b.mean) / sigma;
     return a.mean == b.mean ? 0.0 : INFINITY;

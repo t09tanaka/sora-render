@@ -53,7 +53,7 @@ public:
             const bool same = scene::only_view_changed(scene_.state(), snapshot);
             const UploadStats stats = scene_.upload(snapshot);
             if (!same) forget_mirrors();
-            if (!same) light_tree_ = nil;
+            if (!same) light_tree_ = light_trails_ = nil;
             return stats;
         }
     }
@@ -68,12 +68,12 @@ public:
                 sync_mirrors();
                 if (mirrors_.lights.node_count > 0) features |= kFeatureMirrors;
             }
-            if (uses_light_tree(config) && scene_.state() && scene::wants_light_tree(*scene_.state(), scene_.light_count())) {
+            if (uses_light_tree(config) && scene_.state() && scene::wants_light_tree(scene_.light_count())) {
                 sync_light_tree();
                 features |= kFeatureLightTree;
             }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
-            else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise);
+            else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise, config.verify);
         }
     }
 
@@ -98,8 +98,11 @@ public:
             }
             if (uses_light_tree(config)) {
                 const std::size_t lights = scene::build_draw_list(state).lights.size();
-                if (scene::wants_light_tree(state, lights))
-                    sum.geometry += MetalContext::buffer_size(scene::light_tree_nodes(lights) * sizeof(LightNode));
+                if (scene::wants_light_tree(lights)) {
+                    features |= kFeatureLightTree;
+                    sum.geometry += MetalContext::buffer_size(scene::light_tree_nodes(lights) * sizeof(LightNode)) +
+                                    MetalContext::buffer_size(lights * sizeof(std::uint32_t));
+                }
             }
             const WaveParams wave = plan_waves(config).front();
             sum.framebuffers += MetalContext::buffer_size(std::uint64_t{config.width} * config.height * sizeof(Vec3));
@@ -155,10 +158,10 @@ private:
     }
 
     // Kernels contain only what the scene needs, so that nobody pays for what others use.
-    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise) {
+    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise, bool verify) {
         features_ = features;
         aov_wanted_ = aov;
-        Pipelines& p = compiled_[{moving, features, aov, blue_noise}];
+        Pipelines& p = compiled_[{moving, features, aov, blue_noise, verify}];
         if (p.accumulate) return p;
         if (!libraries_[moving])
             libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
@@ -167,6 +170,7 @@ private:
         [constants setConstantValue:&features type:MTLDataTypeUInt atIndex:kConstantFeatures];
         [constants setConstantValue:&aov type:MTLDataTypeBool atIndex:kConstantAov];
         [constants setConstantValue:&blue_noise type:MTLDataTypeBool atIndex:kConstantBlueNoise];
+        [constants setConstantValue:&verify type:MTLDataTypeBool atIndex:kConstantVerify];
         const auto make = [&](NSString* name) { return context_.pipeline(library, name, constants); };
         const auto make_if = [&](bool wanted, NSString* name) { return wanted ? make(name) : nil; };
         const bool mirrors = (features & kFeatureMirrors) != 0, panes = (features & kFeaturePanes) != 0,
@@ -192,6 +196,10 @@ private:
 
     static std::size_t mirror_paths(std::size_t capacity, std::uint32_t features) {
         return (features & kFeatureMirrors) ? capacity : 0;
+    }
+
+    static std::size_t light_vertices(std::size_t capacity, std::uint32_t features) {
+        return (features & kFeatureLightTree) ? capacity : 0;
     }
 
     static std::uint64_t mirror_bytes(std::uint64_t nodes, std::uint64_t triangles, std::uint64_t instances) {
@@ -228,7 +236,9 @@ private:
         if (light_tree_) return;
         const scene::SceneState& state = *scene_.state();
         const scene::DrawList list = scene::build_draw_list(state);
-        light_tree_ = context_.shared_buffer(scene::build_light_tree(scene::light_bounds(state, list)).nodes);
+        const scene::LightTree tree = scene::build_light_tree(scene::light_bounds(state, list));
+        light_trails_ = context_.shared_buffer(tree.trails);
+        light_tree_ = context_.shared_buffer(tree.nodes);  // last, as it tells that both are there
     }
 
     static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
@@ -241,6 +251,7 @@ private:
             sum += MetalContext::buffer_size(capacity * bytes);
         if (const std::uint64_t paths = mirror_paths(capacity, features))
             sum += MetalContext::buffer_size(paths * sizeof(MirrorPath)) + MetalContext::buffer_size(paths * sizeof(MirrorJob));
+        if (const std::uint64_t paths = light_vertices(capacity, features)) sum += MetalContext::buffer_size(paths * sizeof(LightVertex));
         return sum + MetalContext::buffer_size(sizeof(QueueState)) +
                MetalContext::buffer_size(media(capacity, features) * sizeof(std::uint32_t)) +
                MetalContext::buffer_size(straight(capacity, features) * sizeof(float)) +
@@ -269,6 +280,7 @@ private:
         grow(straight_, straight(capacity_, features_) * sizeof(float));
         grow(cones_, cones(capacity_, features_) * sizeof(RayCone));
         grow(aov_, aov_entries(capacity_, aov_wanted_) * sizeof(SurfaceAov));
+        if (const std::size_t paths = light_vertices(capacity_, features_)) grow(light_vertices_, paths * sizeof(LightVertex));
         if (const std::size_t paths = mirror_paths(capacity_, features_)) {
             grow(mirror_paths_, paths * sizeof(MirrorPath));
             grow(mirror_jobs_, paths * sizeof(MirrorJob));
@@ -326,7 +338,8 @@ private:
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
     void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
-        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high(), light_tree_.gpuAddress};
+        stage_ = {depth, depth & 1u, 0, scene_.pane_low(), scene_.pane_high(),
+                  light_tree_.gpuAddress, light_trails_.gpuAddress, light_vertices_.gpuAddress};
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         [e setBuffer:rays_[stage_.in_queue] offset:0 atIndex:kBufRaysIn];
         [e setBuffer:rays_[stage_.in_queue ^ 1u] offset:0 atIndex:kBufRaysOut];
@@ -376,7 +389,11 @@ private:
             [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
             [e useResources:written count:std::size(written) usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        if (features_ & kFeatureLightTree) [e useResource:light_tree_ usage:MTLResourceUsageRead];
+        if (features_ & kFeatureLightTree) {
+            const id<MTLResource> read[] = {light_tree_, light_trails_};
+            [e useResources:read count:std::size(read) usage:MTLResourceUsageRead];
+            [e useResource:light_vertices_ usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
         // Two counters each for the up to three queues that shade() fills; medium() has one, and a task for every thread.
         [e setThreadgroupMemoryLength:16 atIndex:0];
         [e setThreadgroupMemoryLength:kMediumGroupSize * sizeof(FogTask) atIndex:1];
@@ -462,6 +479,7 @@ private:
         stats.nan_count += w.nan_count;
         stats.inf_count += w.inf_count;
         stats.time_mismatch_count += w.time_mismatch_count;
+        stats.light_mismatch_count += w.light_mismatch_count;
 
         double ms[kStageCount] = {};
         batch.timer.collect(commands, ms);
@@ -483,7 +501,8 @@ private:
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
     id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
-    std::map<std::tuple<bool, std::uint32_t, bool, bool>, Pipelines> compiled_;  // by that, the features, aov and blue_noise
+    // By that, the features, aov, blue_noise and verify.
+    std::map<std::tuple<bool, std::uint32_t, bool, bool, bool>, Pipelines> compiled_;
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
@@ -491,7 +510,8 @@ private:
     id<MTLBuffer> mirror_paths_, mirror_jobs_;  // by path, nil until a scene needs them
     // Of the scene.
     id<MTLBuffer> mirror_nodes_, mirror_triangles_, mirror_instances_;
-    id<MTLBuffer> light_tree_;  // LightNode, nil until it is wanted
+    id<MTLBuffer> light_tree_, light_trails_;  // LightNode and u32, nil until they are wanted
+    id<MTLBuffer> light_vertices_;             // LightVertex of every path, likewise
     GpuMirrors mirrors_{};
     bool mirrors_built_ = false;
     Batch batches_[2];

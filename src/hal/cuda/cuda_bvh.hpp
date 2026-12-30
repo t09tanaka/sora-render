@@ -1,6 +1,7 @@
 // Host construction and stackless traversal shared by device code and the CPU-only tests.
 #pragma once
 
+#include "core/light_tree.hpp"
 #include "core/scene.hpp"
 #include "hal/cpu_ref/bvh.hpp"
 
@@ -130,6 +131,8 @@ struct World {
     const scene::DrawInstance* instances;
     const Material* materials;
     const LightItem* lights;
+    const LightNode* light_tree = nullptr;  // null unless lamps are chosen with it
+    const u32* light_trails = nullptr;      // by light, see light_tree_pdf()
 };
 
 SORA_HD bool overlaps(const Node& n, Vec3 origin, Vec3 direction, float limit) {

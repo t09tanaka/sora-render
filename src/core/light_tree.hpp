@@ -25,8 +25,8 @@ struct LightTree {
 };
 LightTree build_light_tree(const std::vector<LightBounds>& lights);
 
-// Is there anything to choose from, where a backend uses the tree: for lamps in fog?
-bool wants_light_tree(const SceneState& state, std::size_t lights);
+// Is there anything to choose from?
+inline bool wants_light_tree(std::size_t lights) { return lights > 1; }
 
 inline std::size_t light_tree_nodes(std::size_t lights) { return lights > 0 ? 2 * lights - 1 : 0; }
 

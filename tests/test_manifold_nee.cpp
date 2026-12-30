@@ -295,9 +295,10 @@ MaterialDesc coated() {
 
 std::vector<std::pair<const char*, Setup>> setups() {
     std::vector<std::pair<const char*, Setup>> all;
-    all.push_back({"metal, sun", {}});
+    // With fewer samples there are parts of the image where plain paths meet the sun in the ball too rarely to know it.
+    all.push_back({"metal, sun", {.plain_spp = 32768}});
     all.push_back({"metal, lamp", {.light = Light::kLamp, .lamp_size = 0.05f}});
-    all.push_back({"metal, sun, lamp, sky", {.light = Light::kBoth, .lamp_size = 0.05f, .sky = true}});
+    all.push_back({"metal, sun, lamp, sky", {.light = Light::kBoth, .lamp_size = 0.05f, .sky = true, .plain_spp = 16384}});
     all.push_back({"smooth glass, sun", {.ball = make_glass(1.5f, {40, 20, 10}), .sun_degrees = 3.5f, .plain_spp = 32768}});
     all.push_back({"smooth glass, lamp", {.ball = make_glass(1.5f, {4, 2, 1}), .light = Light::kLamp, .lamp_size = 0.05f}});
     all.push_back({"coat, sun, fog", {.ball = coated(), .fog = true}});

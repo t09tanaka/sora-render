@@ -66,7 +66,7 @@ struct Lobe {
 };
 Lobe integrate(const MaterialDesc& m, Vec3 wo, float eta) {
     Lobe r;
-    constexpr int kSteps = 700;
+    constexpr int kSteps = 1000;
     for (int a = 0; a < kSteps; ++a)
         for (int b = 0; b < kSteps; ++b) {
             const float z = 2 * (static_cast<float>(a) + 0.5f) / kSteps - 1, s = std::sqrt(1 - z * z);

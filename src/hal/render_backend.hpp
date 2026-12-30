@@ -50,9 +50,12 @@ struct RenderConfig {
     // Path tracing mode only: also look for small lamps and the sun in glossy surfaces. Without that, the few scattered
     // rays that find them there are very bright dots. The mean of the image is the same.
     bool manifold_nee = false;
-    // Path tracing mode only: choose lamps for the fog by where they are and which way they face, not by their power alone.
-    // The mean of the image is the same.
+    // Path tracing mode only: choose lamps by where they are and which way they face, not by their power alone. The mean of
+    // the image is the same, but for the cases in section 2.4 of docs/RENDERING_CONTRACT.md.
     bool light_tree = true;
+    // For tests of the path tracing mode, in RenderStats::light_mismatch_count: is the chance with which a light sample
+    // chooses its lamp the one that a scattered ray from there would reckon with?
+    bool verify = false;
     bool aov = false;  // path tracing mode only: also the images RenderOutput::albedo and ::normal
     std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
@@ -130,6 +133,7 @@ struct RenderStats {
     std::uint64_t inf_count = 0;
     // Shadow rays whose shutter time differs from time[path_id]. Must be zero.
     std::uint64_t time_mismatch_count = 0;
+    std::uint64_t light_mismatch_count = 0;  // see RenderConfig::verify; must be zero
     double mean_luminance = 0.0;  // linear, before tone mapping
     // Of the displayed image, see io::exposure_of(). Filled in by the caller, not by the backends.
     double clipped_white_pct = 0.0, crushed_black_pct = 0.0;

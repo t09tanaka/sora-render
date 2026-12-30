@@ -132,9 +132,9 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --manifold-nee <on|off>      pt mode: light samples by way of glossy surfaces, for small lamps and
                                the sun. Slower, but without the bright dots that caustics leave;
                                the mean stays the same. Default: off
-  --light-tree <on|off>        pt mode: choose lamps for the fog by where they are and which way they face,
-                               instead of by their power alone; the mean stays the same. Metal and CPU.
-                               Default: on
+  --light-tree <on|off>        pt mode: choose lamps by where they are and which way they face, instead of by
+                               their power alone; the mean stays the same, but for the cases in section 2.4 of
+                               docs/RENDERING_CONTRACT.md. Default: on
   --texture-filter <on|off>    pt mode: look textures up over what a ray stands for, default: on.
                                off is for unfiltered references with many samples
   --texture-filter-spp <n>     pt mode: blur textures as an image of n samples per pixel does, so that images of

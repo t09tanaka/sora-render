@@ -16,7 +16,17 @@ struct Paths {
     HitItem* hits;
     ShadowRayItem* shadows;
     u32* sizes;  // even rays, odd rays, shadows
+    LightVertex* vertices;  // the last surface that scattered the path, only with a light tree
+    bool verify;  // see RenderConfig
 };
+
+struct LightNodes {
+    World world;
+    __device__ LightNode node(u32 i) const { return world.light_tree[i]; }
+};
+__device__ float light_chance(World world, LightVertex v, u32 light) {
+    return light_tree_pdf(LightNodes{world}, light_query(v), world.light_trails[light]);
+}
 
 __device__ Sample2 random_pair(FrameParams f, WaveParams w, u32 id, u32 dimension) {
     return sample_2d_pixel(f.sampler, f.seed, wave_pixel(w, id), f.width, wave_sample(w, id), dimension);
@@ -51,25 +61,37 @@ __global__ void intersect(FrameData f, Paths p, const RayItem* rays, u32 depth) 
     p.hits[i] = closest(f.world, r.origin, r.direction, r.t_max, p.time[r.path_id]);
 }
 
-__device__ ShadowRayItem direct(FrameData f, WaveParams w, u32 id, u32 dimension, ShadingPoint x,
-                                Vec3 throughput, float t) {
+__device__ ShadowRayItem direct(FrameData f, WaveParams w, u32 id, u32 dimension, ShadingPoint x, LightVertex lit_at,
+                                Vec3 throughput, float t, bool verify) {
     const World world = f.world;
-    const auto u = random_pair(f.params, w, id, dimension);
-    u32 lo = 0, hi = f.params.light_count - 1;
-    while (lo < hi) {
-        const u32 mid = lo + (hi - lo) / 2;
-        if (u.x < world.lights[mid].cdf) hi = mid;
-        else lo = mid + 1;
+    auto u = random_pair(f.params, w, id, dimension);
+    u32 lo = 0;
+    float pick;
+    if (world.light_tree) {
+        const LightPick chosen = sample_light_tree(LightNodes{world}, light_query(lit_at), u.x);
+        lo = chosen.light;
+        pick = chosen.pdf;
+        u.x = chosen.u;
+        if (verify && pick != light_chance(world, lit_at, lo)) atomicAdd(&f.counts->light_mismatch, 1ull);
+    } else {
+        u32 hi = f.params.light_count - 1;
+        while (lo < hi) {
+            const u32 mid = lo + (hi - lo) / 2;
+            if (u.x < world.lights[mid].cdf) hi = mid;
+            else lo = mid + 1;
+        }
+        pick = world.lights[lo].pick_pdf;
+        u = reuse_after_pick(u, world.lights[lo].cdf, pick);
     }
     const auto l = world.lights[lo];
     const Triangle tri = triangle(world, l.instance, l.primitive, t);
-    const auto b = sample_triangle(reuse_after_pick(u, l.cdf, l.pick_pdf));
+    const auto b = sample_triangle(u);
     const float area = length(tri.normal());
     const Vec3 n = tri.normal() / area;
     const Vec3 delta = offset_origin(tri.at(b.x, b.y), n) - x.origin;
     const float distance = length(delta);
     const Vec3 wi = delta / distance, local = to_local(x.basis, wi);
-    const float pdf = area_to_solid_angle(l.pick_pdf * 2 / area, distance * distance, -dot(n, wi));
+    const float pdf = area_to_solid_angle(pick * 2 / area, distance * distance, -dot(n, wi));
     if (!(pdf > 0 && local.z > 0 && dot(x.normal, wi) > 0)) return {};
     const auto e = eval_brdf(x.material, x.brdf.wo, local);
     const Vec3 emission = world.materials[world.instances[l.instance].material].emission;
@@ -97,7 +119,8 @@ __global__ void shade(FrameData f, WaveParams w, Paths p, const RayItem* rays, R
     if (s.normals.front && in.first_light != kNoLight) {
         float weight = 1;
         if (depth) {
-            const float pick = f.world.lights[in.first_light + h.primitive].pick_pdf;
+            const u32 lamp = in.first_light + h.primitive;
+            const float pick = f.world.light_tree ? light_chance(f.world, p.vertices[id], lamp) : f.world.lights[lamp].pick_pdf;
             const float pdf = area_to_solid_angle(pick * 2 / s.double_area, h.distance * h.distance,
                                                   dot(s.normals.geometric, wo));
             weight = mis_power(p.pdf[id], pdf);
@@ -107,8 +130,9 @@ __global__ void shade(FrameData f, WaveParams w, Paths p, const RayItem* rays, R
     if (depth == frame.max_bounces) return;
     const u32 dim = kDimBounce + depth * kDimsPerBounce;
     const auto x = shading_point(s.position, s.normals.geometric, s.normals.shading, wo, m);
+    const LightVertex lit_at = light_vertex(s.position, s.normals.shading, wo, m, false);
     if (frame.light_count) {
-        const ShadowRayItem shadow = direct(f, w, id, dim + kDimLight, x, beta, t);
+        const ShadowRayItem shadow = direct(f, w, id, dim + kDimLight, x, lit_at, beta, t, p.verify);
         if (!is_black(shadow.radiance)) p.shadows[atomicAdd(p.sizes + 2, 1u)] = shadow;
     }
     const Sample2 lobe = random_pair(frame, w, id, dim + kDimLobeAndRoulette);
@@ -121,6 +145,7 @@ __global__ void shade(FrameData f, WaveParams w, Paths p, const RayItem* rays, R
     if (is_black(beta) || lobe.y >= survival) return;
     p.throughput[id] = beta / survival;
     p.pdf[id] = b.pdf;
+    if (f.world.light_tree) p.vertices[id] = lit_at;
     next[atomicAdd(p.sizes + (1 - (depth & 1)), 1u)] = {x.origin, 1e30f, wi, id};
 }
 
@@ -153,7 +178,8 @@ void trace_paths(FrameData f, const RenderConfig& config, Workspace& a, Timer& t
     const auto waves = plan_waves(config);
     const u32 n = waves.front().pixel_count * waves.front().sample_count;
     Paths p{a.throughput.reserve(n), a.radiance.reserve(n), a.time.reserve(n), a.pdf.reserve(n),
-            a.hits.reserve(n), a.shadows.reserve(n), a.sizes.reserve(3)};
+            a.hits.reserve(n), a.shadows.reserve(n), a.sizes.reserve(3),
+            f.world.light_tree ? a.vertices.reserve(n) : nullptr, config.verify};
     RayItem* rays[] = {a.rays[0].reserve(n), a.rays[1].reserve(n)};
     timer.start();
     stats.waves = static_cast<u32>(waves.size());
