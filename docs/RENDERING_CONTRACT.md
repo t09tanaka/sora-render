@@ -114,8 +114,9 @@ their normals, both for as long as the shutter is open, the widest angle at whic
 chance of each half of a node goes by an estimate of what it scatters towards the start of the segment: distance and cosine at
 the lamp integrated over the segment, and the phase function. It is never below 1/16, and goes by the share of light where
 the estimate is zero for both. So every lamp has a chance above zero, the density of a sample is the exact product of the chances on
-the way to it, and the mean of an image does not depend on the estimate or on the tree. All other light samples choose lamps
-by area times luminance.
+the way to it, and the mean of an image does not depend on the estimate or on the tree. That is as exact as the 24 bits of a
+random number: with hundreds of thousands of lamps, those with a chance below 2^-24 are met a little more or less often than
+their density says, by about 0.1% of all choices at 100,000. All other light samples choose lamps by area times luminance.
 
 ## 3. BRDF
 
