@@ -139,10 +139,14 @@ SORA_HD float light_importance(LightNode n, LightQuery q) {
     } else {
         near2 = dot(to, to);
         float over = rough_inverse_sqrt(f_max(near2, 1e-30f)), cosine = -dot(n.axis, to) * over;
-        even = 1.0f / f_max(near2, radius2);
         if (n.cos_edge > 0.0f && most_facing(cosine, n.cos_normals, radius2, near2) <= n.cos_edge) return 0.0f;
-        if (q.kind == kLightOnSurface) even *= f_max(most_facing(dot(q.direction, to) * over, 1.0f, radius2, near2), 0.0f);
+        // Half the angle under which the box is seen, as its sine.
+        float size = f_min(radius2 * rough_inverse_sqrt(radius2) * over, 1.0f);
+        even = rough_inverse(f_max(near2, radius2));
+        // Of the box, some part may be above the horizon where its middle is not.
+        if (q.kind == kLightOnSurface) even *= f_clamp(dot(q.direction, to) * over + size, 0.0f, 1.0f);
         facing = even * f_max(cosine, 0.0f);
+        return n.power * f_lerp(facing, 0.25f * even, f_max(0.5f - 0.5f * n.cos_normals, size));
     }
     float spread = f_max(0.5f - 0.5f * n.cos_normals, f_min(f_sqrt(radius2 / f_max(near2, radius2)), 1.0f));
     return n.power * f_lerp(facing, 0.25f * even, spread);
