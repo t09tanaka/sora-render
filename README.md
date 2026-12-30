@@ -89,7 +89,7 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--mode` | `pt` (default) or `fast`; the latter needs Metal or CUDA and is meant for 1 to 4 spp |
 | `--texture-filter` | `on` (default) or `off`: `pt` averages textures over what a sample stands for, less the more samples there are |
 | `--texture-filter-spp` | `--spp` by default: blur textures as an image of so many samples does. Set it to the same number to compare images of different `--spp`, which otherwise converge to slightly different ones |
-| `--light-tree` | `on` (default) or `off`: in fog, `pt` chooses lamps by where they are and which way they face, not by their power alone; Metal and CPU. The mean of the image is the same |
+| `--light-tree` | `on` (default) or `off`: `pt` chooses lamps by where they are and which way they face, not by their power alone. The mean of the image is the same |
 | `--manifold-nee` | `off` (default) or `on`: `pt` also aims at small lamps and the sun by way of glossy surfaces, see [below](#caustics); Metal and CPU |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |
@@ -548,8 +548,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design 
 - Transforms have two keys per shutter interval, and matrices are interpolated linearly. Animated files are rendered in
   parts instead, so that wheels stay round; `transform_close` in a scene file is not.
 - Skinned meshes blur as `--shutter-steps` still poses. The fast mode and CUDA have no motion blur of the camera.
-- Light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
-  of `multilight`; scenes with thousands will need a light tree.
+- In the fast mode, light candidates are drawn by power, not by distance. Resampling makes up for it with the 64 lights
+  of `multilight`; scenes with thousands will need the light tree of `pt`.
 - The fast mode has a filter and is therefore biased: brightness stays within about 1% of `pt` in the tests,
   noise and sub-pixel detail do not. It takes about 0.6 KB of GPU memory per pixel at 1 spp, which makes
   0.5 GiB at 1280 x 720 and 4.7 GiB at 4K (6.4 GiB at 2 spp), and it does not split large frames into tiles.

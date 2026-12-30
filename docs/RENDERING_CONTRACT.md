@@ -106,17 +106,32 @@ otherwise found only by scattered rays that happen to meet the mirror in the rig
 
 The mean of an image does not change. Without the option, or in scenes with no such mirror or light, no bit does.
 
-### 2.4 Lamps for the fog
+### 2.4 Which lamp a light sample takes
 
-Path tracing mode, Metal and CPU, unless `--light-tree off`. With more than one emissive triangle in a scene with fog, the lamps
-for a segment of a path (section 9) are chosen with a binary tree over all of them. A node knows a box around its lamps and a cone around
-their normals, both for as long as the shutter is open, the widest angle at which they shine, and their share of all light. The
-chance of each half of a node goes by an estimate of what it scatters towards the start of the segment: distance and cosine at
-the lamp integrated over the segment, and the phase function. It is never below 1/16, and goes by the share of light where
-the estimate is zero for both. So every lamp has a chance above zero, the density of a sample is the exact product of the chances on
-the way to it, and the mean of an image does not depend on the estimate or on the tree. That is as exact as the 24 bits of a
-random number: with hundreds of thousands of lamps, those with a chance below 2^-24 are met a little more or less often than
-their density says, by about 0.1% of all choices at 100,000. All other light samples choose lamps by area times luminance.
+Path tracing mode, unless `--light-tree off`. With more than one emissive triangle, lamps are chosen with a binary tree over all of
+them. A node knows a box around its lamps and a cone around their normals, both for as long as the shutter is open, the widest
+angle at which they shine, and their share of all light. The chance of each half of a node goes by an estimate of what it brings:
+
+- to a surface: by distance, cosine at the lamp, and cosine at the surface against its shading normal. Where light may come
+  from both sides (`thin` sheets with `subsurface`, rough glass) the last one is left out.
+- to a segment of a path in fog (section 9): what it scatters towards the start of the segment, that is distance and cosine at the
+  lamp integrated over the segment, and the phase function.
+
+That chance is never below 1/16, and goes by the share of light where the estimate is zero for both. So every lamp has a chance
+above zero, the density of a sample is the exact product of the chances on the way to it, and the mean of an image does not
+depend on the estimate or on the tree. That is as exact as the 24 bits of a random number: with hundreds of thousands of lamps,
+those with a chance below 2^-24 are met a little more or less often than their density says, by about 0.1% of all choices at
+100,000.
+
+A scattered ray that hits a lamp is weighed against the light sample of the surface that it left. The chance which that sample had to
+choose this lamp is computed again, by the same function of the same point and normal, which the path keeps until then, also on its way
+straight on through panes. Light samples by way of mirrors (2.3) choose lamps by area times luminance, as does everything with
+`--light-tree off`. All weights count each kind with its own chance.
+
+Rays leave a surface, and light samples end, 1e-4 (times the largest coordinate, if that is above one) in front of the triangle.
+So the two ways to find a lamp see distances that differ by that much. Where a lamp is only a few hundred times that away,
+the brightness of a pixel depends on the way that found it, by up to 6e-4 in `multilight` on the wall right behind its lamps. The
+tree changes which way counts how much, and with it the image there, by as much. Everywhere else, both agree.
 
 ## 3. BRDF
 

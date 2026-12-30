@@ -68,6 +68,36 @@ int main() {
         std::printf("blue noise against the CPU: relative L1 %.2e\n", difference / total);
         CHECK(a.size() == b.size() && difference < 0.01 * total);
     }
+    gpu->upload_snapshot(scene::make_builtin_scene("multilight").session.current());
+    {
+        // So are the lamps that the light tree chooses, on both sides of the weights.
+        auto cpu = hal::make_cpu_backend();
+        cpu->upload_snapshot(scene::make_builtin_scene("multilight").session.current());
+        hal::RenderConfig pt = c;
+        pt.max_bounces = 4;
+        pt.verify = true;
+        hal::RenderOutput reference;
+        cpu->render(pt, reference);
+        const test::Image b = test::to_image(reference);
+        const auto apart = [&] {
+            gpu->render(pt, out);
+            check_frame(out, pt);
+            CHECK(out.stats.light_mismatch_count == 0);
+            const test::Image a = test::to_image(out);
+            double difference = 0, total = 0;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                difference += std::abs(a[i] - b[i]);
+                total += b[i];
+            }
+            return difference / total;
+        };
+        const double with = apart();
+        pt.light_tree = false;
+        const double without = apart();
+        std::printf("light tree against the CPU: relative L1 %.2e, without it %.2e\n", with, without);
+        CHECK(with < 0.01 && without > 0.02);
+    }
+    gpu->upload_snapshot(cornell);
     c.mode = hal::RenderMode::kFast;
     c.spp = 1;
     c.hidden = true;

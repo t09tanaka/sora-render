@@ -27,8 +27,8 @@ struct MirrorReceiver {
 };
 
 // What a solution brings to a path with a throughput of one if nothing is in the way.
-static Vec3 mirrored_light(World world, LightNodes tree, constant GpuMirrors& mirrors, constant SkyLights& sky, constant Fog& fog,
-                           thread const MirrorReceiver& receiver, device const MirrorTriangle& triangle, MirrorSolution x,
+static Vec3 mirrored_light(World world, LightNodes tree, constant GpuMirrors& mirrors, constant SkyLights& sky,
+                           constant Fog& fog, thread const MirrorReceiver& receiver, device const MirrorTriangle& triangle, MirrorSolution x,
                            MirrorQuery query, thread const LightPoint& light, float share) {
     const CurvedTriangle c = triangle.shape;
     const float width = triangle.width;
@@ -174,7 +174,8 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
         if (!x.found) continue;
         device const MirrorTriangle& at = mirrors.triangles[solved];
         const Vec3 v =
-            Vec3(job.throughput) * mirrored_light(world, light_nodes(stage), mirrors, sky, fog, receiver, at, x, query, light, share);
+            Vec3(job.throughput) *
+            mirrored_light(world, light_nodes(stage), mirrors, sky, fog, receiver, at, x, query, light, share);
         const float weight = luminance(v);
         if (!(weight > 0.0f) || is_inf_bits(weight)) continue;
         s = select(s, weight);
