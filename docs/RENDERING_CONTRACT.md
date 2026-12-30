@@ -119,7 +119,7 @@ angle at which they shine, and their share of all light. The chance of each half
   lamp integrated over the segment, and the phase function.
 
 Below a node that is seen under a small angle (a radius of less than 0.2 of the distance, and less than that for narrow highlights),
-all but the way that lamps face is taken from that node.
+all but the way that lamps face is taken from that node, unless there are only spots in it.
 
 That chance is never below 1/16, and goes by the share of light where the estimate is zero for both. So every lamp has a chance
 above zero, the density of a sample is the exact product of the chances on the way to it, and the mean of an image does not

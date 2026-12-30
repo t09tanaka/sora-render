@@ -229,7 +229,9 @@ SORA_CONSTANT float kFarLight = 0.2f;
 SORA_HD bool is_far_light(LightNode n, LightQuery q, LightView v) {
     float limit = kFarLight;
     if (q.kind == kLightOnSurface && q.gloss > 0.0f) limit *= f_min(4.0f * rough_sqrt(q.width2), 1.0f);
-    return v.size < limit && !(n.cos_edge > 0.0f);  // spots are asked one by one whether they shine this way at all
+    // Nodes that hold nothing but spots are asked one by one whether any of those shines this way at all. Below one with
+    // other lamps as well, spots count by the way that they face, like the rest.
+    return v.size < limit && !(n.cos_edge > 0.0f);
 }
 
 // Chance of the first of two nodes side by side that bring this much light. Both sampling and its density go by this and

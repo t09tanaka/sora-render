@@ -295,7 +295,7 @@ MaterialDesc coated() {
 
 std::vector<std::pair<const char*, Setup>> setups() {
     std::vector<std::pair<const char*, Setup>> all;
-    // With fewer samples there are parts of the image where plain paths meet the sun in the ball too rarely to know it.
+    // With fewer samples there are parts of the image where plain paths meet the light in the mirror too rarely to know it.
     all.push_back({"metal, sun", {.plain_spp = 32768}});
     all.push_back({"metal, lamp", {.light = Light::kLamp, .lamp_size = 0.05f}});
     all.push_back({"metal, sun, lamp, sky", {.light = Light::kBoth, .lamp_size = 0.05f, .sky = true, .plain_spp = 16384}});
@@ -305,7 +305,7 @@ std::vector<std::pair<const char*, Setup>> setups() {
     all.push_back({"metal, sun, a pane, glossy floor", {.pane = true, .ground = make_material(vec3(0.6f), 0.35f)}});
     all.push_back({"a coated box without normals, sun, lamp", {.ball = coated(), .light = Light::kBoth, .lamp_size = 0.05f, .box = true}});
     all.push_back({"dish, sun", {.dish = true}});
-    all.push_back({"dish, lamp", {.light = Light::kLamp, .lamp_size = 0.05f, .dish = true}});
+    all.push_back({"dish, lamp", {.light = Light::kLamp, .lamp_size = 0.05f, .plain_spp = 32768, .dish = true}});
     return all;
 }
 
