@@ -564,6 +564,11 @@ class Images(unittest.TestCase):
                               (("--mode", "fast", "--texture-filter-spp", "16"), "--mode pt"),
                               (("--texture-filter", "off", "--texture-filter-spp", "16"), "--texture-filter off"),
                               (("--texture-filter-spp", "0"), "at least 1"),
+                              (("--mode", "fast", "--adaptive", "on"), "--mode pt"),
+                              (("--adaptive", "on", "--sampler", "blue-noise"), "blue-noise"),
+                              (("--adaptive", "on", "--adaptive-min-spp", "1"), "at least 2"),
+                              (("--adaptive-threshold", "0.05"), "need --adaptive on"),
+                              (("--adaptive", "on", "--adaptive-threshold", "-1"), "--adaptive-threshold"),
                               (("--mode", "fast", "--sampler", "blue-noise"), "--mode pt"),
                               (("--sampler", "halton"), "expects pcg, sobol or blue-noise"),
                               (("--denoise", "on"), "--mode fast"),
@@ -571,6 +576,18 @@ class Images(unittest.TestCase):
             run = self.run_cli(*args)
             self.assertEqual(run.returncode, 2, args)
             self.assertIn(message, run.stderr, args)
+
+    def test_adaptive_sampling(self):
+        report = self.dir / "adaptive.json"
+        for args, least, most in (((), 16, 16), (("--adaptive", "on", "--adaptive-threshold", "0"), 16, 16),
+                                  (("--adaptive", "on", "--adaptive-threshold", "0.03"), 4.1, 15.9),
+                                  (("--adaptive", "on", "--adaptive-min-spp", "6", "--adaptive-threshold", "9"), 6, 6)):
+            run = self.run_cli("--spp", "16", *args, "--diagnostics-json", str(report))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            stats = json.loads(report.read_text())
+            self.assertEqual(stats["spp"], 16)
+            self.assertTrue(least <= stats["mean_spp"] <= most, (args, stats["mean_spp"]))
+            self.assertEqual("adaptive_threshold" in stats, bool(args))
 
     def test_samplers(self):
         images = {}
