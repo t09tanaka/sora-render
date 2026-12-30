@@ -323,6 +323,8 @@ Snapshot lit_surfaces(Surfaces kind) {
         pane.thin = 1u;
         s.add(make_box(), pane, still(translation({-0.6f, 0.6f, 1.75f}) * scaling({0.7f, 0.6f, 0.02f})));
         s.add(make_box(), pane, still(translation({2.0f, 0.9f, 0.6f}) * scaling({0.02f, 0.8f, 0.8f})));
+        // Right below the largest lamp, which from there is all that there is to see, unlike from the floor.
+        s.add(make_box(), pane, still(translation({-2.5f, 2.9f, -1}) * scaling({1.5f, 0.02f, 1.5f})));
     }
     if (kind == kSpotlit) {
         SpotDesc narrow;
@@ -440,7 +442,7 @@ void test_parity(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
             total += luminance(b.linear[i]);
         }
         std::printf("  %-24s relative L1 %.2e\n", kSurfaceNames[k], difference / total);
-        CHECK(difference < 0.01 * total);
+        CHECK(difference < 2e-4 * total);  // a pane that forgot the surface before it would make 7e-4
     }
 }
 #endif
