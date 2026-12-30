@@ -173,7 +173,7 @@ everywhere, whole frames:
 | shot | samples per pixel | speed, M6 | PSNR | worst tile |
 |---|---|---|---|---|
 | street at night, lamps in fog | 6.1 | 1.69x | 37.8 to 37.4 dB | -0.7 dB |
-| town by day | 11.1 | 1.30x | 39.0 to 38.7 dB | 0.0 dB |
+| town by day | 11.1 | 1.31x | 39.0 to 38.7 dB | 0.0 dB |
 | portrait under a roof by day | 12.2 | 1.18x | 38.7 to 38.6 dB | -0.1 dB |
 
 What does not depend on the samples, the denoiser above all, takes about 0.2 s of every frame here.
