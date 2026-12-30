@@ -458,7 +458,8 @@ fireflies move the plain value threefold from seed to seed, so it only has to st
 baseline's. Fireflies that add light raise the mean, which the gates of exposure and bias see; a change
 that only makes the noise more uneven, in less than 0.1% of the pixels, can pass. Speed is measured in renders of their own with
 `--profile off`. With `--baseline-cli` the two builds take turns (`--rounds`, default 3), without it
-the candidate is compared with the time that was locked. It decides the exit code only with
+the candidate is compared with the time that was locked. Either way the other side renders at the samples of
+the lock, so a candidate with fewer samples is faster by what they save too. It decides the exit code only with
 `--min-speedup`. Decide on speed with `--baseline-cli`: the time that was locked moves with whatever
 else runs on the machine (the same build measured 1.0x to 1.3x against it). On a busy machine that is exit 2 unless `--allow-contended`. Exit codes are as above.
 `--scene-file` gates a scene of your own; the files that it refers to are not checked for changes.
@@ -467,7 +468,8 @@ A shot of your own usually needs more than the scene file. These are given while
 the lock, so that every later run uses them: `--shot-args` (optics and motion only, such as
 `--shutter-angle`, `--f-stop`, `--focus-distance`, `--sensor`, `--fps`), `--first-frame` (a part of a longer
 sequence) and `--denoise oidn` (every render but the golden; needs a build with `SORA_ENABLE_OIDN`).
-`--golden-cli` renders the golden with another build than the one that locks the baseline.
+`--golden-cli` renders the golden with another build than the one that locks the baseline. `--lock --force`
+keeps those that are not given again.
 
 ```bash
 python3 scripts/bench_pt_gate.py --scene-file shot/scene.json --cli old/sora-cli --golden-cli build/sora-cli \
@@ -481,7 +483,8 @@ The candidate then also has to keep `temporal_flicker` within 1.15 times and `wo
 1 dB of it. The verdicts against the lock and against the current build are reported apart
 (`PASS_vs_locked`, `PASS_vs_current`), and `QUALITY_PASS` needs both. A lock of a scene file is named after
 its directory and file plus a part that tells paths apart (`--name` chooses another), so shots that are all
-called `scene.json` do not overwrite each other.
+called `scene.json` do not overwrite each other. `--min-speedup` is judged against the lock or
+`--baseline-cli`, not against `--current-cli`.
 
 ## Design
 

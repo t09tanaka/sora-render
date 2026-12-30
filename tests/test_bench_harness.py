@@ -1022,7 +1022,7 @@ class PtGate(unittest.TestCase):
 
     def test_the_verdicts_against_the_lock_and_against_the_current_build_are_apart(self):
         # The current build is far cleaner than the one that locked: the candidate is as good as the lock only.
-        self.stub(self.dir, "now", self.golden)
+        self.stub(self.dir, "now", self.golden, frame_ms=[900.0] + [300.0] * 7)
         code, output = self.gate("--current-cli", str(self.dir / "now" / "sora-cli"))
         self.assertEqual(code, 1, output)
         record = self.record()
@@ -1030,6 +1030,8 @@ class PtGate(unittest.TestCase):
         self.assertFalse(record["PASS_vs_current"] or record["QUALITY_PASS"])
         self.assertEqual(self.failed(), {"current_temporal_flicker", "current_worst_tile_psnr_db"})
         self.assertIsNone(record["current"]["speedup"])
+        self.assertEqual(record["current"]["raw_speedup_unverified"], 3.0)  # 300 ms against 100 ms
+        self.assertNotEqual(record["sha256"]["current"], "")
         self.assertIn("PASS_vs_current = false", output)
 
     def test_the_limits_against_the_current_build(self):
@@ -1057,7 +1059,7 @@ class PtGate(unittest.TestCase):
         common = ["--name", "shot", "--lock", *self.SIZE]
         code, output = self.main(self.dir, "--scene-file", first, *common, self.SHOT)
         self.assertEqual(code, 0, output)
-        for args, message in ((["--scene-file", second], "scene file differs"),
+        for args, message in ((["--scene-file", second], "lock of another scene"),
                               (["--scene-file", first, "--shot-args=--f-stop 4"], "--shot-args differs"),
                               (["--scene-file", first, "--first-frame", "1"], "--first-frame differs"),
                               (["--scene-file", first, "--denoise", "oidn"], "--denoise differs")):
@@ -1067,6 +1069,41 @@ class PtGate(unittest.TestCase):
         code, output = self.main(self.dir, "--scene-file", first, *common)  # nothing given: what was locked
         self.assertEqual(code, 0, output)
         self.assertIn("already locked", output)
+
+    def test_locking_again_keeps_the_shot_that_is_not_given_again(self):
+        scene = self.scene_file("shot.json")
+        common = ["--scene-file", scene, "--name", "shot", *self.SIZE]
+        code, output = self.main(self.dir, *common, "--lock", self.SHOT, "--first-frame", "4", "--denoise", "oidn")
+        self.assertEqual(code, 0, output)
+        self.scene_file("shot.json", text='{"changed": true}')
+        self.calls("new")
+        code, output = self.main(self.dir, *common, "--lock", "--force")
+        self.assertEqual(code, 0, output)
+        baseline = self.calls("new")[1]
+        self.assertEqual((baseline["--f-stop"], baseline["--frame-range"], baseline["--denoise"]), ("2.8", "4:8", "oidn"))
+        code, output = self.main(self.dir, *common, "--lock", "--force", "--shot-args=", "--first-frame", "0",
+                                 "--denoise", "none")
+        self.assertEqual(code, 0, output)
+        for call in self.calls("new"):
+            self.assertFalse({"--f-stop", "--frame-range", "--denoise"} & set(call))
+
+    def test_a_lock_is_not_replaced_by_that_of_another_scene(self):
+        first, second = self.scene_file("one.json"), self.scene_file("two.json")
+        code, output = self.main(self.dir, "--scene-file", first, "--name", "shot", "--lock", *self.SIZE)
+        self.assertEqual(code, 0, output)
+        for args in (["--scene-file", second, "--lock"], ["--scene-file", second, "--lock", "--force"],
+                     ["--scene-file", second, "--label", "run"], ["--scene", "cornell", "--lock", "--force"]):
+            code, output = self.main(self.dir, *args, "--name", "shot", *self.SIZE)
+            self.assertEqual(code, 2, f"{args}: {output}")
+            self.assertIn("lock of another scene", output)
+        code, output = self.main(self.dir, "--scene", "multilight", "--name", "cinema_rain", "--label", "run")
+        self.assertIn("lock of another scene", output)
+
+    def test_conditions_cannot_be_changed_for_the_candidate_alone(self):
+        for option in ("--denoise oidn", "--fps 30", "--f-stop 2", "--shutter-angle=90"):
+            code, output = self.gate(f"--cli-args={option}")
+            self.assertEqual(code, 2, f"{option}: {output}")
+            self.assertIn("must not contain", output)
 
     def test_fewer_samples_of_a_scene_file_keep_the_texture_filter(self):
         scene = self.scene_file("shot", "scene.json")

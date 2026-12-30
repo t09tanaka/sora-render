@@ -16,7 +16,9 @@ build at the samples of the lock:
 The golden is a render at many samples with seeds that no run under test uses. The baseline is the build that
 locked it, at the samples under test; a candidate has to be about as close to the golden as that one.
 Speed is measured in separate renders that write no images, with --profile off; --baseline-cli makes the two
-builds take turns, without it the candidate is compared with the time that was locked. Speed decides the exit
+builds take turns, without it the candidate is compared with the time that was locked. Either way the other
+side renders at the samples of the lock, so with fewer samples the speedup includes what they save, and
+--min-speedup is judged against this one, not against --current-cli. Speed decides the exit
 code only with --min-speedup.
 
 A run with fewer samples than the baseline gets --texture-filter-spp with those of the baseline: textures are blurred
@@ -26,6 +28,7 @@ Options of --cli-args that begin with --texture-filter win over that: a build th
 
 --shot-args (optics and motion of the shot), --first-frame and --denoise are given while locking and kept
 with the lock: the golden, the baseline and every run use the first two, all but the golden use --denoise.
+--lock --force keeps those that are not given again (--shot-args='' and --first-frame 0 clear them).
 --current-cli renders a second reference at the baseline's samples, against the same golden; the candidate
 must then also not flicker more than 1.15 times as much as that one, nor have a worse worst tile by more than
 1 dB. The report gives the two verdicts apart.
@@ -65,6 +68,8 @@ SHOT_OPTIONS = {"--shutter-angle", "--shutter-steps", "--aperture", "--f-stop", 
                 "--sensor", "--focal-length", "--anamorphic", "--catseye", "--distortion", "--distortion-k2",
                 "--breathing", "--handheld", "--fps"}
 DENOISERS = ("none", "oidn")
+# Conditions that have to be the same for all that is compared: not for --cli-args.
+RESERVED_OPTIONS |= SHOT_OPTIONS | {"--denoise"}
 # Against the current build at the baseline's samples.
 CURRENT_FLICKER_FACTOR = 1.15
 CURRENT_TILE_DROP_DB = 1.0
@@ -144,6 +149,8 @@ class Gate:
         self.dir = Path(args.bench_dir).resolve() / "pt_gate" / name
         self.scene = ["--scene", args.scene] if args.scene_file is None else \
             ["--scene-file", Path(args.scene_file).resolve()]
+        # What the lock is of, apart from what is in it.
+        self.identity = str(self.scene[1])
 
     @staticmethod
     def binary(path):
@@ -208,8 +215,12 @@ class Gate:
             print(f"{self.dir} is already locked (--force locks it again)")
             return
         spp = args.spp or LOCK_SPP
-        self.shot_args, self.first_frame = args.shot_args or [], args.first_frame or 0
-        denoise = args.denoise or "none"
+        kept = self.kept_of_the_lock()
+        self.shot_args = kept.get("shot_args", []) if args.shot_args is None else args.shot_args
+        self.first_frame = kept.get("first_frame", 0) if args.first_frame is None else args.first_frame
+        denoise = kept.get("denoise", "none") if args.denoise is None else args.denoise
+        print(f"shot: {shlex.join(self.shot_args) or '(no options)'}, first frame {self.first_frame}, "
+              f"denoise {denoise}", flush=True)
         golden_cli = self.cli if args.golden_cli is None else self.binary(args.golden_cli)
         filtering = [] if denoise == "none" else ["--denoise", denoise]
         size, frames = (args.width, args.height), args.frames
@@ -231,7 +242,7 @@ class Gate:
             bench.write_json(stage / "golden" / "manifest.json", {
                 "schema": SCHEMA, "width": args.width, "height": args.height, "frames": frames,
                 "spp": args.golden_spp, "seed": bench.GOLDEN_SEED, "scene_sha256": self.scene_hash(), "exposure_ev": exposure,
-                "shot_args": self.shot_args, "first_frame": self.first_frame,
+                "scene": self.identity, "shot_args": self.shot_args, "first_frame": self.first_frame,
                 "git": bench.git_revision(), "sora_cli_sha256": bench.sha256(golden_cli),
                 "files": {p.name: bench.sha256(p) for p in sorted((stage / "golden").glob("*.bin"))}})
             manifest = bench.read_json(stage / "golden" / "manifest.json")
@@ -244,6 +255,21 @@ class Gate:
             bench.publish([(stage / "golden", golden), (stage / "baseline.json", self.dir / "baseline.json")])
         print(f"locked: {self.dir}")
 
+    def kept_of_the_lock(self):
+        """The shot of the lock that --force is about to replace, so that what is not given again stays. A lock of
+        another scene under the same --name is not replaced."""
+        golden, path = self.dir / "golden" / "manifest.json", self.dir / "baseline.json"
+        if not golden.is_file() or not path.is_file():
+            return {}
+        manifest, baseline = bench.read_json(golden), bench.read_json(path)
+        self.refuse_another_scene(manifest)
+        return {**manifest, "denoise": baseline.get("denoise", "none")}
+
+    def refuse_another_scene(self, manifest):
+        if manifest.get("scene", self.identity) != self.identity:
+            raise bench.BenchError(f"{self.dir.name} is the lock of another scene, {manifest['scene']}: "
+                                   "choose another --name")
+
     def load(self):
         golden, path = self.dir / "golden", self.dir / "baseline.json"
         if not (golden / "manifest.json").is_file() or not path.is_file():
@@ -251,6 +277,7 @@ class Gate:
         manifest, baseline = bench.read_json(golden / "manifest.json"), bench.read_json(path)
         if (manifest["schema"], baseline["schema"]) != (SCHEMA, SCHEMA):
             raise bench.BenchError("locked by another version of the harness: --lock --force")
+        self.refuse_another_scene(manifest)
         if manifest["scene_sha256"] != self.scene_hash():
             raise bench.BenchError("the scene file differs from the golden's: --lock --force")
         # Kept with the lock; a lock from before they existed has none of them.
@@ -293,8 +320,7 @@ class Gate:
         cli_args = list(args.cli_args)
         if spp != baseline["spp"] and not any(a.startswith("--texture-filter") for a in cli_args):
             cli_args += ["--texture-filter-spp", str(baseline["spp"])]
-        if not any(a.split("=")[0] == "--denoise" for a in cli_args):
-            cli_args += filtering
+        cli_args += filtering
         builds = {"candidate": (self.cli, cli_args, spp)}
         if args.baseline_cli:  # at the baseline's samples, as the locked time is
             builds["baseline"] = (self.binary(args.baseline_cli), [*filtering, *args.baseline_cli_args], baseline["spp"])
@@ -316,8 +342,9 @@ class Gate:
                 images, counters, _, exit_code_current = self.render(
                     builds["current"][0], stage / "current", size, frames, baseline["spp"], args.seed, filtering)
                 current = {**score(images, reference, exposure), **counters}
-                if exit_code_current or any(counters.values()):
-                    raise bench.BenchError(f"--current-cli has invalid samples: {counters}")
+                invalid = {**counters, **{k: current[k] for k in ("image_nan_count", "image_inf_count")}}
+                if exit_code_current or any(invalid.values()):
+                    raise bench.BenchError(f"--current-cli has invalid samples: {invalid}")
                 current_gates = current_gates_of(metrics, current)
             passed_locked = all(g[0] for g in gates.values())
             if current is not None:
@@ -356,6 +383,8 @@ class Gate:
                 "current": versus_current,
                 "steady_ms_per_frame": steady, "compared_with_ms": against,
                 "compared_with": "--baseline-cli, in turns" if args.baseline_cli else "locked baseline",
+                "compared_with_spp": baseline["spp"],
+                "sha256": {name: bench.sha256(cli) for name, (cli, _, _) in builds.items()},
                 "round_ms": times,
                 "speedup": speedup if passed and timing_valid else None,
                 "raw_speedup_unverified": None if passed and timing_valid else speedup,
@@ -387,7 +416,7 @@ def report(record, baseline, gates):
         print(f"{key:22}{baseline[key]:16.{digits}f}{record[key]:16.{digits}f}"
               + (f"{current[key]:16.{digits}f}" if current else ""))
     print(f"{'ms per frame':22}{record['compared_with_ms']:16.1f}{record['steady_ms_per_frame']:16.1f}"
-          f"  ({record['compared_with']})")
+          f"  ({record['compared_with']}, {record['compared_with_spp']} spp)")
     if record["speedup"] is not None:
         print(f"\nspeedup = {record['speedup']:.2f}x")
     else:
