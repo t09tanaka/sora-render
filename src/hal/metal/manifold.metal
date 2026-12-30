@@ -59,7 +59,7 @@ static Vec3 mirrored_light(World world, LightNodes tree, constant GpuMirrors& mi
     const float odds = mirrors.lights.ratio * light_pdf * density / first.pdf;
     // The light sample that the mirror takes itself has its own chance to choose the lamp.
     if (kLightTree && width > 0.0f && !query.far) {
-        const LightVertex lit_at = light_vertex(point, n, kWholeSurface && crosses(m));
+        const LightVertex lit_at = light_vertex(point, n, -way, m, kWholeSurface && crosses(m));
         light_pdf *= light_tree_pdf(tree, light_query(lit_at), tree.trails[light.index]) / light.item.pick_pdf;
     }
     ScatterEval second;

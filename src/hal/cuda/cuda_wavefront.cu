@@ -130,7 +130,7 @@ __global__ void shade(FrameData f, WaveParams w, Paths p, const RayItem* rays, R
     if (depth == frame.max_bounces) return;
     const u32 dim = kDimBounce + depth * kDimsPerBounce;
     const auto x = shading_point(s.position, s.normals.geometric, s.normals.shading, wo, m);
-    const LightVertex lit_at = light_vertex(s.position, s.normals.shading, false);
+    const LightVertex lit_at = light_vertex(s.position, s.normals.shading, wo, m, false);
     if (frame.light_count) {
         const ShadowRayItem shadow = direct(f, w, id, dim + kDimLight, x, lit_at, beta, t, p.verify);
         if (!is_black(shadow.radiance)) p.shadows[atomicAdd(p.sizes + 2, 1u)] = shadow;

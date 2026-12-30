@@ -65,8 +65,8 @@ UploadStats Geometry::upload(const scene::Snapshot& snapshot) {
 void Geometry::sync_light_tree() {
     if (light_tree.get()) return;
     const auto tree = scene::build_light_tree(scene::light_bounds(*state, scene::build_draw_list(*state)));
-    light_tree.upload(tree.nodes);
     light_trails.upload(tree.trails);
+    light_tree.upload(tree.nodes);  // last, as it tells that both are there
 }
 
 std::size_t Geometry::bytes() const {

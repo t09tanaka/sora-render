@@ -92,6 +92,9 @@ std::vector<LightQuery> queries(Random& r) {
         const Vec3 at = direction(r) * uniform(r, 0, 12);
         list.push_back(light_at_point(at));
         list.push_back(light_on_surface(at, direction(r)));
+        const Vec3 normal = direction(r), view = direction(r);
+        list.push_back(light_query(light_vertex(at, dot(normal, view) < 0.0f ? -normal : normal, view,
+                                                make_material(vec3(0.5f), uniform(r), uniform(r)), false)));
         list.push_back(light_along_segment(at, direction(r), i == 0 ? 1e30f : uniform(r, 0, 20), uniform(r, -0.9f, 0.9f)));
     }
     list.push_back(light_at_point({1, 2, 3}));  // where all lamps of kOnePlace are
@@ -188,6 +191,15 @@ void test_importance() {
         CHECK(first(lamp({0, 1, 0}, 0.01f, down, 0.5, 0, 0.9f), lamp({3, 1, 0}, 0.01f, down, 0.5, 0, 0.9f), q) > 0.9f);  // in a cone
     }
     CHECK(first(lamp({0, 1, 0}, 0.01f, down, 0.5), lamp({0, -1, 0}, 0.01f, up, 0.5), light_on_surface(vec3(0.0f), up)) > 0.9f);
+    // A polished surface shows the lamp that it mirrors, though another one is much closer.
+    const Vec3 view = normalize(vec3(-1, 0.5f, 0));
+    const auto seen = [&](float roughness) {
+        return light_query(light_vertex(vec3(0.0f), up, view, make_material(vec3(0.1f), roughness), false));
+    };
+    const LightBounds ahead = lamp({4, 2, 0}, 0.1f, {-1, 0, 0}, 0.5), close = lamp({0, 1, 0}, 0.1f, down, 0.5);
+    CHECK(first(ahead, close, seen(0.1f)) > 0.8f);
+    CHECK(first(ahead, close, seen(1.0f)) < 0.3f);
+    CHECK(light_query(light_vertex(vec3(0.0f), up, view, make_material(vec3(0.1f)), true)).kind == kLightAtPoint);
     // Fog that scatters forward shows the lamp ahead, not the one behind.
     CHECK(first(lamp({5, 1, 0}, 0.01f, {-1, 0, 0}, 0.5), lamp({-5, 1, 0}, 0.01f, {1, 0, 0}, 0.5),
                 light_along_segment({-1, 0, 0}, {1, 0, 0}, 2.0f, 0.7f)) > 0.8f);

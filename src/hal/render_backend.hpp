@@ -132,8 +132,8 @@ struct RenderStats {
     std::uint64_t nan_count = 0;
     std::uint64_t inf_count = 0;
     // Shadow rays whose shutter time differs from time[path_id]. Must be zero.
-    std::uint64_t light_mismatch_count = 0;  // see RenderConfig::verify
     std::uint64_t time_mismatch_count = 0;
+    std::uint64_t light_mismatch_count = 0;  // see RenderConfig::verify; must be zero
     double mean_luminance = 0.0;  // linear, before tone mapping
     // Of the displayed image, see io::exposure_of(). Filled in by the caller, not by the backends.
     double clipped_white_pct = 0.0, crushed_black_pct = 0.0;

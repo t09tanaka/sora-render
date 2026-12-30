@@ -742,7 +742,7 @@ private:
                                material.roughness, material.metallic, material.clearcoat_roughness, in.material, path});
 
         const bool two_sided = whole_surface && crosses(material);
-        const LightVertex lit_at = light_vertex(position, normals.shading, two_sided);
+        const LightVertex lit_at = light_vertex(position, normals.shading, wo, material, two_sided);
         if (frame_.light_count > 0 || sky_lit) {
             const Sample2 u = random(w, path, dim + kDimLight);
             LightChoice choice{kFromLamps, 1.0f, u};
@@ -1018,7 +1018,7 @@ private:
         const float odds = mirrors_.lights.ratio * light_pdf * density / first.pdf;
         // The light sample that the mirror takes itself has its own chance to choose the lamp.
         if (has(kFeatureLightTree) && !query.far) {
-            const LightVertex lit_at = light_vertex(point, n, has(kFeatureLayers | kFeatureRoughGlass) && crosses(m));
+            const LightVertex lit_at = light_vertex(point, n, -way, m, has(kFeatureLayers | kFeatureRoughGlass) && crosses(m));
             light_pdf *= light_chance(light_query(lit_at), light.index) / light.item.pick_pdf;
         }
         ScatterEval second;

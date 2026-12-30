@@ -751,7 +751,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     }
 
     const bool two_sided = kWholeSurface && crosses(material);
-    const LightVertex lit_at = light_vertex(position, normals.shading, two_sided);
+    const LightVertex lit_at = light_vertex(position, normals.shading, wo, material, two_sided);
 
     // Next event estimation: the light, like everything else, is evaluated at this path's time.
     if (kSkyLit || frame.light_count > 0) {

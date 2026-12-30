@@ -237,8 +237,8 @@ private:
         const scene::SceneState& state = *scene_.state();
         const scene::DrawList list = scene::build_draw_list(state);
         const scene::LightTree tree = scene::build_light_tree(scene::light_bounds(state, list));
-        light_tree_ = context_.shared_buffer(tree.nodes);
         light_trails_ = context_.shared_buffer(tree.trails);
+        light_tree_ = context_.shared_buffer(tree.nodes);  // last, as it tells that both are there
     }
 
     static std::size_t aov_entries(std::size_t count, bool aov) { return aov ? count : 1; }
