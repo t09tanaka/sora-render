@@ -87,6 +87,7 @@ SORA_HD float rough_inverse_sqrt(float x) { return metal::fast::rsqrt(x); }
 SORA_HD float rough_inverse(float x) { return 1.0f / x; }
 SORA_HD float rough_inverse_sqrt(float x) { return 1.0f / f_sqrt(x); }
 #endif
+SORA_HD float rough_sqrt(float x) { return x > 0.0f ? x * rough_inverse_sqrt(x) : 0.0f; }
 SORA_HD float f_sin(float x) { return SORA_MATH(sin)(x); }
 SORA_HD float f_cos(float x) { return SORA_MATH(cos)(x); }
 SORA_HD float f_log(float x) { return SORA_MATH(log)(x); }

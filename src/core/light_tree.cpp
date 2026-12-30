@@ -186,8 +186,12 @@ private:
 
     void write(std::uint32_t node, const Cluster& c, std::uint32_t child) {
         LightNode& n = tree_.nodes[node];
-        n.low = narrow(c.low);
-        n.high = narrow(c.high);
+        const D3 middle = (c.low + c.high) * 0.5;
+        n.middle = narrow(middle);
+        // Around the box from where rounding puts the middle.
+        const D3 off = wide(n.middle), corner = {std::max(c.high.x - off.x, off.x - c.low.x), std::max(c.high.y - off.y, off.y - c.low.y),
+                                                 std::max(c.high.z - off.z, off.z - c.low.z)};
+        n.radius = std::max(static_cast<float>(length(corner) * (1.0 + 1e-7)), 1e-6f);
         n.axis = narrow(c.normals.axis);
         n.power = static_cast<float>(c.power);
         const double angle = c.normals.angle + 1e-3;  // for the rounding of whoever computes the normals

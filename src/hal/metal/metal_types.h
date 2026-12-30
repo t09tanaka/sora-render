@@ -73,8 +73,9 @@ SORA_CONSTANT u32 kFogSunQueue = 18u;
 struct FogTask {
     Vec3 weight;
     u32 ray;
+    float opacity;  // of the fog on it
 };
-static_assert(sizeof(FogTask) == 16 && sizeof(FogTask) <= sizeof(RayItem), "FogTask layout");
+static_assert(sizeof(FogTask) == 20 && sizeof(FogTask) <= sizeof(RayItem), "FogTask layout");
 
 struct WaveStats {
     u32 path_rays, shadow_rays;

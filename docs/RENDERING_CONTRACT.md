@@ -109,7 +109,7 @@ The mean of an image does not change. Without the option, or in scenes with no s
 ### 2.4 Which lamp a light sample takes
 
 Path tracing mode, unless `--light-tree off`. With more than one emissive triangle, lamps are chosen with a binary tree over all of
-them. A node knows a box around its lamps and a cone around their normals, both for as long as the shutter is open, the widest
+them. A node knows a sphere around its lamps and a cone around their normals, both for as long as the shutter is open, the widest
 angle at which they shine, and their share of all light. The chance of each half of a node goes by an estimate of what it brings:
 
 - to a surface: by distance, cosine at the lamp, and what the surface makes of light from there: the cosine against its shading
@@ -117,6 +117,9 @@ angle at which they shine, and their share of all light. The chance of each half
   sides (`thin` sheets with `subsurface`, rough glass) only distance and the cosine at the lamp count.
 - to a segment of a path in fog (section 9): what it scatters towards the start of the segment, that is distance and cosine at the
   lamp integrated over the segment, and the phase function.
+
+Below a node that is seen under a small angle (a radius of less than 0.2 of the distance, and less than that for narrow highlights),
+all but the way that lamps face is taken from that node, unless there are only spots in it.
 
 That chance is never below 1/16, and goes by the share of light where the estimate is zero for both. So every lamp has a chance
 above zero, the density of a sample is the exact product of the chances on the way to it, and the mean of an image does not
