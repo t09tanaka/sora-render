@@ -128,7 +128,7 @@ public:
         profiles_ = scene::build_emission_profiles(state);
         mirrors_ = {};
         mirrors_built_ = false;
-        light_tree_.clear();
+        light_tree_ = {};
         instances_ = std::move(list.instances);
         lights_ = std::move(list.lights);
 
@@ -162,11 +162,12 @@ public:
             mirrors_built_ = true;
         }
         if (config.manifold_nee && mirrors_.lights.node_count > 0) features_ |= kFeatureMirrors;
-        if (config.light_tree && scene::wants_light_tree(*state_, lights_.size())) {
-            if (light_tree_.empty())
-                light_tree_ = scene::build_light_tree(scene::light_bounds(*state_, scene::build_draw_list(*state_))).nodes;
+        if (config.light_tree && scene::wants_light_tree(lights_.size())) {
+            if (light_tree_.nodes.empty())
+                light_tree_ = scene::build_light_tree(scene::light_bounds(*state_, scene::build_draw_list(*state_)));
             features_ |= kFeatureLightTree;
         }
+        verify_ = config.verify;
         fog_ = state_->fog;
         out.stats = {};
         out.stats.stage_ms.emplace();
@@ -201,6 +202,7 @@ public:
         out.stats.nan_count = nan_count_.exchange(0);
         out.stats.inf_count = inf_count_.exchange(0);
         out.stats.time_mismatch_count = time_mismatch_.exchange(0);
+        out.stats.light_mismatch_count = light_mismatch_.exchange(0);
         out.stats.render_ms = ms_since(start);
     }
 
@@ -239,6 +241,7 @@ private:
         throughput_.resize(capacity);
         radiance_.resize(capacity);
         bsdf_pdf_.resize(capacity);
+        light_vertices_.resize(capacity);
         medium_.resize(capacity);
         straight_.resize(capacity);
         cones_.resize(capacity);
@@ -463,7 +466,8 @@ private:
 
     // A point chosen on one of the lights, at shutter time t.
     struct LightPoint {
-        LightItem item;
+        LightItem item;  // `pick_pdf` is the chance that it had
+        std::uint32_t index;
         Vec3 position, normal, axis;
         float double_area;
         Sample2 barycentrics;
@@ -474,7 +478,7 @@ private:
                              [](float x, const LightItem& l) { return x < l.cdf; }) -
             lights_.begin());
         const LightItem& item = lights_[light];
-        return light_point(item, sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf)), t);
+        return light_point(light, item, sample_triangle(reuse_after_pick(u, item.cdf, item.pick_pdf)), t);
     }
     struct LightNodes {
         const LightNode* nodes;
@@ -482,13 +486,16 @@ private:
     };
     // The same with a lamp that suits a query. The chance of that takes the place of its share of all light.
     LightPoint sample_light(const LightQuery& query, Sample2 u, float t) const {
-        const LightPick pick = sample_light_tree(LightNodes{light_tree_.data()}, query, u.x);
+        const LightPick pick = sample_light_tree(LightNodes{light_tree_.nodes.data()}, query, u.x);
         LightItem item = lights_[pick.light];
         item.pick_pdf = pick.pdf;
         u.x = pick.u;
-        return light_point(item, sample_triangle(u), t);
+        return light_point(pick.light, item, sample_triangle(u), t);
     }
-    LightPoint light_point(const LightItem& item, Sample2 b, float t) const {
+    float light_chance(const LightQuery& query, std::uint32_t light) const {
+        return light_tree_pdf(LightNodes{light_tree_.nodes.data()}, query, light_tree_.trails[light]);
+    }
+    LightPoint light_point(std::uint32_t light, const LightItem& item, Sample2 b, float t) const {
         const scene::DrawInstance& in = instances_[item.instance];
         const Affine m = lerp(in.transform.open, in.transform.close, t);
         const Triangle tri = world_triangle(in, item.primitive, m);
@@ -496,7 +503,7 @@ private:
         const Vec3 area_normal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
         const float double_area = length(area_normal);
         const Vec3 normal = area_normal / double_area;
-        return {item, offset_origin(point, normal), normal, m.c0, double_area, b};
+        return {item, light, offset_origin(point, normal), normal, m.c0, double_area, b};
     }
 
     // A direction towards the environment map or the sun, whichever `source` says. No density means no sample.
@@ -697,14 +704,19 @@ private:
         if (normals.front && in.first_light != kNoLight) {
             float weight = 1.0f;
             if (depth > 0) {
-                const float pick = lights_[in.first_light + hit.primitive].pick_pdf;
+                const std::uint32_t lamp = in.first_light + hit.primitive;
+                const float share = lights_[lamp].pick_pdf;
+                // The chance that the light sample of the surface before had to choose this lamp. It took none for smooth
+                // glass.
+                const float pick = has(kFeatureLightTree) && bsdf_pdf_[path] != kDeltaPdf
+                                       ? light_chance(light_query(light_vertices_[path]), lamp) : share;
                 const float distance = hit.distance + f_max(straight_[path], 0.0f);
                 float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
                 if (sky_lit) light_pdf *= sky_.lamp_share;
                 weight = mis_power(bsdf_pdf_[path], light_pdf);
-                if (has(kFeatureMirrors) && small_lamp(mirrors_.instances[hit.instance], distance))
-                    weight = mis_with_mirrors(weight,
-                                              light_pdf * mirror_density_at(mirror_paths_[path].density, 1.0f / distance));
+                if (has(kFeatureMirrors) && small_lamp(mirrors_.instances[hit.instance], distance))  // whose samples go by the share
+                    weight = mis_with_mirrors(weight, light_pdf * (share / pick) *
+                                                          mirror_density_at(mirror_paths_[path].density, 1.0f / distance));
             }
             if (has(kFeatureSpots)) weight *= emission_shape(profiles_[in.material], ng, m.c0, wo);
             radiance_[path] = radiance_[path] + throughput * material.emission * weight;
@@ -729,11 +741,12 @@ private:
             mirror_jobs_.push({origin, normals.geometric, normals.shading, wo, throughput, material.base_color,
                                material.roughness, material.metallic, material.clearcoat_roughness, in.material, path});
 
+        const bool two_sided = whole_surface && crosses(material);
+        const LightVertex lit_at = light_vertex(position, normals.shading, two_sided);
         if (frame_.light_count > 0 || sky_lit) {
             const Sample2 u = random(w, path, dim + kDimLight);
             LightChoice choice{kFromLamps, 1.0f, u};
             if (sky_lit) choice = choose_light(sky_, u);
-            const bool two_sided = whole_surface && crosses(material);
             LightPoint light{};
             SkyPoint sky{};
             bool behind = false;
@@ -746,7 +759,9 @@ private:
                 behind = two_sided && dot(normals.geometric, wi) < 0.0f;
                 start = behind ? origin_behind : origin;
             } else if (choice.share > 0.0f) {
-                light = sample_light(choice.u, t);
+                light = has(kFeatureLightTree) ? sample_light(light_query(lit_at), choice.u, t) : sample_light(choice.u, t);
+                if (verify_ && has(kFeatureLightTree) && light.item.pick_pdf != light_chance(light_query(lit_at), light.index))
+                    light_mismatch_.fetch_add(1, std::memory_order_relaxed);
                 behind = two_sided && dot(normals.geometric, light.position - position) < 0.0f;
                 start = behind ? origin_behind : origin;
                 const Vec3 to_light = light.position - start;
@@ -768,7 +783,8 @@ private:
                                                : small_lamp(mirrors_.instances[light.item.instance], distance)))
                     odds = mirrors_.lights.ratio / last_pdf *
                            mirror_density_at(mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror),
-                                             choice.source == kFromSun ? 0.0f : 1.0f / distance);
+                                             choice.source == kFromSun ? 0.0f : 1.0f / distance) *
+                           (choice.source == kFromSun ? 1.0f : lights_[light.index].pick_pdf / light.item.pick_pdf);
                 if (whole_surface) {
                     const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
                     const float weight = mis_with_mirrors(mis_power(light_pdf, e.pdf), odds);
@@ -858,6 +874,7 @@ private:
         if (is_black(throughput) || lobe.y >= survival) return;
         throughput_[path] = throughput / survival;
         bsdf_pdf_[path] = pdf;
+        if (filter_pdf != kDeltaPdf) light_vertices_[path] = lit_at;  // not for smooth glass, nor panes
         if (has(kFeatureMirrors)) {
             if (mirror_pdf > 0.0f)
                 mirrored.density = mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror) *
@@ -903,7 +920,7 @@ private:
         LightPoint light{};
         MirrorQuery query{job.origin, vec3(0.0f), !from_lamp};
         if (from_lamp) {
-            light = sample_light(u, t);
+            light = sample_light(u, t);  // by its share, as what matters is where the mirrors are
             query.light = light.position;
             if (!(mirrors_.instances[light.item.instance].lamp_radius2 > 0.0f)) return;
         } else {
@@ -999,6 +1016,11 @@ private:
         const Material& m = materials_[instances_[triangle.instance].material];
         const Vec3 n = normalize(c.n0 + c.n1 * x.b1 + c.n2 * x.b2);
         const float odds = mirrors_.lights.ratio * light_pdf * density / first.pdf;
+        // The light sample that the mirror takes itself has its own chance to choose the lamp.
+        if (has(kFeatureLightTree) && !query.far) {
+            const LightVertex lit_at = light_vertex(point, n, has(kFeatureLayers | kFeatureRoughGlass) && crosses(m));
+            light_pdf *= light_chance(light_query(lit_at), light.index) / light.item.pick_pdf;
+        }
         ScatterEval second;
         if (triangle.width < 0.0f) {
             second.pdf = m.transmission * fresnel_refraction(f_min(-dot(n, way), 1.0f), 1.0f / m.ior).reflectance;
@@ -1058,7 +1080,8 @@ private:
     std::vector<EmissionProfile> profiles_;  // by material
     scene::MirrorScene mirrors_;             // built once it is asked for
     bool mirrors_built_ = false;
-    std::vector<LightNode> light_tree_;  // empty until it is wanted
+    scene::LightTree light_tree_;  // empty until it is wanted
+    bool verify_ = false;
     Bvh tlas_;
 
     FrameParams frame_{};
@@ -1068,6 +1091,7 @@ private:
     std::vector<float> time_;  // PathTimeSOA: the single source of truth for every ray's time
     std::vector<Vec3> throughput_, radiance_;
     std::vector<float> bsdf_pdf_;
+    std::vector<LightVertex> light_vertices_;  // the last surface that scattered the path
     std::vector<std::uint32_t> medium_;  // the glass a path is in, by its material, or kNoMedium
     std::vector<float> straight_;        // how far a path has gone straight on through panes, see layers.h
     std::atomic<std::uint32_t> extra_shadow_rays_{0};
@@ -1078,7 +1102,7 @@ private:
     Queue<ShadowRayItem> shadows_;
     std::vector<MirrorPath> mirror_paths_;  // these two only with kFeatureMirrors
     Queue<MirrorJob> mirror_jobs_;
-    std::atomic<std::uint64_t> nan_count_{0}, inf_count_{0}, time_mismatch_{0};
+    std::atomic<std::uint64_t> nan_count_{0}, inf_count_{0}, time_mismatch_{0}, light_mismatch_{0};
 };
 
 }  // namespace

@@ -85,7 +85,7 @@ struct OneLight {
 };
 __attribute__((device)) float use_light_tree(sora::LightNode n, sora::Vec3 p, sora::Vec3 d, float u) {
     const sora::LightPick pick = sora::sample_light_tree(OneLight{n}, sora::light_along_segment(p, d, 1.0f, 0.5f), u);
-    return pick.pdf * sora::light_tree_pdf(OneLight{n}, sora::light_on_surface(p, d), pick.light) +
+    return pick.pdf * sora::light_tree_pdf(OneLight{n}, sora::light_query(sora::light_vertex(p, d, false)), pick.light) +
            sora::light_importance(n, sora::light_at_point(p));
 }
 

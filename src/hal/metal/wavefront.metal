@@ -21,11 +21,12 @@ constant bool kSpots = (kFeatures & kFeatureSpots) != 0;
 constant bool kCameraMotion = (kFeatures & kFeatureCameraMotion) != 0;
 constant bool kHidden = (kFeatures & kFeatureHidden) != 0;
 constant bool kMirrors = (kFeatures & kFeatureMirrors) != 0;  // see manifold.metal
-constant bool kLightTree = (kFeatures & kFeatureLightTree) != 0;  // for lamps in fog
+constant bool kLightTree = (kFeatures & kFeatureLightTree) != 0;
 constant bool kSkyLit = kEnvironmentMap || kSun;  // light samples may also go to the map and the sun
 constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead of eval_brdf()
 constant bool kAov [[function_constant(kConstantAov)]];
 constant bool kBlueNoise [[function_constant(kConstantBlueNoise)]];
+constant bool kVerify [[function_constant(kConstantVerify)]];
 
 // What kernels know about the scene.
 struct World {
@@ -175,7 +176,8 @@ static Vec3 visibility(Tlas tlas, World world, Vec3 origin, Vec3 direction, floa
 
 // A point chosen on one of the lights, at shutter time t.
 struct LightPoint {
-    LightItem item;
+    LightItem item;  // `pick_pdf` is the chance that it had
+    u32 index;
     Vec3 emission;  // of the material, only where nothing moves
     Vec3 position, normal;
     Vec3 axis;  // of its instance, only with spots
@@ -200,8 +202,10 @@ static LightPoint sample_light(World world, u32 light_count, Sample2 u, float t)
 
 struct LightNodes {
     device const LightNode* nodes;
+    device const u32* trails;
     LightNode node(u32 i) const { return nodes[i]; }
 };
+static LightNodes light_nodes(constant StageParams& stage) { return {stage.light_tree, stage.light_trails}; }
 // The same with a lamp that suits a query. The chance of that takes the place of its share of all light.
 static LightPoint sample_light(World world, LightNodes tree, LightQuery query, Sample2 u, float t) {
     const LightPick pick = sample_light_tree(tree, query, u.x);
@@ -214,6 +218,7 @@ static LightPoint sample_light(World world, LightNodes tree, LightQuery query, S
 static LightPoint light_point(World world, u32 light, LightItem item, Sample2 b, float t) {
     LightPoint p;
     p.item = item;
+    p.index = light;
     p.barycentrics = b;
 #if SORA_MOTION
     device const GpuInstance& in = world.instances[p.item.instance];
@@ -550,7 +555,7 @@ kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (kSun && frame.light_count == 0) return;
     const RayItem ray = rays[task.ray];
     const float end = hits[task.ray].instance == kNoHit ? ray.t_max : hits[task.ray].distance;
-    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, {stage.light_tree},
+    ShadowRayItem shadow = fog_light({instances, materials, lights, textures, profiles, light_triangles}, light_nodes(stage),
                                      frame, wave, fog, stage.depth, ray, end,
                                      fog_opacity(fog, ray.origin, ray.direction, end), time[ray.path_id]);
     shadow.radiance = shadow.radiance * task.weight;
@@ -608,6 +613,7 @@ struct Scattering {
     ShadowRayItem shadow;
     MirrorJob mirror;
     bool continues, lit, searches;
+    bool mismatch;  // only with kVerify
 };
 
 static CurvedTriangle curved_triangle(device const GpuInstance& in, u32 primitive, Triangle t, Affine m) {
@@ -632,8 +638,9 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
                           device RayCone* cones, device SurfaceAov* aov, constant Fog& fog, World world, Sky sky,
                           constant GpuMirrors* mirrors) {
     Scattering out;
-    out.continues = out.lit = out.searches = false;
+    out.continues = out.lit = out.searches = out.mismatch = false;
     const u32 path = ray.path_id;
+    const LightNodes tree = light_nodes(stage);
     Vec3 throughput = throughputs[path];
     if (hit.instance == kNoHit) {
         if (kAov && stage.depth == 0) aov[path] = no_aov();
@@ -698,14 +705,19 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     if (normals.front && in.first_light != kNoLight) {
         float weight = 1.0f;
         if (stage.depth > 0) {
-            const float pick = world.lights[in.first_light + hit.primitive].pick_pdf;
+            const u32 lamp = in.first_light + hit.primitive;
+            const float share = world.lights[lamp].pick_pdf, scattered_pdf = bsdf_pdf[path];
+            // The chance that the light sample of the surface before had to choose this lamp. It took none for smooth glass.
+            float pick = share;
+            if (kLightTree && scattered_pdf != kDeltaPdf)
+                pick = light_tree_pdf(tree, light_query(stage.light_vertices[path]), tree.trails[lamp]);
             const float distance = kPanes ? hit.distance + f_max(straight[path], 0.0f) : hit.distance;
             float light_pdf = area_to_solid_angle(pick * 2.0f / double_area, distance * distance, dot(ng, wo));
             if (kSkyLit) light_pdf *= sky.lights.lamp_share;
-            weight = mis_power(bsdf_pdf[path], light_pdf);
-            if (kMirrors && small_lamp(mirrors->instances[hit.instance], distance))
-                weight = mis_with_mirrors(weight,
-                                          light_pdf * mirror_density_at(mirrors->paths[path].density, 1.0f / distance));
+            weight = mis_power(scattered_pdf, light_pdf);
+            if (kMirrors && small_lamp(mirrors->instances[hit.instance], distance))  // whose samples go by the share
+                weight = mis_with_mirrors(weight, light_pdf * (share / pick) *
+                                                      mirror_density_at(mirrors->paths[path].density, 1.0f / distance));
         }
         if (kSpots) weight *= shape_of(world, in.material, ng, m.c0, wo);
         add_radiance(radiance, path, throughput * material.emission * weight);
@@ -738,6 +750,9 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         out.mirror.path_id = path;
     }
 
+    const bool two_sided = kWholeSurface && crosses(material);
+    const LightVertex lit_at = light_vertex(position, normals.shading, two_sided);
+
     // Next event estimation: the light, like everything else, is evaluated at this path's time.
     if (kSkyLit || frame.light_count > 0) {
         LightChoice choice;
@@ -745,7 +760,6 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
         choice.share = 1.0f;
         choice.u = path_random(frame, wave, path, dim + kDimLight);
         if (kSkyLit) choice = choose_light(sky.lights, choice.u);
-        const bool two_sided = kWholeSurface && crosses(material);
         LightPoint light;
         SkyPoint beyond;
         bool behind = false;
@@ -761,7 +775,11 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
                 start = behind ? origin_behind : origin;
             }
         } else if (!kSkyLit || choice.share > 0.0f) {
-            light = sample_light(world, frame.light_count, choice.u, t);
+            light = kLightTree ? sample_light(world, tree, light_query(lit_at), choice.u, t)
+                               : sample_light(world, frame.light_count, choice.u, t);
+            if (kVerify && kLightTree)
+                out.mismatch =
+                    light.item.pick_pdf != light_tree_pdf(tree, light_query(lit_at), tree.trails[light.index]);
             behind = two_sided && dot(normals.geometric, light.position - position) < 0.0f;
             start = behind ? origin_behind : origin;
             const Vec3 to_light = light.position - start;
@@ -786,6 +804,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
                     odds = mirrors->lights.ratio / last_pdf *
                            mirror_density_at(mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror),
                                              lamp ? 1.0f / distance : 0.0f);
+                if (kLightTree && lamp) odds *= world.lights[light.index].pick_pdf / light.item.pick_pdf;
             }
             if (kWholeSurface) {
                 const ScatterEval e = eval_surface(material, wo_local, wi_local, eta);
@@ -877,6 +896,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
     if (is_black(throughput) || lobe.y >= survival) return out;
     throughputs[path] = throughput / survival;
     bsdf_pdf[path] = pdf;
+    if (kLightTree && filter_pdf != kDeltaPdf) stage.light_vertices[path] = lit_at;  // not for smooth glass, nor panes
     if (kMirrors) {
         if (mirror_pdf > 0.0f)
             mirrored.density = mirror_density(curved, hit.b1, hit.b2, ray.origin, wi, mirror) *
@@ -913,6 +933,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   device const HitItem* hits [[buffer(kBufHits)]],
                   device ShadowRayItem* shadows [[buffer(kBufShadows)]],
                   device atomic_uint* queues [[buffer(kBufQueues)]],
+                  device atomic_uint* stats [[buffer(kBufStats), function_constant(kVerify)]],
                   device const GpuInstance* instances [[buffer(kBufInstances)]],
                   device const Material* materials [[buffer(kBufMaterials)]],
                   device const LightItem* lights [[buffer(kBufLights)]],
@@ -927,7 +948,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
                   u32 lane [[thread_index_in_threadgroup]],
                   u32 i [[thread_position_in_grid]]) {
     Scattering s;
-    s.continues = s.lit = s.searches = false;
+    s.continues = s.lit = s.searches = s.mismatch = false;
     constant GpuMirrors* mirrors_or_null = nullptr;
     if (kMirrors) mirrors_or_null = &mirrors;
     // QueueState seen as an array of atomics, whose first two are the ray counts.
@@ -935,6 +956,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
         s = scatter(frame, wave, stage, rays[i], hits[i], time, throughputs, radiance, bsdf_pdf, media, straight, cones,
                     aov, fog,
                     {instances, materials, lights, textures, profiles, light_triangles}, {sky, sky_table}, mirrors_or_null);
+    if (kVerify && s.mismatch) atomic_fetch_add_explicit(&stats[5], 1u, memory_order_relaxed);
     const u32 ray =
         append({&group_totals[0], &group_bases[0], lane}, &queues[stage.in_queue ^ 1u], s.continues ? 1u : 0u);
     if (s.continues) next_rays[ray] = s.ray;

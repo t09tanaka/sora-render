@@ -63,6 +63,24 @@ SORA_HD LightQuery light_along_segment(Vec3 origin, Vec3 direction, float t_max,
     return q;
 }
 
+// Where a surface asks for light, which has to be the same for two: the light sample that is taken there, and the lamp that
+// the ray which leaves from there may hit, whose weight needs the chance that the light sample had to choose that lamp. So
+// a path keeps this until then, through panes as well.
+struct LightVertex {
+    Vec3 point;
+    Vec3 normal;  // the one that shades, on the side that the path came from; zero for light from both sides
+};
+static_assert(sizeof(LightVertex) == 24, "LightVertex layout");
+SORA_HD LightVertex light_vertex(Vec3 point, Vec3 normal, bool both_sides) {
+    LightVertex v;
+    v.point = point;
+    v.normal = both_sides ? vec3(0.0f) : normal;
+    return v;
+}
+SORA_HD LightQuery light_query(LightVertex v) {
+    return dot(v.normal, v.normal) > 0.0f ? light_on_surface(v.point, v.normal) : light_at_point(v.point);
+}
+
 // Cosine of the angle a - b, or of zero where b is the larger one. Both are between zero and pi.
 SORA_HD float cos_less(float cos_a, float cos_b) {
     if (cos_a >= cos_b) return 1.0f;

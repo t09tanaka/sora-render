@@ -244,8 +244,4 @@ std::vector<LightBounds> light_bounds(const SceneState& state, const DrawList& l
 
 LightTree build_light_tree(const std::vector<LightBounds>& lights) { return Builder(lights).run(); }
 
-bool wants_light_tree(const SceneState& state, std::size_t lights) {
-    return lights > 1 && state.fog.density > 0.0f && !is_black(state.fog.scatter_albedo);
-}
-
 }  // namespace sora::scene

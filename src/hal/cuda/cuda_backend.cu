@@ -120,6 +120,11 @@ public:
             render_fast(f, c, geometry_, fast_, timer, stats);
         } else {
             fast_.state.reset();
+            if (c.light_tree && scene::wants_light_tree(geometry_.light_count)) {
+                geometry_.sync_light_tree();
+                f.world.light_tree = geometry_.light_tree.get();
+                f.world.light_trails = geometry_.light_trails.get();
+            }
             trace_paths(f, c, workspace_, timer, stats);
         }
         present<<<blocks(n), threads>>>(f, display, pixels);
@@ -140,6 +145,7 @@ public:
         stats.nan_count = counts.nan;
         stats.inf_count = counts.inf;
         stats.time_mismatch_count = counts.mismatch;
+        stats.light_mismatch_count = counts.light_mismatch;
         stats.peak_gpu_bytes = geometry_.bytes() + workspace_.bytes() + fast_.bytes() + counters_.bytes() +
                                film_.bytes() + lut_.bytes() + rgba_.bytes();
         stats.render_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

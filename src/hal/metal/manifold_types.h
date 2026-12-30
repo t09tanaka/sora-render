@@ -5,12 +5,6 @@
 #include "hal/metal/metal_types.h"
 #include "sora/shared/manifold.h"
 
-#if defined(__METAL_VERSION__)
-#define SORA_GPU_OUTPUT(type) device type*
-#else
-#define SORA_GPU_OUTPUT(type) unsigned long long
-#endif
-
 namespace sora {
 
 struct GpuMirrors {

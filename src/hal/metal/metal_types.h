@@ -7,9 +7,11 @@
 
 #if defined(__METAL_VERSION__)
 #define SORA_GPU_POINTER(type) device const type*
+#define SORA_GPU_OUTPUT(type) device type*
 #define SORA_GPU_TEXTURE metal::texture2d<float>
 #else
 #define SORA_GPU_POINTER(type) unsigned long long  // MTLBuffer.gpuAddress
+#define SORA_GPU_OUTPUT(type) unsigned long long
 #define SORA_GPU_TEXTURE unsigned long long        // MTLTexture.gpuResourceID
 #endif
 
@@ -78,17 +80,22 @@ struct WaveStats {
     u32 path_rays, shadow_rays;
     u32 nan_count, inf_count;
     u32 time_mismatch_count;
-    u32 pad0, pad1, pad2;
+    u32 light_mismatch_count;  // only with kConstantVerify
+    u32 pad0, pad1;
 };
 static_assert(sizeof(WaveStats) == 32, "WaveStats layout");
 
-struct LightNode;  // light_tree.h
+struct LightNode;    // light_tree.h
+struct LightVertex;  // likewise
 struct StageParams {
     u32 depth;
     u32 in_queue;  // which of the two ray queues is being consumed
     u32 shadow_segment;  // name of the shadow rays being traced, see hole_random()
     Vec3 pane_low, pane_high;  // a box around all panes, low above high without any
-    SORA_GPU_POINTER(LightNode) light_tree;  // with kFeatureLightTree
+    // Only with kFeatureLightTree.
+    SORA_GPU_POINTER(LightNode) light_tree;
+    SORA_GPU_POINTER(u32) light_trails;            // by light, see light_tree_pdf()
+    SORA_GPU_OUTPUT(LightVertex) light_vertices;  // of every path: the last surface that scattered it
 };
 
 SORA_CONSTANT u32 kGroupSize = 64u;
@@ -130,6 +137,7 @@ SORA_CONSTANT u32 kBufLightTriangles = 30u;  // LightTriangle, by light; 29 is i
 SORA_CONSTANT u32 kConstantFeatures = 0u;
 SORA_CONSTANT u32 kConstantAov = 1u;
 SORA_CONSTANT u32 kConstantBlueNoise = 2u;  // is the sampler kSamplerBlueNoise?
+SORA_CONSTANT u32 kConstantVerify = 3u;  // see RenderConfig::verify
 SORA_CONSTANT u32 kConstantStandard = 0u;  // of the present shader: is kFilmStandard wanted?
 
 // Display transform (present.metal).

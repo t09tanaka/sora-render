@@ -1,5 +1,5 @@
-// The tree that chooses lamps for the fog: what its nodes say of the lamps below them, that every lamp has exactly the
-// chance that the density names, and that images keep their mean and lose noise with it.
+// The tree that chooses lamps: what its nodes say of the lamps below them, that every lamp has exactly the chance that the
+// density names, whoever asks for it, and that images keep their mean and lose noise with it.
 #include "test_util.hpp"
 
 #include <cstring>
@@ -287,6 +287,55 @@ Snapshot foggy(Kind kind) {
     return s.commit();
 }
 
+enum Surfaces { kPlain, kMovingLamps, kSheets, kBehindPanes, kSpotlit, kUnderSky, kMirrored, kSurfaces };
+const char* const kSurfaceNames[] = {"surfaces", "moving lamps", "leaves and frosted glass", "behind panes",
+                                     "spots on surfaces", "sun and map", "mirrors"};
+
+// Lamps of several sizes over surfaces that scatter in every way there is, without fog: light samples and scattered rays
+// both find them, and each has to know what chance the other had.
+Snapshot lit_surfaces(Surfaces kind) {
+    Stage s;
+    s.add(make_quad(), make_material(vec3(0.6f), 0.8f, 0.0f), still(scaling({8, 1, 8})));
+    s.add(make_quad(), make_material({0.9f, 0.7f, 0.5f}, 0.25f, 1.0f), still(translation({0, 2, -3}) * rotation_x(0.5f * kPi) * scaling({5, 1, 2})));
+    s.add(make_sphere(3), make_material({0.3f, 0.5f, 0.8f}, 0.35f, 0.0f), still(translation({1.2f, 0.7f, 0.5f}) * scaling(vec3(0.7f))));
+    s.add(make_box(), make_material(vec3(0.5f), 0.9f, 0.0f), still(translation({-1.6f, 0.6f, 0.2f}) * scaling({0.1f, 0.6f, 1})));
+    const auto put = [&](Mesh mesh, Vec3 emission, const Affine& at) {
+        const Affine close = kind == kMovingLamps ? translation({0.3f, 0.1f, 0.2f}) * at * rotation_x(0.6f) : at;
+        return s.add(std::move(mesh), make_emitter(emission), {at, close});
+    };
+    const auto big = put(make_quad(), {4, 3.5f, 3}, translation({-2.5f, 3, -1}) * rotation_x(kPi));
+    put(make_sphere(1), {20, 10, 5}, translation({2.4f, 0.9f, 0.6f}) * scaling(vec3(kind == kMirrored ? 0.03f : 0.25f)));
+    const auto bulbs = put(make_sphere(1), {6, 12, 24}, translation({-0.6f, 0.5f, 1.4f}) * scaling(vec3(0.2f)));
+    if (kind == kSheets) {
+        MaterialDesc leaf = make_material({0.4f, 0.7f, 0.2f}, 0.6f, 0.0f);
+        leaf.thin = 1u;
+        leaf.subsurface = 0.6f;
+        leaf.subsurface_color = {0.5f, 0.9f, 0.3f};
+        s.add(make_quad(), leaf, still(translation({-0.6f, 1.1f, 1.2f}) * rotation_x(0.3f) * scaling({0.6f, 1, 0.6f})));
+        MaterialDesc frosted = make_material(vec3(0.95f), 0.5f, 0.0f);
+        frosted.transmission = 1.0f;
+        frosted.transmission_roughness = 0.5f;
+        s.add(make_box(), frosted, still(translation({1.9f, 0.7f, 1.6f}) * scaling({0.5f, 0.6f, 0.05f})));
+    }
+    if (kind == kBehindPanes) {
+        MaterialDesc pane = make_material(vec3(0.9f), 0.5f, 0.0f);
+        pane.transmission = 0.9f;
+        pane.thin = 1u;
+        s.add(make_box(), pane, still(translation({-0.6f, 0.6f, 1.75f}) * scaling({0.7f, 0.6f, 0.02f})));
+        s.add(make_box(), pane, still(translation({2.0f, 0.9f, 0.6f}) * scaling({0.02f, 0.8f, 0.8f})));
+    }
+    if (kind == kSpotlit) {
+        SpotDesc narrow;
+        narrow.beam_angle_deg = 40;
+        narrow.falloff_angle_deg = 70;
+        s.delta.set_spot(big, narrow);
+        s.delta.set_spot(bulbs, narrow);
+    }
+    if (kind == kUnderSky) s.delta.set_sun({{0.3f, 1, 0.2f}, 4.0f, vec3(200.0f), true});
+    s.delta.set_camera({{0, 1.8f, 6}, {0, 0.9f, 0}, {0, 1, 0}, 45.0f});
+    return s.commit();
+}
+
 hal::RenderConfig settings(std::uint32_t spp, bool tree) {
     hal::RenderConfig c;
     c.width = 64;
@@ -329,6 +378,29 @@ void test_images(hal::RenderBackend& backend, int seeds, std::uint32_t spp) {
     }
 }
 
+hal::RenderConfig surface_settings(Surfaces kind, std::uint32_t spp, bool tree) {
+    hal::RenderConfig c = settings(spp, tree);
+    c.manifold_nee = kind == kMirrored;
+    c.verify = true;
+    return c;
+}
+
+void test_surfaces(hal::RenderBackend& backend, int seeds, std::uint32_t spp) {
+    for (int k = 0; k < kSurfaces; ++k) {
+        const Surfaces kind = static_cast<Surfaces>(k);
+        backend.upload_snapshot(lit_surfaces(kind));
+        const auto with = test::replicate_backend(backend, surface_settings(kind, spp, true), seeds, 1);
+        const auto without = test::replicate_backend(backend, surface_settings(kind, spp, false), seeds, 1001);
+        test::compare(std::string(backend.name()) + ", " + kSurfaceNames[k] + ": tree against power", 64, 48, with, without);
+        const double gain = noise(without) / noise(with);
+        std::printf("  variance  %.2f times less\n", gain);
+        CHECK(gain > 1.0);
+        hal::RenderOutput out;
+        backend.render(surface_settings(kind, spp, true), out);
+        CHECK(out.stats.light_mismatch_count == 0);
+    }
+}
+
 #if defined(SORA_HAS_METAL)
 // The same lamps on both, path by path.
 void test_parity(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
@@ -354,6 +426,22 @@ void test_parity(hal::RenderBackend& metal, hal::RenderBackend& cpu) {
         CHECK(apart(a) < 0.004);
         if (k != kOneLamp) CHECK(apart(plain) > 0.01);  // so it is the tree that both use
     }
+    for (int k = 0; k < kSurfaces; ++k) {
+        const Surfaces kind = static_cast<Surfaces>(k);
+        hal::RenderOutput a, b;
+        for (auto [backend, out] : {std::pair{&metal, &a}, std::pair{&cpu, &b}}) {
+            backend->upload_snapshot(lit_surfaces(kind));
+            backend->render(surface_settings(kind, 16, true), *out);
+            CHECK(out->stats.light_mismatch_count == 0);
+        }
+        double difference = 0, total = 0;
+        for (std::size_t i = 0; i < b.linear.size(); ++i) {
+            difference += std::abs(luminance(a.linear[i]) - luminance(b.linear[i]));
+            total += luminance(b.linear[i]);
+        }
+        std::printf("  %-24s relative L1 %.2e\n", kSurfaceNames[k], difference / total);
+        CHECK(difference < 0.01 * total);
+    }
 }
 #endif
 
@@ -369,7 +457,9 @@ int main() {
     const auto metal = hal::make_metal_backend();
     test_parity(*metal, *cpu);
     test_images(*metal, 32, 64);
+    test_surfaces(*metal, 32, 64);
 #endif
     test_images(*cpu, 12, 16);
+    test_surfaces(*cpu, 12, 16);
     return test::finish();
 }
