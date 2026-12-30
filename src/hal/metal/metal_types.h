@@ -122,6 +122,7 @@ SORA_CONSTANT u32 kBufCones = 26u;  // of every path: RayCone, only with texture
 
 SORA_CONSTANT u32 kBufAov = 27u;       // of every path: SurfaceAov, only when asked for
 SORA_CONSTANT u32 kBufAovFilm = 28u;   // sums of them by pixel
+SORA_CONSTANT u32 kBufLightTriangles = 30u;  // LightTriangle, by light; 29 is in manifold_types.h
 
 // Function constants of wavefront.metal: the kFeature* bits of the scene, and whether SurfaceAov is wanted.
 SORA_CONSTANT u32 kConstantFeatures = 0u;

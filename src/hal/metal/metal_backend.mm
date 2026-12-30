@@ -343,6 +343,7 @@ private:
         [e setBuffer:straight_ offset:0 atIndex:kBufStraight];
         [e setBuffer:cones_ offset:0 atIndex:kBufCones];
         [e setBuffer:scene_.profiles offset:0 atIndex:kBufProfiles];
+        [e setBuffer:scene_.light_triangles offset:0 atIndex:kBufLightTriangles];
         [e setBytes:&camera_motion_ length:sizeof camera_motion_ atIndex:kBufCameraMotion];
         [e setBytes:&scene_.sky length:sizeof(SkyLights) atIndex:kBufSky];
         [e setBuffer:scene_.sky_table offset:0 atIndex:kBufSkyTable];

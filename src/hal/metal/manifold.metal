@@ -88,12 +88,13 @@ kernel void trace_mirrors(constant FrameParams& frame [[buffer(kBufFrame)]],
                           device const LightItem* lights [[buffer(kBufLights)]],
                           device const GpuTexture* textures [[buffer(kBufTextures)]],
                           device const EmissionProfile* profiles [[buffer(kBufProfiles)]],
+                          device const LightTriangle* light_triangles [[buffer(kBufLightTriangles)]],
                           constant SkyLights& sky [[buffer(kBufSky)]],
                           constant GpuMirrors& mirrors [[buffer(kBufMirrors)]],
                           Tlas tlas [[buffer(kBufTlas)]],
                           u32 i [[thread_position_in_grid]]) {
     if (i >= queues.mirror_count) return;
-    const World world = {instances, materials, lights, textures, profiles};
+    const World world = {instances, materials, lights, textures, profiles, light_triangles};
     device const MirrorJob& job = mirrors.jobs[i];
     const u32 path = job.path_id, dim = kDimMirror + stage.depth * kDimsPerMirror;
     const Sample2 choice = path_random(frame, wave, path, dim + kDimMirrorChoice);
