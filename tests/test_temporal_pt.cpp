@@ -55,10 +55,13 @@ World make_world(Lighting lighting) {
     w.roof = b.instance(cube, b.material(make_material(vec3(0.5f), 0.9f)), translation({-20.0f, 4.0f, 0.0f}));
     if (lighting == kSunlight) {
         b.delta.set_sun({.direction = {0.0f, 1.0f, 0.05f}, .angular_diameter_deg = 0.53f, .radiance = vec3(6e4f)});
-    } else {  // small and bright: most paths miss it, and the image is full of very bright dots
-        const float size = lighting == kSparkles ? 0.02f : 1.5f;
-        b.instance(b.mesh(make_quad()), b.material(make_emitter(vec3(lighting == kSparkles ? 8000.0f : 10.0f))),
-                   translation({0.5f, 3.5f, 1.0f}) * rotation_x(kPi) * scaling(vec3(size)));
+    } else {
+        const float size = lighting == kSparkles ? 0.5f : 1.5f;
+        const Affine place = translation({0.5f, 3.5f, 1.0f});
+        b.instance(b.mesh(make_quad()), b.material(make_emitter(vec3(lighting == kSparkles ? 100.0f : 10.0f))),
+                   place * rotation_x(kPi) * scaling(vec3(size)));
+        // Behind glass no light sample finds it, only one scattered ray in hundreds: very bright dots.
+        if (lighting == kSparkles) b.instance(cube, b.material(make_glass(1.01f)), place * scaling(vec3(0.7f)));
     }
     b.delta.set_environment(vec3(0.15f));
     b.delta.set_camera(camera_at_x(0.0f));
