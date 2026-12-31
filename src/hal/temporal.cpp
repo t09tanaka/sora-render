@@ -53,12 +53,9 @@ T at_hit(const std::vector<T>& values, const std::vector<std::uint32_t>& indices
     return values[i[0]] * (1.0f - hit.b1 - hit.b2) + values[i[1]] * hit.b1 + values[i[2]] * hit.b2;
 }
 
-// The green channel of the nearest texel, which tells well enough whether something is wet or dry.
+// The green channel of one of the four texels around, which tells well enough whether something is wet or dry.
 float roughness_at(const scene::TextureDesc& texture, Vec2 uv) {
-    const auto index = [](float x, std::uint32_t n) {
-        return std::min(static_cast<std::uint32_t>((x - std::floor(x)) * static_cast<float>(n)), n - 1);
-    };
-    const std::size_t i = (std::size_t{index(uv.y, texture.height)} * texture.width + index(uv.x, texture.width)) * 4 + 1;
+    const std::size_t i = std::size_t{bilinear_tap(uv, texture.width, texture.height, false).i00} * 4 + 1;
     if (!texture.linear.empty()) return texture.linear[i];
     if (!texture.srgb8.empty()) return srgb_to_linear(static_cast<float>(texture.srgb8[i]) / 255.0f);
     return static_cast<float>(texture.unorm8[i]) / 255.0f;
@@ -129,7 +126,7 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
             if (glossy_at(t, hit)) {
                 const Vec3 shift = (view.camera.position - now.position) - (last_eye - before.position);
                 // A mirror that turns turns the image in it by twice the angle.
-                const float turn = 2.0f * length(surface_normal(now.surface) - surface_normal(before.surface));
+                const float turn = 2.0f * length(normal_at(*t.mesh, t.now, hit) - normal_at(*t.old_mesh, t.before, hit));
                 memory = glossy_memory((length(shift) / distance + turn) * height / (2.0f * length(view.camera.up)));
             }
         }

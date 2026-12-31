@@ -203,13 +203,49 @@ void mirrors_do_not_smear(hal::RenderBackend& backend) {
         const std::function<SceneDelta(std::uint32_t)> cases[] = {
             kNothing,
             [&](std::uint32_t k) { SceneDelta d; return d.set_camera(camera_at_x(0.1f * static_cast<float>(k))); },
-            [&](std::uint32_t k) { SceneDelta d; return d.set_transform(mirror, upright(0.02f * static_cast<float>(k))); }};
+            [&](std::uint32_t k) { SceneDelta d; return d.set_transform(mirror, upright(0.0025f * static_cast<float>(k))); }};
         for (int i = 0; i < 3; ++i) {
             const Frames plain = render(backend, program.session, settings(4, false), 3, cases[i]);
             const Frames reused = render(backend, program.session, settings(4, true), 3, cases[i]);
             CHECK((reused[2].linear == plain[2].linear) == (i != 0));
         }
     }
+}
+
+// Only the part of a surface counts as a mirror that its texture makes one. Colours tell which that is.
+void a_texture_is_read_the_right_way_up(hal::RenderBackend& backend) {
+    Builder b;
+    TextureDesc roughness{1, 64, {}, {}}, color{1, 64, {}, {}};
+    for (int row = 0; row < 64; ++row) {
+        const float dry = row < 32 ? 1.0f : 0.0f;
+        roughness.linear.insert(roughness.linear.end(), {0.0f, 0.2f + 0.7f * dry, 0.0f, 1.0f});
+        color.linear.insert(color.linear.end(), {0.8f * dry, 0.0f, 0.8f - 0.8f * dry, 1.0f});
+    }
+    MaterialDesc m = make_material(vec3(1.0f), 1.0f);
+    m.roughness_tex = b.texture(roughness);
+    m.base_color_tex = b.texture(color);
+    Mesh wall = make_quad();
+    for (Vec3 p : wall.positions) wall.uvs.push_back({0.5f + p.x, 0.5f + p.z});
+    b.instance(b.mesh(wall), b.material(m), translation({0, 0.8f, 0}) * rotation_x(0.5f * kPi) * scaling(vec3(4.0f)));
+    b.instance(b.mesh(make_box()), b.material(make_emitter(vec3(3.0f))), translation({0.8f, 0.8f, 7.0f}));
+    b.delta.set_environment(vec3(0.5f));
+    b.delta.set_camera(camera_at_x(0.0f));
+    const Program program = b.finish();
+    const auto pan = [](std::uint32_t k) { SceneDelta d; return d.set_camera(camera_at_x(0.1f * static_cast<float>(k))); };
+    hal::RenderConfig c = settings(4, false);
+    c.aov = true;
+    const Frames plain = render(backend, program.session, c, 3, pan);
+    c.temporal = true;
+    const Frames reused = render(backend, program.session, c, 3, pan);
+    std::size_t dry = 0, wet = 0, dry_reused = 0, wet_reused = 0;
+    for (std::size_t i = 0; i < plain[2].linear.size(); ++i) {
+        const Vec3 a = plain[2].albedo[i];
+        const bool same = plain[2].linear[i] == reused[2].linear[i];
+        if (a.x > 2.0f * a.z) ++dry, dry_reused += !same;
+        if (a.z > 2.0f * a.x) ++wet, wet_reused += !same;
+    }
+    std::printf("  %s: reused by %zu of %zu rough pixels, and %zu of %zu smooth ones\n", backend.name(), dry_reused, dry, wet_reused, wet);
+    CHECK(dry > 2000 && wet > 2000 && dry_reused > dry / 2 && wet_reused <= kSize);  // but for the row between the two
 }
 
 // Clamps that treat dark and bright noise differently darken an image a little in every frame.
@@ -373,6 +409,7 @@ int main() {
         no_ghost_behind_a_moving_box(*backend);
         the_history_is_private(*backend);
         mirrors_do_not_smear(*backend);
+        a_texture_is_read_the_right_way_up(*backend);
         off_means_off(*backend);
     }
     shadows_do_not_lag(*metal);

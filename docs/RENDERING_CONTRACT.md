@@ -369,7 +369,8 @@ render references with it. `include/sora/shared/temporal.h` has the arithmetic a
   first frame of a sequence more samples (`--temporal-first-spp`) and none of section 4.1.
 
 What remains: light that changes by less than the noise lags behind by up to four frames, and what moves in a mirror or behind
-glass, or thinner than a pixel, may smear a little. With `--adaptive on`, the samples of a pixel are chosen as in 4.1, without
+glass, or thinner than a pixel, may smear a little. An image that gets most of its light by paths that one sample in hundreds
+finds comes out up to 7% darker, as some of them are taken for a change. With `--adaptive on`, the samples of a pixel are chosen as in 4.1, without
 regard to what is reused.
 
 ## 5. Time
