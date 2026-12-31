@@ -3,6 +3,7 @@
 #error "compile this file with -x cuda"
 #endif
 #include "sora/shared/adaptive.h"
+#include "sora/shared/temporal.h"
 #include "sora/shared/coverage.h"
 #include "sora/shared/film.h"
 #include "sora/shared/filter.h"
@@ -93,6 +94,15 @@ __attribute__((device)) float use_light_tree(sora::LightNode n, sora::Vec3 p, so
 __attribute__((device)) sora::u32 use_adaptive(sora::Vec3 c, sora::u32 n) {
     const sora::RingSums r = sora::add_neighbour({0.0f, 0.0f}, sora::shown_sample(c, 1.0f));
     return sora::adaptive_samples(sora::ring_variance(r, n, 4u), 0.02f, 4u, 16u);
+}
+
+__attribute__((device)) sora::Vec3 use_temporal(sora::SeenSurface s, sora::GatheredGuides g, sora::Vec3 now, float x) {
+    const sora::FilmPoint at = sora::film_position(sora::CameraBasis{}, sora::LensOptics{}, s.position, 8.0f, 8.0f);
+    const sora::FilmCell cell = sora::film_cell(at.x);
+    const sora::RegionLight r = sora::add_pixel(sora::no_region(), 0, 0, now, s.position, x);
+    const float samples = sora::samples_after_change(r, 4.0f, x) * sora::same_guides(g.aov, g.aov) *
+                          sora::catmull_rom(cell.past, 1) * sora::glossy_memory(x);
+    return sora::shows_surface(s, s.position, s.surface, x) ? sora::clamp_to_region(r, now, x) * samples : now;
 }
 
 struct OneTexel {

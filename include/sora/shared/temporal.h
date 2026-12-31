@@ -1,5 +1,5 @@
 // Reuse of the frames before in sequences of the path tracer: which old pixels show the surface of a new one, and for how
-// many samples their light still counts. Definition: docs/RENDERING_CONTRACT.md section 2.6. A biased filter, unlike all else
+// many samples their light still counts. Definition: docs/RENDERING_CONTRACT.md section 4.2. A biased filter, unlike all else
 // in that mode.
 //
 // Light is compared as range(), on a scale from 0 to 1, where the noise of a few samples is about as strong upwards as

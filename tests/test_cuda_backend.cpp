@@ -104,6 +104,9 @@ int main() {
         CHECK(!test::throws([&] { gpu->render(adaptive, out); }));
         adaptive.adaptive = true;
         CHECK(test::throws([&] { gpu->render(adaptive, out); }));
+        adaptive.adaptive = false;
+        adaptive.temporal = true;
+        CHECK(test::throws([&] { gpu->render(adaptive, out); }));
     }
     c.mode = hal::RenderMode::kFast;
     c.spp = 1;

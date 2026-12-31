@@ -231,6 +231,7 @@ std::string diagnostics_json(const RunInfo& info, const hal::RenderStats& s, con
                                                                            : "blue-noise");
     if (info.config.adaptive)
         root.add("adaptive_min_spp", info.config.adaptive_min_spp).add("adaptive_threshold", info.config.adaptive_threshold);
+    if (info.config.temporal) root.add("temporal", true);
     root.add("width", info.config.width)
         .add("height", info.config.height)
         .add("spp", info.config.spp)

@@ -146,6 +146,11 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --adaptive-threshold <e>     noise at which a pixel is done, as a standard error on the scale of the displayed
                                image from 0 to 1, default: 0.02, or 0.035 with --denoise oidn. Lower is slower
                                and cleaner
+  --temporal <on|off>          pt mode: frames of a sequence also count the light that the ones before have gathered on
+                               the same surfaces, where it has not changed. Less noise for the same --spp, but no
+                               longer without bias. Needs metal or cpu. Default: off
+  --temporal-first-spp <n>     samples of the first frame, which has nothing to reuse, never adaptive;
+                               default: twice --spp, or --spp with --adaptive on
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
   --batch <jobs.json>          renders the shots of an array of jobs in one process, one after another, and keeps
