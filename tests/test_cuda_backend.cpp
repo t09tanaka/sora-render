@@ -98,6 +98,13 @@ int main() {
         CHECK(with < 0.01 && without > 0.02);
     }
     gpu->upload_snapshot(cornell);
+    for (std::uint32_t spp : {8u, 1u}) {  // even where there would be nothing to choose
+        auto adaptive = c;
+        adaptive.spp = spp;
+        CHECK(!test::throws([&] { gpu->render(adaptive, out); }));
+        adaptive.adaptive = true;
+        CHECK(test::throws([&] { gpu->render(adaptive, out); }));
+    }
     c.mode = hal::RenderMode::kFast;
     c.spp = 1;
     c.hidden = true;

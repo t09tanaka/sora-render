@@ -92,6 +92,7 @@ public:
         if (has_optics(c.look))
             throw std::invalid_argument("the cuda backend has no bloom, halation, vignette or chromatic aberration");
         if (c.aov) throw std::invalid_argument("the cuda backend has no albedo and normal images");
+        if (c.adaptive) throw std::invalid_argument("the cuda backend has no adaptive sampling");
         if (c.manifold_nee) throw std::invalid_argument("the cuda backend has no light samples by way of mirrors");
         if (!geometry_.state) throw std::logic_error("render() called before upload_snapshot()");
         if (scene::features(*geometry_.state) != 0)

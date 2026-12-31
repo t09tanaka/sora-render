@@ -139,6 +139,13 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
                                off is for unfiltered references with many samples
   --texture-filter-spp <n>     pt mode: blur textures as an image of n samples per pixel does, so that images of
                                different --spp converge to the same one. Default: --spp
+  --adaptive <on|off>          pt mode: --spp samples only for the pixels that need them, by the noise around them, and
+                               fewer for the others; the mean stays the same. Not with --sampler blue-noise.
+                               Default: off
+  --adaptive-min-spp <n>       samples that every pixel gets, default: 4
+  --adaptive-threshold <e>     noise at which a pixel is done, as a standard error on the scale of the displayed
+                               image from 0 to 1, default: 0.02, or 0.035 with --denoise oidn. Lower is slower
+                               and cleaner
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
   --batch <jobs.json>          renders the shots of an array of jobs in one process, one after another, and keeps
@@ -191,8 +198,9 @@ struct Options {
     std::vector<std::string> subject;
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree;
-    std::optional<std::uint32_t> sampler, texture_filter_spp;
+    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree, adaptive;
+    std::optional<std::uint32_t> sampler, texture_filter_spp, adaptive_min_spp;
+    std::optional<float> adaptive_threshold;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
     std::optional<float> sensor_height, focal_length;
@@ -410,6 +418,9 @@ Options parse(int argc, char** argv) {
         else if (flag == "--manifold-nee") o.manifold_nee = parse_switch(flag, value);
         else if (flag == "--light-tree") o.light_tree = parse_switch(flag, value);
         else if (flag == "--texture-filter") o.texture_filter = parse_switch(flag, value);
+        else if (flag == "--adaptive") o.adaptive = parse_switch(flag, value);
+        else if (flag == "--adaptive-min-spp") o.adaptive_min_spp = parse_count(flag, value);
+        else if (flag == "--adaptive-threshold") o.adaptive_threshold = parse_non_negative(flag, value);
         else if (flag == "--texture-filter-spp") o.texture_filter_spp = parse_count(flag, value);
         else if (flag == "--sampler") o.sampler = parse_sampler(value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
@@ -452,7 +463,7 @@ Options parse(int argc, char** argv) {
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
                               o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
-                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler;
+                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler || o.adaptive;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -492,6 +503,15 @@ Options parse(int argc, char** argv) {
     o.config.texture_filter_spp = o.texture_filter_spp.value_or(0);
     if (o.sampler && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--sampler needs --mode pt"};
     o.config.sampler = o.sampler.value_or(o.config.sampler);
+    o.config.adaptive = o.adaptive.value_or(false);
+    if (o.config.adaptive && o.config.mode == sora::hal::RenderMode::kFast) throw UsageError{"--adaptive needs --mode pt"};
+    if (o.config.adaptive && o.config.sampler == sora::kSamplerBlueNoise)
+        throw UsageError{"--adaptive on does not work with --sampler blue-noise, whose pixels depend on each other"};
+    if ((o.adaptive_min_spp || o.adaptive_threshold) && !o.config.adaptive)
+        throw UsageError{"--adaptive-min-spp and --adaptive-threshold need --adaptive on"};
+    if (o.adaptive_min_spp && *o.adaptive_min_spp == 0) throw UsageError{"--adaptive-min-spp must be at least 1"};
+    o.config.adaptive_min_spp = o.adaptive_min_spp.value_or(o.config.adaptive_min_spp);
+    o.config.adaptive_threshold = o.adaptive_threshold.value_or(o.oidn ? 0.035f : o.config.adaptive_threshold);
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)

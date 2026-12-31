@@ -91,6 +91,8 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--texture-filter-spp` | `--spp` by default: blur textures as an image of so many samples does. Set it to the same number to compare images of different `--spp`, which otherwise converge to slightly different ones |
 | `--light-tree` | `on` (default) or `off`: `pt` chooses lamps by where they are and which way they face, not by their power alone. The mean of the image is the same, but for [rare cases](docs/RENDERING_CONTRACT.md#24-which-lamp-a-light-sample-takes) |
 | `--manifold-nee` | `off` (default) or `on`: `pt` also aims at small lamps and the sun by way of glossy surfaces, see [below](#caustics); Metal and CPU |
+| `--adaptive` | `off` (default) or `on`: `pt` takes `--spp` samples only where neighbouring pixels differ, and fewer elsewhere. The mean of every pixel is the same, see [below](#adaptive-sampling); Metal and CPU |
+| `--adaptive-min-spp`, `--adaptive-threshold` | with `--adaptive on`: samples that every pixel gets, default 4, and the noise to aim at, default 0.02, or 0.035 with `--denoise oidn` |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
@@ -153,6 +155,32 @@ image against 4096 spp, mean of 8 seeds at 320 x 180; negative is better:
 | `examples/still_life.json` | 2 | 0% | -10% | -21% | +4% |
 
 At 4 and 16 spp no difference could be measured, blurred or denoised, so there is no reason to use it there.
+
+### Adaptive sampling
+
+With `--adaptive on`, `--spp` is the most that a pixel may get, not what all of them do: every pixel starts with a few
+samples, and goes on where the pixels around it came out different from each other. Sky, plain walls and lit fog without
+much noise stop early. The expected value of every pixel stays the same, as none has a say in its own number of samples;
+section 4.1 of the [contract](docs/RENDERING_CONTRACT.md) has the proof.
+
+```sh
+./build/sora-cli --gltf scene.glb --spp 16 --adaptive on --denoise oidn --frames 48 --out out/scene.png
+```
+
+It is made for images that are denoised afterwards. Three shots of 1080 x 1920 with `--denoise oidn`, against 16 samples
+everywhere, whole frames:
+
+| shot | samples per pixel | speed, M6 | speed, M2 Max | PSNR | worst tile |
+|---|---|---|---|---|---|
+| street at night, lamps in fog | 6.1 | 1.69x | 1.68x | 37.8 to 37.4 dB | -0.7 dB |
+| town by day | 11.1 | 1.31x | 1.36x | 39.0 to 38.7 dB | 0.0 dB |
+| portrait under a roof by day | 12.2 | 1.18x | 1.20x | 38.7 to 38.6 dB | -0.1 dB |
+
+What does not depend on the samples, the denoiser above all, takes about 0.2 s of every frame here.
+
+`--adaptive-threshold` trades the one for the other. A shot in which noise is spread evenly has little to gain: without a
+denoiser, `cinema_rain` needs nearly all of its 16 samples to look the same. A frame that is rendered in many parts of the
+shutter interval has few samples in each to choose from. Not with `--sampler blue-noise`, `--mode fast` or the CUDA backend.
 
 ### Caustics
 
@@ -385,7 +413,8 @@ quality of the frames: `S_c` means something for settings that pass the benchmar
 - `stage_ms` holds `build` and, with `--profile on` or on the CPU backend, every stage of the path
   tracer or every kernel of the fast mode. `fog_shadow` is the shadow rays that fog sends to lights, which the CPU backend
   counts as part of `medium`.
-- `mean_spp` counts the extra samples of the fast mode, `spp` does not.
+- `mean_spp` counts what was really taken: the extra samples of the fast mode, and with `--adaptive on` those that pixels
+  got on average. `spp` does not.
 - `mrays_per_sec` = (`path_rays` + `shadow_rays`) / `render_ms`.
 - `mean_luminance` is linear radiance before tone mapping.
 - `vertex_reupload_bytes` counts vertex data sent again for a mesh the backend already had. The

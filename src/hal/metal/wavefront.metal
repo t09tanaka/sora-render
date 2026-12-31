@@ -28,6 +28,14 @@ constant bool kWholeSurface = kLayers || kRoughGlass;  // eval_surface() instead
 constant bool kAov [[function_constant(kConstantAov)]];
 constant bool kBlueNoise [[function_constant(kConstantBlueNoise)]];
 constant bool kVerify [[function_constant(kConstantVerify)]];
+constant bool kAdaptive [[function_constant(kConstantAdaptive)]];
+
+static u32 nth_pixel(GpuWave w, u32 n) {
+    const u32 place = w.first_pixel + n;
+    return kAdaptive && w.pixels ? w.pixels[place] : place;
+}
+static u32 wave_pixel(GpuWave w, u32 path) { return nth_pixel(w, path / w.sample_count); }
+static u32 wave_sample(GpuWave w, u32 path) { return w.first_sample + path % w.sample_count; }
 
 // What kernels know about the scene.
 struct World {
@@ -44,7 +52,7 @@ static void add_radiance(device Vec3* radiance, u32 path, Vec3 value) {
     radiance[path] = current + value;
 }
 
-static Sample2 path_random(FrameParams frame, WaveParams wave, u32 path, u32 dimension) {
+static Sample2 path_random(FrameParams frame, GpuWave wave, u32 path, u32 dimension) {
     // Compiled apart, so that the other samplers do not pay for it.
     const u32 pixel = wave_pixel(wave, path), sample = wave_sample(wave, path);
     if (kBlueNoise) return sample_2d_pixel(kSamplerBlueNoise, frame.seed, pixel, frame.width, sample, dimension);
@@ -409,7 +417,7 @@ static Vec3 sky_radiance(World world, Sky sky, constant FrameParams& frame, Vec3
 }
 
 kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
-                   constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant GpuWave& wave [[buffer(kBufWave)]],
                    constant CameraMotion& motion [[buffer(kBufCameraMotion)]],
                    device float* time [[buffer(kBufTime)]],
                    device Vec3* throughput [[buffer(kBufThroughput)]],
@@ -466,11 +474,11 @@ kernel void raygen(constant FrameParams& frame [[buffer(kBufFrame)]],
 }
 
 // Puts the index of a ray on one of the lists of metal_types.h, if it is `wanted` there.
-static void list_ray(device u32* lists, u32 list, constant WaveParams& wave, device u32& count, u32 ray, bool wanted) {
+static void list_ray(device u32* lists, u32 list, constant GpuWave& wave, device u32& count, u32 ray, bool wanted) {
     const u32 place = append_simd((device atomic_uint*)&count, wanted ? 1u : 0u);
     if (wanted) lists[list * wave.pixel_count * wave.sample_count + place] = ray;
 }
-static u32 listed_ray(device const u32* lists, u32 list, constant WaveParams& wave, u32 place) {
+static u32 listed_ray(device const u32* lists, u32 list, constant GpuWave& wave, u32 place) {
     return lists[list * wave.pixel_count * wave.sample_count + place];
 }
 
@@ -500,7 +508,7 @@ kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
 // With kStillApart only past what stands still. The rays that may meet something else before that go to a queue of their own:
 // the others would wait for them.
 kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
-                      constant WaveParams& wave [[buffer(kBufWave)]],
+                      constant GpuWave& wave [[buffer(kBufWave)]],
                       constant StageParams& stage [[buffer(kBufStage)]],
                       device const float* time [[buffer(kBufTime)]],
                       device const RayItem* rays [[buffer(kBufRaysIn)]],
@@ -532,7 +540,7 @@ kernel void intersect(constant FrameParams& frame [[buffer(kBufFrame)]],
 
 // The rest of those rays.
 kernel void intersect_moving(constant FrameParams& frame [[buffer(kBufFrame)]],
-                             constant WaveParams& wave [[buffer(kBufWave)]],
+                             constant GpuWave& wave [[buffer(kBufWave)]],
                              constant StageParams& stage [[buffer(kBufStage)]],
                              device const float* time [[buffer(kBufTime)]],
                              device const RayItem* rays [[buffer(kBufRaysIn)]],
@@ -567,7 +575,7 @@ kernel void prepare_moving(device QueueState& queues [[buffer(kBufQueues)]]) {
 // One estimate of the light that a segment of length `end` scatters from lamps towards its start. Candidates are a point on
 // a lamp and one on the segment each. One is traced, chosen by the light that it would bring if nothing were in the way
 // (resampled importance sampling, Talbot et al. 2005): the shadow ray that is left to be traced, black if there is none.
-static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParams& frame, WaveParams wave, Fog fog, u32 depth,
+static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParams& frame, GpuWave wave, Fog fog, u32 depth,
                                RayItem ray, float end, float opacity, float t) {
     const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment, count = fog_candidates(depth);
     const Sample2 pick = path_random(frame, wave, path, dim + kDimMediumLight),
@@ -614,7 +622,7 @@ static ShadowRayItem fog_light(World world, LightNodes tree, constant FrameParam
 }
 
 // The same for the sun.
-static Vec3 fog_sun(Surfaces all, World world, constant FrameParams& frame, WaveParams wave, Fog fog, SkyLights sky, u32 depth,
+static Vec3 fog_sun(Surfaces all, World world, constant FrameParams& frame, GpuWave wave, Fog fog, SkyLights sky, u32 depth,
                     RayItem ray, float end, float opacity, float t, thread u32& shadow_rays) {
     const u32 path = ray.path_id, dim = kDimMedium + depth * kDimsPerSegment;
     const u32 count = fog_sun_samples(depth, frame.light_count > 0);
@@ -638,7 +646,7 @@ static Vec3 fog_sun(Surfaces all, World world, constant FrameParams& frame, Wave
 // threadgroup shares out those that do among as few of its threads as possible. Exists only for scenes with fog.
 [[max_total_threads_per_threadgroup(kMediumGroupSize)]]
 kernel void medium(constant FrameParams& frame [[buffer(kBufFrame)]],
-                   constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant GpuWave& wave [[buffer(kBufWave)]],
                    constant StageParams& stage [[buffer(kBufStage)]],
                    constant Fog& fog_params [[buffer(kBufFog)]],
                    device const float* time [[buffer(kBufTime)]],
@@ -711,7 +719,7 @@ kernel void prepare_fog(device QueueState& queues [[buffer(kBufQueues)]],
 // Light of the sun in the fog. A segment looks for it more than once, so one thread traces all of its rays: a path has a
 // single writer here as well.
 kernel void fog_sunlight(constant FrameParams& frame [[buffer(kBufFrame)]],
-                         constant WaveParams& wave [[buffer(kBufWave)]],
+                         constant GpuWave& wave [[buffer(kBufWave)]],
                          constant StageParams& stage [[buffer(kBufStage)]],
                          constant Fog& fog_params [[buffer(kBufFog)]],
                          device const float* time [[buffer(kBufTime)]],
@@ -765,7 +773,7 @@ static CurvedTriangle curved_triangle(device const GpuInstance& in, u32 primitiv
     return c;
 }
 
-static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave, constant StageParams& stage,
+static Scattering scatter(constant FrameParams& frame, constant GpuWave& wave, constant StageParams& stage,
                           RayItem ray, HitItem hit, device const float* time, device Vec3* throughputs,
                           device Vec3* radiance, device float* bsdf_pdf, device u32* media, device float* straight,
                           device RayCone* cones, device SurfaceAov* aov, constant Fog& fog, World world, Sky sky,
@@ -1050,7 +1058,7 @@ static Scattering scatter(constant FrameParams& frame, constant WaveParams& wave
 }
 
 kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
-                  constant WaveParams& wave [[buffer(kBufWave)]],
+                  constant GpuWave& wave [[buffer(kBufWave)]],
                   constant StageParams& stage [[buffer(kBufStage)]],
                   constant Fog& fog [[buffer(kBufFog)]],
                   device const float* time [[buffer(kBufTime)]],
@@ -1104,7 +1112,7 @@ kernel void shade(constant FrameParams& frame [[buffer(kBufFrame)]],
 
 // Delivers the light of a shadow ray that nothing but panes can hold up any more. The few that may have some to go through go
 // to a queue of their own: the others would wait for them.
-static void deliver(constant WaveParams& wave, constant StageParams& stage, ShadowRayItem s, u32 i, device Vec3* radiance,
+static void deliver(constant GpuWave& wave, constant StageParams& stage, ShadowRayItem s, u32 i, device Vec3* radiance,
                     device u32* lists, device QueueState& queues) {
     const bool panes = kPanes && may_meet(stage.pane_low, stage.pane_high, s.origin, s.direction, s.t_max);
     if (!panes) add_radiance(radiance, s.path_id, s.radiance);
@@ -1114,7 +1122,7 @@ static void deliver(constant WaveParams& wave, constant StageParams& stage, Shad
 // Shadow rays that surfaces have left, or fog. A path has at most one of either at a time, so radiance[path_id] has a single
 // writer. Like intersect(), it leaves those that may meet something that moves to another kernel.
 kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
-                   constant WaveParams& wave [[buffer(kBufWave)]],
+                   constant GpuWave& wave [[buffer(kBufWave)]],
                    constant StageParams& stage [[buffer(kBufStage)]],
                    device const float* time [[buffer(kBufTime)]],
                    device Vec3* radiance [[buffer(kBufRadiance)]],
@@ -1147,7 +1155,7 @@ kernel void shadow(constant FrameParams& frame [[buffer(kBufFrame)]],
 
 // The rest of the way of those rays, but for panes.
 kernel void shadow_moving(constant FrameParams& frame [[buffer(kBufFrame)]],
-                          constant WaveParams& wave [[buffer(kBufWave)]],
+                          constant GpuWave& wave [[buffer(kBufWave)]],
                           constant StageParams& stage [[buffer(kBufStage)]],
                           device Vec3* radiance [[buffer(kBufRadiance)]],
                           device const ShadowRayItem* shadows [[buffer(kBufShadows)]],
@@ -1177,7 +1185,7 @@ kernel void prepare_panes(device QueueState& queues [[buffer(kBufQueues)]]) {
 
 // The rest of the way of those rays.
 kernel void shadow_panes(constant FrameParams& frame [[buffer(kBufFrame)]],
-                         constant WaveParams& wave [[buffer(kBufWave)]],
+                         constant GpuWave& wave [[buffer(kBufWave)]],
                          constant StageParams& stage [[buffer(kBufStage)]],
                          device Vec3* radiance [[buffer(kBufRadiance)]],
                          device const ShadowRayItem* shadows [[buffer(kBufShadows)]],
@@ -1197,7 +1205,7 @@ kernel void shadow_panes(constant FrameParams& frame [[buffer(kBufFrame)]],
     if (!is_black(visible)) add_radiance(radiance, s.path_id, s.radiance * visible);
 }
 
-kernel void accumulate(constant WaveParams& wave [[buffer(kBufWave)]],
+kernel void accumulate(constant GpuWave& wave [[buffer(kBufWave)]],
                        device const Vec3* radiance [[buffer(kBufRadiance)]],
                        device Vec3* film [[buffer(kBufFilm)]],
                        device atomic_uint* stats [[buffer(kBufStats)]],
@@ -1214,15 +1222,35 @@ kernel void accumulate(constant WaveParams& wave [[buffer(kBufWave)]],
             sum = sum + c;
         }
     }
-    const u32 pixel = wave.first_pixel + local_pixel;
+    const u32 pixel = nth_pixel(wave, local_pixel);
     if (wave.first_sample > 0) sum = Vec3(film[pixel]) + sum;  // the first wave starts the film
     film[pixel] = sum;
     if (nans > 0) atomic_fetch_add_explicit(&stats[2], nans, memory_order_relaxed);
     if (infs > 0) atomic_fetch_add_explicit(&stats[3], infs, memory_order_relaxed);
 }
 
+// What the first samples of a pixel tell its neighbours, see adaptive.h. Compiled only for that, like the next one.
+kernel void measure_pilot(constant GpuWave& wave [[buffer(kBufWave)]],
+                          constant float& exposure_scale [[buffer(kBufStage)]],
+                          device const Vec3* radiance [[buffer(kBufRadiance)]],
+                          device float* pilot [[buffer(kBufPilot)]],
+                          u32 local_pixel [[thread_position_in_grid]]) {
+    const u32 pixel = wave.first_pixel + local_pixel;
+    float sum = wave.first_sample > 0 ? pilot[pixel] : 0.0f;
+    for (u32 s = 0; s < wave.sample_count; ++s)
+        sum += shown_sample(radiance[local_pixel * wave.sample_count + s], exposure_scale);
+    pilot[pixel] = sum;
+}
+
+// Turns the sums of the film into means.
+kernel void resolve_adaptive(device const u32* counts [[buffer(kBufSampleCounts)]],
+                             device Vec3* film [[buffer(kBufFilm)]],
+                             u32 pixel [[thread_position_in_grid]]) {
+    film[pixel] = Vec3(film[pixel]) / float(counts[pixel]);
+}
+
 // The same for what a denoiser needs. Compiled only when that is asked for.
-kernel void accumulate_aov(constant WaveParams& wave [[buffer(kBufWave)]],
+kernel void accumulate_aov(constant GpuWave& wave [[buffer(kBufWave)]],
                            device const SurfaceAov* paths [[buffer(kBufAov)]],
                            device SurfaceAov* film [[buffer(kBufAovFilm)]],
                            device atomic_uint* stats [[buffer(kBufStats)]],
@@ -1238,7 +1266,7 @@ kernel void accumulate_aov(constant WaveParams& wave [[buffer(kBufWave)]],
         sum.albedo = sum.albedo + a.albedo;
         sum.normal = sum.normal + a.normal;
     }
-    const u32 pixel = wave.first_pixel + local_pixel;
+    const u32 pixel = nth_pixel(wave, local_pixel);
     if (wave.first_sample > 0) {
         const SurfaceAov before = film[pixel];
         sum.albedo = Vec3(before.albedo) + sum.albedo;

@@ -307,6 +307,32 @@ the Fresnel reflectance, and by the absorption along the refracted path inside. 
   maps the disk into its overlap with a second one, the two `c * p` radii apart along the direction of the pixel,
   `p` being its distance from the centre of the picture as a part of that of the corners.
 
+### 4.1 Adaptive sampling
+
+Optional (`--adaptive on`, path tracing mode, Metal and CPU). Pixels then differ in their number of samples; the expected
+value of every one of them stays what it is without. `include/sora/shared/adaptive.h` defines it:
+
+- Every pixel takes samples `0 .. m - 1`, its pilot; `m` is `--adaptive-min-spp`. Pixel `p` goes on up to sample `n_p - 1` of
+  the same sequence and is the plain mean of its `n_p` samples, `m <= n_p <= --spp`.
+- `n_p` is a function of the pilots of the other pixels in the 7 x 7 square around `p`, **never of a sample of `p`**, and is
+  decided once. Pixels draw independent random numbers, so `n_p` is independent of the samples `X_pi` of `p`, and for every `n`
+
+      E[ (X_p0 + .. + X_p(n-1)) / n | n_p = n ] = (E[X_p0] + .. + E[X_p(n-1)]) / n = mu_p,
+
+  hence `E[pixel p] = mu_p` whatever the function. Two things would break this and are ruled out: a pixel that looks at its
+  own samples (it would stop where it has missed rare light, and come out too dark), and a second decision (the later
+  samples of a neighbour depend on its `n`, which depends on the pilot of `p`).
+- `--sampler blue-noise` shares its points out among neighbours, so their samples are not independent: refused.
+- The function: with `y_q` the mean over the pilot of `q` of the Rec. 709 luminance of the samples after exposure and AgX,
+  `v_p = m Var(y_q)` over the ring, `n_p = v_p / e^2`, rounded up to `m` plus a multiple of 4 (of 2 if `m < 4`; of more if
+  `--spp - m > 64`). `e` is `--adaptive-threshold`; exposure thus changes the noise of the linear image, but not its mean.
+- A single pixel that differs from all of its neighbours goes unnoticed by itself: it keeps the pilot and is noisier than
+  with `--spp` samples everywhere, not wrong. Its neighbours do see it.
+- Textures are blurred as with `--spp` samples (section 3.1), or the number of samples would show in the mean.
+- Albedo and normals of `SurfaceAov` are means over the same `n_p` samples.
+- A frame rendered in parts of the shutter interval decides for each part alone; the parts share `m` by their length, at
+  least one sample each.
+
 ## 5. Time
 
 Every path draws one `t` uniform in `[0, 1)`. All rays of that path — camera, scattered and
