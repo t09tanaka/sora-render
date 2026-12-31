@@ -604,7 +604,9 @@ int main(int argc, char** argv) {
         {"search", test_search},   {"tree", test_tree}, {"density", test_density},   {"nothing", test_nothing_to_do}, {"parity", test_parity},
         {"noise", test_noise},     {"unbiased_1", [] { test_unbiased(false); }}, {"unbiased_2", [] { test_unbiased(true); }}, {"way", test_what_is_on_the_way}, {"widths", test_widths}, {"memory", test_refusals_and_memory},
     };
+    bool any = false;
     for (const auto& [name, run] : parts)
-        if (only.empty() || only == name || (only == "other" && !std::string(name).starts_with("unbiased_"))) run();
+        if (only.empty() || only == name || (only == "other" && !std::string(name).starts_with("unbiased_"))) run(), any = true;
+    CHECK(any);  // a name that no part has is a mistake
     return test::finish();
 }
