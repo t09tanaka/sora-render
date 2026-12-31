@@ -32,10 +32,26 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run Metal core, cinema, and memory guard tests (28/59)
+      - name: Run Metal core, cinema, and memory guard tests (27/59)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-          ctest --test-dir build --output-on-failure -R '^(film|furnace|statistics|parity|scene_sync|time|memory_guard|cinema|layers|scene_file|gltf_loader|cli_scene_file|camera_optics|film_and_lens|cinema_lighting|motion_blur|assets_mip_bevel|scene_compose|cli_shutter_angle|aov_and_exr|gltf_extensions_refit|sun_godrays|manifold_nee|studio|shadow_stages|light_tree|adaptive|portable_image)$'
+          ctest --test-dir build --output-on-failure -R '^(film|furnace|statistics|parity|scene_sync|time|memory_guard|cinema|layers|scene_file|gltf_loader|cli_scene_file|camera_optics|film_and_lens|cinema_lighting|motion_blur|assets_mip_bevel|scene_compose|cli_shutter_angle|aov_and_exr|gltf_extensions_refit|sun_godrays|studio|shadow_stages|light_tree|adaptive|portable_image)$'
+
+  # Takes nine minutes on an M1, more than all the others of metal-core together.
+  metal-mirrors:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build
+        run: |
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run the test of light samples by way of mirrors (1/59)
+        run: |
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+          ctest --test-dir build --output-on-failure -R '^manifold_nee$'
 
   metal-fast:
     runs-on: macos-latest

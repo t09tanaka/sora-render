@@ -252,6 +252,7 @@ private:
     }
 
     void allocate(std::uint32_t capacity) {
+        pixel_.resize(capacity);
         time_.resize(capacity);
         throughput_.resize(capacity);
         radiance_.resize(capacity);
@@ -312,14 +313,13 @@ private:
     std::uint32_t nth_pixel(const WaveParams& w, std::uint32_t n) const {
         return extra_ ? listed_[w.first_pixel + n] : w.first_pixel + n;
     }
-    std::uint32_t pixel_of(const WaveParams& w, std::uint32_t path) const { return nth_pixel(w, path / w.sample_count); }
 
     Sample2 random(const WaveParams& w, std::uint32_t path, std::uint32_t dimension) const {
-        return sample_2d_pixel(frame_.sampler, frame_.seed, pixel_of(w, path), frame_.width, wave_sample(w, path), dimension);
+        return sample_2d_pixel(frame_.sampler, frame_.seed, pixel_[path], frame_.width, wave_sample(w, path), dimension);
     }
 
     void raygen(const WaveParams& w, std::uint32_t path) {
-        const std::uint32_t pixel = pixel_of(w, path);
+        const std::uint32_t pixel = pixel_[path] = nth_pixel(w, path / w.sample_count);
         const Sample2 film = random(w, path, kDimFilm);
         const float x = static_cast<float>(pixel % frame_.width) + film.x;
         const float y = static_cast<float>(pixel / frame_.width) + film.y;
@@ -416,7 +416,7 @@ private:
         std::uint32_t pixel, sample, segment;
     };
     RayName ray_name(const WaveParams& w, std::uint32_t path, std::uint32_t segment) const {
-        return {pixel_of(w, path), wave_sample(w, path), segment};
+        return {pixel_[path], wave_sample(w, path), segment};
     }
 
     // Closest hit farther away than `from`, or any hit when `any` is set, in the world at shutter time t.
@@ -1117,6 +1117,7 @@ private:
     CameraMotion camera_motion_{};
     std::uint32_t features_ = 0;
     Fog fog_{};
+    std::vector<std::uint32_t> pixel_;  // of every path
     std::vector<float> time_;  // PathTimeSOA: the single source of truth for every ray's time
     std::vector<Vec3> throughput_, radiance_;
     std::vector<float> bsdf_pdf_;
