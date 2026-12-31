@@ -203,10 +203,13 @@ void mirrors_do_not_smear(hal::RenderBackend& backend) {
         const std::function<SceneDelta(std::uint32_t)> cases[] = {
             kNothing,
             [&](std::uint32_t k) { SceneDelta d; return d.set_camera(camera_at_x(0.1f * static_cast<float>(k))); },
-            [&](std::uint32_t k) { SceneDelta d; return d.set_transform(mirror, upright(0.0025f * static_cast<float>(k))); }};
+            [&](std::uint32_t k) { SceneDelta d; return d.set_transform(mirror, upright(0.0002f + 0.0005f * static_cast<float>(k))); }};
         for (int i = 0; i < 3; ++i) {
-            const Frames plain = render(backend, program.session, settings(4, false), 3, cases[i]);
-            const Frames reused = render(backend, program.session, settings(4, true), 3, cases[i]);
+            hal::RenderConfig c = settings(1, false);
+            c.width = c.height = 4 * kSize;  // so many that half a thousandth of a radian is seen, which is less than a packed normal tells
+            const Frames plain = render(backend, program.session, c, 3, cases[i]);
+            c.temporal = true;
+            const Frames reused = render(backend, program.session, c, 3, cases[i]);
             CHECK((reused[2].linear == plain[2].linear) == (i != 0));
         }
     }

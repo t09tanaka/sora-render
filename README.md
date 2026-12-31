@@ -204,7 +204,8 @@ The shots of the table above, again against 16 samples everywhere, without the f
 | portrait under a roof by day | 0.05 | 9.7 | 1.37x | 38.7 to 38.6 dB | 1.18x, 38.6 dB |
 | street at night, lamps in fog | 0.035 | 6.1 | 1.50x | 37.8 to 37.5 dB | 1.60x, 37.4 dB |
 
-- It pays off by day, where the threshold may go up to 0.04 or 0.05. In fog and at night it is hardly worth its time.
+- It pays off by day, where the threshold may go up to 0.04 or 0.05. Look at fine detail while the camera moves: over 12 frames
+  of the town, a few tiles lose more of it than the gates allow. In fog and at night it is hardly worth its time.
 - `--spp 8 --temporal on` is 1.7 times as fast as 16 samples, but not as good: 0.4 to 0.6 dB less in these shots, 1.1 dB in
   `cinema_rain`. The samples are better spent where the noise is.
 - Mirrors, wet ground and glass reuse nothing while the camera moves, or reflections would smear.
