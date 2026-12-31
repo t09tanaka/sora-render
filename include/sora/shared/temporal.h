@@ -51,6 +51,9 @@ SORA_HD FilmPoint film_position(CameraBasis c, LensOptics o, Vec3 p, float width
     return f;
 }
 
+// Do two pixels show the same instance, or both of them none?
+SORA_HD bool same_thing(u32 a, u32 b) { return same_instance(a, b) && (a == kNoSurface) == (b == kNoSurface); }
+
 // Does the old pixel show the surface that was at `position` with the normal of `surface`, `distance` away from the camera?
 SORA_HD bool shows_surface(SeenSurface old, Vec3 position, u32 surface, float distance) {
     if (surface == kNoSurface || old.surface == kNoSurface) return surface == old.surface;
@@ -107,9 +110,10 @@ SORA_CONSTANT float kReusedFrames = 4.0f;
 SORA_CONSTANT float kResampled = 0.7f;
 
 // Mirrors and glass show something that does not move along with them. Such a surface keeps its light only while the eye
-// stays where it is, give or take this many pixels as seen from the surface.
+// and the surface stay where they are, give or take what this many pixels are from the camera to the surface.
 SORA_CONSTANT float kGlossyShift = 0.25f;
 SORA_HD bool is_glossy(Material m) {
+    // With the values of its textures at the point in question.
     return m.transmission > 0.0f || m.roughness < 0.4f || (m.clearcoat > 0.0f && m.clearcoat_roughness < 0.4f);
 }
 SORA_HD float glossy_memory(float shift) { return f_clamp(2.0f - shift / kGlossyShift, 0.0f, 1.0f); }

@@ -6,6 +6,7 @@
 
 #include "hal/cpu_ref/parallel.hpp"
 #include "hal/render_backend.hpp"
+#include "sora/shared/texture.h"
 
 namespace sora::hal {
 
@@ -19,7 +20,8 @@ struct Traveller {
     const scene::Mesh* old_mesh;  // null if it was not there, or was made of other triangles
     Affine now, before;
     std::uint32_t slot;
-    bool glossy;
+    scene::MaterialDesc material;
+    const scene::TextureDesc* roughness;  // or null
 };
 
 std::vector<Traveller> travellers(const SeenFrame& seen, const scene::SceneState* last, float last_time) {
@@ -28,8 +30,9 @@ std::vector<Traveller> travellers(const SeenFrame& seen, const scene::SceneState
     for (const scene::DrawInstance& in : scene::build_draw_list(state).instances) {
         const auto& slot = state.instances[in.slot];
         const scene::MeshState& mesh = *state.meshes[in.mesh].value;
-        Traveller t{mesh.data.get(), nullptr, place_at(in.transform, seen.time), {}, in.slot,
-                    is_glossy(*state.materials[in.material].value)};
+        const scene::MaterialDesc& material = *state.materials[in.material].value;
+        Traveller t{mesh.data.get(), nullptr, place_at(in.transform, seen.time), {}, in.slot, material,
+                    material.roughness_tex == kNoTexture ? nullptr : state.textures[material.roughness_tex].value->data.get()};
         if (last && in.slot < last->instances.size() && last->instances[in.slot].generation == slot.generation &&
             last->instances[in.slot].value && scene::is_drawn(*last->instances[in.slot].value)) {
             const scene::Instance& old = *last->instances[in.slot].value;
@@ -44,9 +47,28 @@ std::vector<Traveller> travellers(const SeenFrame& seen, const scene::SceneState
     return list;
 }
 
-Vec3 at_hit(const std::vector<Vec3>& values, const std::vector<std::uint32_t>& indices, const HitItem& hit) {
+template <class T>
+T at_hit(const std::vector<T>& values, const std::vector<std::uint32_t>& indices, const HitItem& hit) {
     const std::uint32_t* i = &indices[std::size_t{hit.primitive} * 3];
     return values[i[0]] * (1.0f - hit.b1 - hit.b2) + values[i[1]] * hit.b1 + values[i[2]] * hit.b2;
+}
+
+// The green channel of the nearest texel, which tells well enough whether something is wet or dry.
+float roughness_at(const scene::TextureDesc& texture, Vec2 uv) {
+    const auto index = [](float x, std::uint32_t n) {
+        return std::min(static_cast<std::uint32_t>((x - std::floor(x)) * static_cast<float>(n)), n - 1);
+    };
+    const std::size_t i = (std::size_t{index(uv.y, texture.height)} * texture.width + index(uv.x, texture.width)) * 4 + 1;
+    if (!texture.linear.empty()) return texture.linear[i];
+    if (!texture.srgb8.empty()) return srgb_to_linear(static_cast<float>(texture.srgb8[i]) / 255.0f);
+    return static_cast<float>(texture.unorm8[i]) / 255.0f;
+}
+
+bool glossy_at(const Traveller& t, const HitItem& hit) {
+    if (!t.roughness) return is_glossy(t.material);
+    scene::MaterialDesc m = t.material;
+    m.roughness *= roughness_at(*t.roughness, t.mesh->uvs.empty() ? Vec2{0.0f, 0.0f} : at_hit(t.mesh->uvs, t.mesh->indices, hit));
+    return is_glossy(m);
 }
 
 Vec3 normal_at(const scene::Mesh& mesh, const Affine& m, const HitItem& hit) {
@@ -104,9 +126,11 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
             if (!t.old_mesh) return;
             before = surface_at(*t.old_mesh, t.before, hit, t.slot, last_eye);
             distance = length(before.position - last_eye);
-            if (t.glossy) {
+            if (glossy_at(t, hit)) {
                 const Vec3 shift = (view.camera.position - now.position) - (last_eye - before.position);
-                memory = glossy_memory(length(shift) / distance * height / (2.0f * length(view.camera.up)));
+                // A mirror that turns turns the image in it by twice the angle.
+                const float turn = 2.0f * length(surface_normal(now.surface) - surface_normal(before.surface));
+                memory = glossy_memory((length(shift) / distance + turn) * height / (2.0f * length(view.camera.up)));
             }
         }
         const FilmPoint film = film_position(view_.camera, view_.optics, before.position, width, height);
@@ -150,7 +174,7 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
             const int x = static_cast<int>(i % width_), y = static_cast<int>(i / width_);
             for (int v = std::max(y - 1, 0); v <= std::min(y + 1, h - 1); ++v)
                 for (int u = std::max(x - 1, 0); u <= std::min(x + 1, w - 1); ++u)
-                    if (!same_instance(next_seen_[pixel_at(u, v)].surface, now.surface)) return;
+                    if (!same_thing(next_seen_[pixel_at(u, v)].surface, now.surface)) return;
         }
         old_light_[i] = {sum / weight, f_min(light_samples, most * memory) * kept};
         if (!between) return;
@@ -204,7 +228,7 @@ void TemporalHistory::accumulate(const RenderConfig& config, const SeenFrame& se
             for (int v = std::max(y - kRegionRadius, 0); v <= std::min(y + kRegionRadius, h - 1); ++v)
                 for (int u = std::max(x - kRegionRadius, 0); u <= std::min(x + kRegionRadius, w - 1); ++u) {
                     const std::size_t j = static_cast<std::size_t>(v) * width_ + static_cast<std::size_t>(u);
-                    if (old_light_[j].samples > 0.0f && same_instance(next_seen_[j].surface, next_seen_[i].surface)) use(j, u - x, v - y);
+                    if (old_light_[j].samples > 0.0f && same_thing(next_seen_[j].surface, next_seen_[i].surface)) use(j, u - x, v - y);
                 }
         };
         RegionLight region = no_region();

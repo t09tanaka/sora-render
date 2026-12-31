@@ -291,7 +291,10 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
         const scene::Snapshot snapshot = session.commit(part(0.0f, 1.0f));
         const UploadStats upload = backend.upload_snapshot(snapshot);
         backend.render(config, out);
-        if (!config.temporal) return upload;
+        if (!config.temporal) {
+            backend.history.forget();
+            return upload;
+        }
         const auto start = std::chrono::steady_clock::now();
         SeenFrame seen;
         look_at_middle(backend, config, snapshot, 0.0f, 1.0f, seen);

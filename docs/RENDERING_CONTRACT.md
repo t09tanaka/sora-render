@@ -353,7 +353,10 @@ render references with it. `include/sora/shared/temporal.h` has the arithmetic a
   or bilinearly where some of the sixteen show something else. If one of the four is more than 8 times as bright as the others,
   the nearest is taken instead, so that a dot stays a dot and keeps its light. What has not moved is taken as it is.
 - **How much it counts.** The mean of old and new light is weighted by samples. Old light counts for four frames at most, for 0.7 times
-  as much each time it is taken from between pixels, and for less where a glossy surface has moved relative to the eye, whose reflections do not move along with it.
+  as much each time it is taken from between pixels, and for less or nothing where a surface that reflects or refracts clearly
+  has moved or turned relative to the eye, as what it shows does not move along with it: glass, and roughness below 0.4,
+  textures included, of the surface or its coat. With adaptive sampling every pixel of a frame counts for `--spp`, however many
+  samples it took, as that number depends on the light around it.
 - **Light that changes.** In 5 x 5 and 3 x 3 pixels of the same surface, the mean of new minus old light is compared with its
   standard error. Beyond that, old light counts for no more samples than would be equally far off by noise, and is clamped to
   2.5 standard deviations of the new light around it, the more so the less it counts. Both happen on the scale

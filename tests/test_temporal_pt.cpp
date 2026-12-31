@@ -187,6 +187,31 @@ void the_camera_moves(hal::RenderBackend& backend) {
     }
 }
 
+// What a mirror shows does not move along with it, whether the eye moves or the mirror turns where it stands. That it is one
+// may also be written in a texture.
+void mirrors_do_not_smear(hal::RenderBackend& backend) {
+    for (const bool textured : {false, true}) {
+        Builder b;
+        MaterialDesc polished = make_material(vec3(0.9f), textured ? 1.0f : 0.1f, 1.0f);
+        if (textured) polished.roughness_tex = b.texture(compact({1, 1, {0.0f, 0.2f, 0.0f, 1.0f}, {}}));
+        const auto upright = [](float turn) { return still(translation({0, 0.8f, 0}) * rotation_y(turn) * rotation_x(0.5f * kPi) * scaling(vec3(4.0f))); };
+        const auto mirror = b.instance(b.mesh(make_quad()), b.material(polished), upright(0.0f).open);
+        b.instance(b.mesh(make_box()), b.material(make_material({0.9f, 0.05f, 0.05f}, 0.9f)), translation({0.8f, 0.8f, 7.0f}));
+        b.delta.set_environment(vec3(0.5f));
+        b.delta.set_camera(camera_at_x(0.0f));
+        const Program program = b.finish();
+        const std::function<SceneDelta(std::uint32_t)> cases[] = {
+            kNothing,
+            [&](std::uint32_t k) { SceneDelta d; return d.set_camera(camera_at_x(0.1f * static_cast<float>(k))); },
+            [&](std::uint32_t k) { SceneDelta d; return d.set_transform(mirror, upright(0.02f * static_cast<float>(k))); }};
+        for (int i = 0; i < 3; ++i) {
+            const Frames plain = render(backend, program.session, settings(4, false), 3, cases[i]);
+            const Frames reused = render(backend, program.session, settings(4, true), 3, cases[i]);
+            CHECK((reused[2].linear == plain[2].linear) == (i != 0));
+        }
+    }
+}
+
 // Clamps that treat dark and bright noise differently darken an image a little in every frame.
 void no_drift(hal::RenderBackend& backend) {
     for (const Lighting lighting : {kSoftLamp, kSparkles}) {
@@ -347,6 +372,7 @@ int main() {
     for (hal::RenderBackend* backend : {metal.get(), cpu.get()}) {
         no_ghost_behind_a_moving_box(*backend);
         the_history_is_private(*backend);
+        mirrors_do_not_smear(*backend);
         off_means_off(*backend);
     }
     shadows_do_not_lag(*metal);

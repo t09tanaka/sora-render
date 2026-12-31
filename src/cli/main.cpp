@@ -149,7 +149,7 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --temporal <on|off>          pt mode: frames of a sequence also count the light that the ones before have gathered on
                                the same surfaces, where it has not changed. Less noise for the same --spp, but no
                                longer without bias. Needs metal or cpu. Default: off
-  --temporal-first-spp <n>     samples of the first frame, which has nothing to reuse, never adaptive;
+  --temporal-first-spp <n>     samples of the first of several frames, which has nothing to reuse, never adaptive;
                                default: twice --spp, or --spp with --adaptive on
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
@@ -464,6 +464,7 @@ Options parse(int argc, char** argv) {
         !(o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
           o.out_normal.empty() && o.out_clay.empty() && o.export_scene.empty()))
         throw UsageError{"--contact-sheet writes its own image; ask for others in a run of their own"};
+    if (!o.contact_sheet.empty() && o.temporal.value_or(false)) throw UsageError{"--contact-sheet has no frames before it to reuse"};
     if (quick) {
         // 16:9, whichever side is given.
         if (!width_given) o.config.width = height_given ? (o.config.height * 16 + 4) / 9 : 400;
@@ -851,7 +852,9 @@ int run(Options o, Report& report) {
         sora::hal::MemoryDemand demand;
         if (gltf) demand = sora::io::memory_demand(*gltf);
         demand.images = std::min(range.count, sora::io::FrameWriter::kImages);
-        preflight.memory = backend->estimate_memory(o.config, state, demand);
+        sora::hal::RenderConfig largest = o.config;
+        largest.spp = std::max(o.config.spp, first_spp);
+        preflight.memory = backend->estimate_memory(largest, state, demand);
         if (preflight.memory && !preflight.memory->fits())
             preflight.warnings.push_back(
                 "this may need " + std::to_string(preflight.memory->total() >> 20) + " MiB of GPU memory, more than the " +
@@ -916,7 +919,11 @@ int run(Options o, Report& report) {
     const auto upload_start = Clock::now();
     info.initial_upload = backend->upload_snapshot(program.session.current());
     const auto compile_start = Clock::now();
-    backend->prepare(o.config);
+    {
+        sora::hal::RenderConfig prepared = o.config;
+        prepared.aov = o.config.aov || o.config.temporal;  // as render_in_steps() does it
+        backend->prepare(prepared);
+    }
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = setup_ms + ms_since(upload_start);  // charged to the first frame only
 

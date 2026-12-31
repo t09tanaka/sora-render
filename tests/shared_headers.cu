@@ -99,10 +99,10 @@ __attribute__((device)) sora::u32 use_adaptive(sora::Vec3 c, sora::u32 n) {
 __attribute__((device)) sora::Vec3 use_temporal(sora::SeenSurface s, sora::GatheredGuides g, sora::Vec3 now, float x) {
     const sora::FilmPoint at = sora::film_position(sora::CameraBasis{}, sora::LensOptics{}, s.position, 8.0f, 8.0f);
     const sora::FilmCell cell = sora::film_cell(at.x);
-    const sora::RegionLight r = sora::add_pixel(sora::no_region(), 0, 0, now, s.position, x);
+    const sora::RegionLight r = sora::add_pixel(sora::no_region(), 0, 0, x, now.x);
     const float samples = sora::samples_after_change(r, 4.0f, x) * sora::same_guides(g.aov, g.aov) *
                           sora::catmull_rom(cell.past, 1) * sora::glossy_memory(x);
-    return sora::shows_surface(s, s.position, s.surface, x) ? sora::clamp_to_region(r, now, x) * samples : now;
+    return sora::shows_surface(s, s.position, s.surface, x) ? sora::clamp_to_region(sora::add_light(sora::no_range(), now, x), now, x) * samples : now;
 }
 
 struct OneTexel {

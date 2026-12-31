@@ -608,6 +608,8 @@ class Images(unittest.TestCase):
             if not args:
                 plain = pixels
             self.assertEqual(pixels[1:] == plain[1:], "on" not in args)
+        sheet = self.run_cli("--temporal", "on", "--contact-sheet", str(self.dir / "sheet.png"))
+        self.assertEqual(sheet.returncode, 2, sheet.stderr)
         # The first frame is the whole image that it would be without the others.
         run = self.run_cli("--spp", "4", "--frames", "2", "--temporal", "on", "--adaptive", "on", "--adaptive-min-spp", "2",
                            "--adaptive-threshold", "9", "--diagnostics-json", str(report))
