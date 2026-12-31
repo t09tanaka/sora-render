@@ -569,6 +569,10 @@ class Images(unittest.TestCase):
                               (("--adaptive", "on", "--adaptive-min-spp", "0"), "at least 1"),
                               (("--adaptive-threshold", "0.05"), "need --adaptive on"),
                               (("--adaptive", "on", "--adaptive-threshold", "-1"), "--adaptive-threshold"),
+                              (("--mode", "fast", "--temporal", "on"), "--mode pt"),
+                              (("--temporal-first-spp", "8"), "need"),
+                              (("--temporal", "on", "--temporal-first-spp", "0"), "at least 1"),
+                              (("--temporal", "maybe"), "--temporal"),
                               (("--mode", "fast", "--sampler", "blue-noise"), "--mode pt"),
                               (("--sampler", "halton"), "expects pcg, sobol or blue-noise"),
                               (("--denoise", "on"), "--mode fast"),
@@ -588,6 +592,29 @@ class Images(unittest.TestCase):
             self.assertEqual(stats["spp"], 16)
             self.assertTrue(least <= stats["mean_spp"] <= most, (args, stats["mean_spp"]))
             self.assertEqual("adaptive_threshold" in stats, bool(args))
+
+    def test_temporal_reuse(self):
+        report = self.dir / "temporal.json"
+        for args, first, others in (((), 4, 4), (("--temporal", "on"), 8, 4), (("--temporal", "off"), 4, 4),
+                                    (("--temporal", "on", "--temporal-first-spp", "5"), 5, 4)):
+            images = [self.dir / f"temporal_{k:04d}.bin" for k in range(3)]
+            run = self.run_cli("--spp", "4", "--frames", "3", *args, "--out-hdr", str(self.dir / "temporal.bin"),
+                               "--diagnostics-json", str(report))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            frames = json.loads(report.read_text())["frames"]
+            self.assertEqual([f["mean_spp"] for f in frames], [first, others, others], args)
+            self.assertEqual([f.get("temporal", False) for f in frames], ["on" in args] * 3)
+            pixels = [image.read_bytes() for image in images]
+            if not args:
+                plain = pixels
+            self.assertEqual(pixels[1:] == plain[1:], "on" not in args)
+        sheet = self.run_cli("--temporal", "on", "--contact-sheet", str(self.dir / "sheet.png"))
+        self.assertEqual(sheet.returncode, 2, sheet.stderr)
+        # The first frame is the whole image that it would be without the others.
+        run = self.run_cli("--spp", "4", "--frames", "2", "--temporal", "on", "--adaptive", "on", "--adaptive-min-spp", "2",
+                           "--adaptive-threshold", "9", "--diagnostics-json", str(report))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([f["mean_spp"] for f in json.loads(report.read_text())["frames"]], [4, 2])
 
     def test_samplers(self):
         images = {}

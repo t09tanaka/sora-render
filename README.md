@@ -93,6 +93,8 @@ python3 examples/make_night_drive.py out/night_drive.glb
 | `--manifold-nee` | `off` (default) or `on`: `pt` also aims at small lamps and the sun by way of glossy surfaces, see [below](#caustics); Metal and CPU |
 | `--adaptive` | `off` (default) or `on`: `pt` takes `--spp` samples only where neighbouring pixels differ, and fewer elsewhere. The mean of every pixel is the same, see [below](#adaptive-sampling); Metal and CPU |
 | `--adaptive-min-spp`, `--adaptive-threshold` | with `--adaptive on`: samples that every pixel gets, default 4, and the noise to aim at, default 0.02, or 0.035 with `--denoise oidn` |
+| `--temporal` | `off` (default) or `on`: in a sequence, `pt` also counts the light that the frames before have gathered on the same surfaces, see [below](#reuse-of-the-frames-before). Less noise, but with a bias; Metal and CPU |
+| `--temporal-first-spp` | with `--temporal on`: samples of the first frame, which has nothing to reuse; default twice `--spp`, or `--spp` with `--adaptive on` |
 | `--restir`, `--denoise` | `on` (default) or `off`, parts of the fast mode; `--denoise oidn` is for `pt`, see below |
 | `--width`, `--height` | default 1280 x 720 |
 | `--spp` | samples per pixel, default 16, or 1 in the `fast` mode, which takes at most 1024 |
@@ -181,6 +183,34 @@ What does not depend on the samples, the denoiser above all, takes about 0.2 s o
 `--adaptive-threshold` trades the one for the other. A shot in which noise is spread evenly has little to gain: without a
 denoiser, `cinema_rain` needs nearly all of its 16 samples to look the same. A frame that is rendered in many parts of the
 shutter interval has few samples in each to choose from. Not with `--sampler blue-noise`, `--mode fast` or the CUDA backend.
+
+### Reuse of the frames before
+
+With `--temporal on`, each frame of a sequence also counts what up to four frames before it gathered on the same surfaces,
+wherever things and the camera have moved to since. Unlike all else in this mode that is a filter with a bias: it judges by
+the noise whether light has changed, and may be a little late. Section 4.2 of the [contract](docs/RENDERING_CONTRACT.md) says
+what it does, so do not render references with it. It is made to go with `--adaptive on` and a denoiser:
+
+```sh
+./build/sora-cli --gltf scene.glb --spp 16 --adaptive on --adaptive-threshold 0.04 --temporal on --denoise oidn \
+    --frames 48 --out out/scene.png
+```
+
+The shots of the table above, again against 16 samples everywhere, without the first frame of each:
+
+| shot | `--adaptive-threshold` | samples per pixel | speed, M6 | PSNR | the same without reuse, at 0.035 |
+|---|---|---|---|---|---|
+| town by day | 0.04 | 10.0 | 1.37x | 38.9 to 39.1 dB | 1.33x, 38.7 dB |
+| portrait under a roof by day | 0.05 | 9.7 | 1.37x | 38.7 to 38.6 dB | 1.18x, 38.6 dB |
+| street at night, lamps in fog | 0.035 | 6.1 | 1.50x | 37.8 to 37.5 dB | 1.60x, 37.4 dB |
+
+- It pays off by day, where the threshold may go up to 0.04 or 0.05. Look at fine detail while the camera moves: over 12 frames
+  of the town, a few tiles lose more of it than the gates allow. In fog and at night it is hardly worth its time.
+- `--spp 8 --temporal on` is 1.7 times as fast as 16 samples, but not as good: 0.4 to 0.6 dB less in these shots, 1.1 dB in
+  `cinema_rain`. The samples are better spent where the noise is.
+- Mirrors, wet ground and glass reuse nothing while the camera moves, or reflections would smear.
+- Frames depend on those before them. A shot that is split up for several machines starts anew in every part.
+- It adds about 50 ms to a frame of 1080 x 1920 and 140 bytes of host memory per pixel, 280 MiB there.
 
 ### Caustics
 

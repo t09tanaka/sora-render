@@ -146,6 +146,11 @@ constexpr const char* kUsage = R"(usage: sora-cli (--scene <name> | --scene-file
   --adaptive-threshold <e>     noise at which a pixel is done, as a standard error on the scale of the displayed
                                image from 0 to 1, default: 0.02, or 0.035 with --denoise oidn. Lower is slower
                                and cleaner
+  --temporal <on|off>          pt mode: frames of a sequence also count the light that the ones before have gathered on
+                               the same surfaces, where it has not changed. Less noise for the same --spp, but no
+                               longer without bias. Needs metal or cpu. Default: off
+  --temporal-first-spp <n>     samples of the first of several frames, which has nothing to reuse, never adaptive;
+                               default: twice --spp, or --spp with --adaptive on
   --profile <on|off>           time every stage (pt) or kernel (fast), which costs some speed;
                                default: off
   --batch <jobs.json>          renders the shots of an array of jobs in one process, one after another, and keeps
@@ -198,8 +203,8 @@ struct Options {
     std::vector<std::string> subject;
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree, adaptive;
-    std::optional<std::uint32_t> sampler, texture_filter_spp, adaptive_min_spp;
+    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree, adaptive, temporal;
+    std::optional<std::uint32_t> sampler, texture_filter_spp, adaptive_min_spp, temporal_first_spp;
     std::optional<float> adaptive_threshold;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
@@ -421,6 +426,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--adaptive") o.adaptive = parse_switch(flag, value);
         else if (flag == "--adaptive-min-spp") o.adaptive_min_spp = parse_count(flag, value);
         else if (flag == "--adaptive-threshold") o.adaptive_threshold = parse_non_negative(flag, value);
+        else if (flag == "--temporal") o.temporal = parse_switch(flag, value);
+        else if (flag == "--temporal-first-spp") o.temporal_first_spp = parse_count(flag, value);
         else if (flag == "--texture-filter-spp") o.texture_filter_spp = parse_count(flag, value);
         else if (flag == "--sampler") o.sampler = parse_sampler(value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
@@ -457,13 +464,14 @@ Options parse(int argc, char** argv) {
         !(o.out.empty() && o.out_qoi.empty() && o.out_hdr.empty() && o.out_exr.empty() && o.out_albedo.empty() &&
           o.out_normal.empty() && o.out_clay.empty() && o.export_scene.empty()))
         throw UsageError{"--contact-sheet writes its own image; ask for others in a run of their own"};
+    if (!o.contact_sheet.empty() && o.temporal.value_or(false)) throw UsageError{"--contact-sheet has no frames before it to reuse"};
     if (quick) {
         // 16:9, whichever side is given.
         if (!width_given) o.config.width = height_given ? (o.config.height * 16 + 4) / 9 : 400;
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
                               o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
-                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler || o.adaptive;
+                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler || o.adaptive || o.temporal;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -512,6 +520,11 @@ Options parse(int argc, char** argv) {
     if (o.adaptive_min_spp && *o.adaptive_min_spp == 0) throw UsageError{"--adaptive-min-spp must be at least 1"};
     o.config.adaptive_min_spp = o.adaptive_min_spp.value_or(o.config.adaptive_min_spp);
     o.config.adaptive_threshold = o.adaptive_threshold.value_or(o.oidn ? 0.035f : o.config.adaptive_threshold);
+    o.config.temporal = o.temporal.value_or(false);
+    if (o.temporal && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--temporal needs --mode pt; the fast mode always reuses the frames before"};
+    if (o.temporal_first_spp && !o.config.temporal) throw UsageError{"--temporal-first-spp needs --temporal on"};
+    if (o.temporal_first_spp == 0u) throw UsageError{"--temporal-first-spp must be at least 1"};
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)
@@ -789,6 +802,9 @@ int run(Options o, Report& report) {
 
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
+    // The first frame has no others to reuse, and takes more samples instead. Textures are to look the same in all of them.
+    const std::uint32_t first_spp = o.config.temporal && range.count > 1 ? o.temporal_first_spp.value_or((o.config.adaptive ? 1 : 2) * o.config.spp) : 0;
+    if (o.config.temporal && o.config.texture_filter_spp == 0) o.config.texture_filter_spp = o.config.spp;
 
     sora::io::Preflight preflight;
     preflight.warnings = scene.warnings;
@@ -836,7 +852,9 @@ int run(Options o, Report& report) {
         sora::hal::MemoryDemand demand;
         if (gltf) demand = sora::io::memory_demand(*gltf);
         demand.images = std::min(range.count, sora::io::FrameWriter::kImages);
-        preflight.memory = backend->estimate_memory(o.config, state, demand);
+        sora::hal::RenderConfig largest = o.config;
+        largest.spp = std::max(o.config.spp, first_spp);
+        preflight.memory = backend->estimate_memory(largest, state, demand);
         if (preflight.memory && !preflight.memory->fits())
             preflight.warnings.push_back(
                 "this may need " + std::to_string(preflight.memory->total() >> 20) + " MiB of GPU memory, more than the " +
@@ -901,7 +919,11 @@ int run(Options o, Report& report) {
     const auto upload_start = Clock::now();
     info.initial_upload = backend->upload_snapshot(program.session.current());
     const auto compile_start = Clock::now();
-    backend->prepare(o.config);
+    {
+        sora::hal::RenderConfig prepared = o.config;
+        prepared.aov = o.config.aov || o.config.temporal;  // as render_in_steps() does it
+        backend->prepare(prepared);
+    }
     info.setup_ms = setup_ms + ms_since(compile_start);
     double startup_ms = setup_ms + ms_since(upload_start);  // charged to the first frame only
 
@@ -948,8 +970,13 @@ int run(Options o, Report& report) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
         if (tracked) info.config.seed = o.config.seed + k;  // fresh noise every frame, as in an animation
+        if (k == begin && first_spp != 0) {
+            info.config.spp = first_spp;
+            info.config.adaptive = false;
+        }
         info.config.continues = k > begin;
         info.config.hidden = k < range.first;
+        info.config.undeveloped = o.oidn;
         sora::hal::RenderOutput output = writer.acquire();
 
         const auto frame_start = Clock::now();

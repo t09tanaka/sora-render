@@ -91,6 +91,7 @@ public:
         validate(c);
         if (has_optics(c.look))
             throw std::invalid_argument("the cuda backend has no bloom, halation, vignette or chromatic aberration");
+        if (c.temporal) throw std::invalid_argument("the cuda backend has no temporal reuse in the path tracing mode");
         if (c.aov) throw std::invalid_argument("the cuda backend has no albedo and normal images");
         if (c.adaptive) throw std::invalid_argument("the cuda backend has no adaptive sampling");
         if (c.manifold_nee) throw std::invalid_argument("the cuda backend has no light samples by way of mirrors");

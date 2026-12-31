@@ -32,6 +32,7 @@ struct Pipelines {
     id<MTLComputePipelineState> prepare_moving, intersect_moving, shadow_moving;  // nil without kFeatureStillApart
     id<MTLComputePipelineState> accumulate_aov;  // nil unless the images of SurfaceAov are wanted
     id<MTLComputePipelineState> measure_pilot, resolve_adaptive;  // nil without adaptive sampling
+    id<MTLComputePipelineState> see;  // nil without temporal reuse
 };
 
 // Waves in one command buffer: enough to keep the GPU busy, few enough to let other programs draw in
@@ -80,13 +81,15 @@ public:
             }
             if (config.mode == RenderMode::kFast) fast_.prepare(scene_.moving(), features & kFastFeatures);
             else pipelines_ = compile(scene_.moving(), features, config.aov, config.sampler == kSamplerBlueNoise, config.verify,
-                                      samples_adaptively(config));
+                                      samples_adaptively(config), config.temporal);
         }
     }
 
-    std::optional<MemoryEstimate> estimate_memory(const RenderConfig& config, const scene::SceneState& state,
+    std::optional<MemoryEstimate> estimate_memory(const RenderConfig& asked, const scene::SceneState& state,
                                                   const MemoryDemand& demand) override {
         @autoreleasepool {
+            RenderConfig config = asked;
+            config.aov = asked.aov || asked.temporal;  // see render_in_steps()
             validate(config);
             MemoryEstimate sum;
             sum.budget = context_.memory_budget();
@@ -117,6 +120,9 @@ public:
             sum.path_state = path_bytes(wave.pixel_count * wave.sample_count, features, config.aov);
             sum.framebuffers += MetalContext::buffer_size(aov_entries(std::uint64_t{config.width} * config.height, config.aov) *
                                                           sizeof(SurfaceAov));
+            const std::uint64_t pixels = std::uint64_t{config.width} * config.height;
+            if (config.temporal)  // what the host keeps is in the same memory
+                sum.framebuffers += MetalContext::buffer_size(pixels * sizeof(HitItem)) + TemporalHistory::bytes(pixels);
             if (samples_adaptively(config)) sum.framebuffers += adaptive_bytes(std::uint64_t{config.width} * config.height);
             return sum;
         }
@@ -140,6 +146,39 @@ public:
             context_.track_memory();
             out.stats.peak_gpu_bytes = context_.peak_bytes();
             out.stats.render_ms = ms_since(start);
+        }
+    }
+
+    std::span<const HitItem> seen_surfaces(const RenderConfig& config, float shutter_t) override {
+        @autoreleasepool {
+            validate(config);
+            if (!scene_.state()) throw std::logic_error("seen_surfaces() called before upload_snapshot()");
+            RenderConfig wanted = config;
+            wanted.temporal = true;
+            prepare(wanted);
+            const std::size_t pixels = std::size_t{config.width} * config.height;
+            if (!seen_ || seen_.length < pixels * sizeof(HitItem))
+                seen_ = context_.buffer(pixels * sizeof(HitItem), MTLResourceStorageModeShared);
+            frame_ = make_frame_params(config, *scene_.state(), scene_.light_count());
+            camera_motion_ = scene::camera_motion(scene_.state()->camera);
+            set_stage(0);
+            id<MTLCommandBuffer> commands = [context_.queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+            [e setBytes:&frame_ length:sizeof frame_ atIndex:kBufFrame];
+            [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
+            [e setBytes:&camera_motion_ length:sizeof camera_motion_ atIndex:kBufCameraMotion];
+            [e setBytes:&shutter_t length:sizeof shutter_t atIndex:kBufTime];
+            [e setBuffer:seen_ offset:0 atIndex:kBufHits];
+            [e setBuffer:scene_.instances offset:0 atIndex:kBufInstances];
+            [e setBuffer:scene_.materials offset:0 atIndex:kBufMaterials];
+            [e setBuffer:scene_.lights offset:0 atIndex:kBufLights];
+            [e setBuffer:scene_.textures offset:0 atIndex:kBufTextures];
+            scene_.bind_tlas(e, kBufTlas, (features_ & kFeatureStillApart) != 0);
+            dispatch(e, pipelines_.see, pixels);
+            [e endEncoding];
+            [commands commit];
+            wait_for(commands);
+            return {contents<HitItem>(seen_), pixels};
         }
     }
 
@@ -169,10 +208,11 @@ private:
     }
 
     // Kernels contain only what the scene needs, so that nobody pays for what others use.
-    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise, bool verify, bool adaptive) {
+    const Pipelines& compile(bool moving, std::uint32_t features, bool aov, bool blue_noise, bool verify, bool adaptive,
+                             bool temporal) {
         features_ = features;
         aov_wanted_ = aov;
-        Pipelines& p = compiled_[{moving, features, aov, blue_noise, verify, adaptive}];
+        Pipelines& p = compiled_[{moving, features, aov, blue_noise, verify, adaptive, temporal}];
         if (p.accumulate) return p;
         if (!libraries_[moving])
             libraries_[moving] = context_.compile(kWavefrontShader, MetalContext::Math::kStrict, moving);
@@ -195,7 +235,8 @@ private:
              make_if(mirrors, @"prepare_mirrors"), make_if(mirrors, @"trace_mirrors"),
              make_if(apart, @"prepare_moving"), make_if(apart, @"intersect_moving"), make_if(apart, @"shadow_moving"),
              make_if(aov, @"accumulate_aov"),
-             make_if(adaptive, @"measure_pilot"), make_if(adaptive, @"resolve_adaptive")};
+             make_if(adaptive, @"measure_pilot"), make_if(adaptive, @"resolve_adaptive"),
+             make_if(temporal, @"see")};
         return p;
     }
 
@@ -398,10 +439,13 @@ private:
     void set_wave(id<MTLComputeCommandEncoder> e) {
         [e setBytes:&wave_ length:sizeof wave_ atIndex:kBufWave];
     }
-    void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
+    void set_stage(std::uint32_t depth) {
         stage_ = {depth, depth & 1u, 0, scene_.panes().low, scene_.panes().high,
                   light_tree_.gpuAddress, light_trails_.gpuAddress, light_vertices_.gpuAddress,
                   scene_.still_tlas().gpuResourceID._impl, scene_.moving_box().low, scene_.moving_box().high};
+    }
+    void set_depth(id<MTLComputeCommandEncoder> e, std::uint32_t depth) {
+        set_stage(depth);
         [e setBytes:&stage_ length:sizeof stage_ atIndex:kBufStage];
         [e setBuffer:rays_[stage_.in_queue] offset:0 atIndex:kBufRaysIn];
         [e setBuffer:rays_[stage_.in_queue ^ 1u] offset:0 atIndex:kBufRaysOut];
@@ -582,14 +626,15 @@ private:
     Presenter presenter_{context_};
     FastRenderer fast_{context_};
     id<MTLLibrary> libraries_[2];  // [scene moves within the shutter]
-    // By that, the features, aov, blue_noise, verify and adaptive.
-    std::map<std::tuple<bool, std::uint32_t, bool, bool, bool, bool>, Pipelines> compiled_;
+    // By that, the features, aov, blue_noise, verify, adaptive and temporal.
+    std::map<std::tuple<bool, std::uint32_t, bool, bool, bool, bool, bool>, Pipelines> compiled_;
 
     std::uint32_t capacity_ = 0, film_pixels_ = 0;
     id<MTLBuffer> time_, throughput_, radiance_, bsdf_pdf_, medium_, straight_, cones_, rays_[2], hits_, shadows_, queues_, film_;
     id<MTLBuffer> aov_, aov_film_;  // SurfaceAov by path and by pixel, one entry each unless asked for
     id<MTLBuffer> mirror_paths_, mirror_jobs_;  // by path, nil until a scene needs them
     id<MTLBuffer> pilot_, sample_counts_, listed_pixels_;  // see adaptive_bytes(), nil until they are wanted
+    id<MTLBuffer> seen_;  // HitItem by pixel, nil until it is wanted
     // Of the scene.
     id<MTLBuffer> mirror_nodes_, mirror_triangles_, mirror_instances_;
     id<MTLBuffer> light_tree_, light_trails_;  // LightNode and u32, nil until they are wanted
