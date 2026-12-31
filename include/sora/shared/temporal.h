@@ -93,6 +93,13 @@ SORA_HD Vec3 to_range(Vec3 c, float exposure) {
 }
 SORA_HD Vec3 from_range(Vec3 c, float exposure) { return c / (f_max(1.0f - max_component(c), 1e-6f) * exposure); }
 
+// Is the brightest of `count` pixels a dot that a rare bright path has left? Such a dot moves on as it is. A mean would make a
+// spot of it, which the denoiser does not know for noise.
+SORA_HD bool is_lone_dot(float brightest, float sum, float count, float exposure) {
+    const float others = count - 1.0f;
+    return brightest * others > 8.0f * (sum - brightest + others * 0.02f / exposure);
+}
+
 // How many frames the light of a surface may be remembered for, and what tells the denoiser about it.
 SORA_CONSTANT float kReusedFrames = 4.0f;
 // What is left of its samples each time it is taken from between pixels. That spreads the errors of a pixel over those next to

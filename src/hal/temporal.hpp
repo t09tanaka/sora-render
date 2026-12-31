@@ -37,7 +37,7 @@ private:
         CameraBasis camera;
         LensOptics optics;
     };
-    void reproject(const SeenFrame& seen, const View& view, float samples);
+    void reproject(const SeenFrame& seen, const View& view, float samples, float exposure);
 
     std::shared_ptr<const scene::SceneState> state_;  // of the last frame, null without one
     float time_ = 0.0f;

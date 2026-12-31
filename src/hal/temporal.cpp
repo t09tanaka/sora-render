@@ -76,7 +76,7 @@ std::uint64_t TemporalHistory::bytes(std::uint64_t pixels) {
 }
 
 // Fills in old_light_ and old_guides_ for the pixels of the new frame, with no samples where there is nothing to reuse.
-void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float samples) {
+void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float samples, float exposure) {
     const float width = static_cast<float>(width_), height = static_cast<float>(height_);
     const int w = static_cast<int>(width_), h = static_cast<int>(height_);
     const auto pixel_at = [&](int x, int y) { return static_cast<std::size_t>(y) * width_ + static_cast<std::size_t>(x); };
@@ -121,6 +121,8 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
         Vec3 sum = vec3(0.0f), low = vec3(1e30f), high = vec3(0.0f);
         SurfaceAov aov = no_aov();
         float weight = 0.0f, light_samples = 0.0f, guide_samples = 0.0f;
+        float brightest = 0.0f, luminances = 0.0f, shown = 0.0f, nearest_share = 0.0f;
+        Vec3 nearest = vec3(0.0f);
         for (int k = 0; k < 4; ++k) {
             const int x = cx.first + (k & 1), y = cy.first + (k >> 1);
             const float share = ((k & 1) != 0 ? cx.past : 1.0f - cx.past) * ((k >> 1) != 0 ? cy.past : 1.0f - cy.past);
@@ -130,6 +132,10 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
             const Vec3 c = light.radiance;
             weight += share;
             sum = sum + c * share;
+            brightest = f_max(brightest, luminance(c));
+            luminances += luminance(c);
+            shown += 1.0f;
+            if (share > nearest_share) nearest_share = share, nearest = c;
             aov = aov + guides.aov * share;
             light_samples += light.samples * share;
             guide_samples += guides.samples * share;
@@ -147,7 +153,12 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
                     if (!same_instance(next_seen_[pixel_at(u, v)].surface, now.surface)) return;
         }
         old_light_[i] = {sum / weight, f_min(light_samples, most * memory) * kept};
-        if (!between || weight < 0.999f) return;
+        if (!between) return;
+        if (is_lone_dot(brightest, luminances, shown, exposure)) {
+            old_light_[i].radiance = nearest;
+            return;
+        }
+        if (weight < 0.999f) return;
         // Sharper, if all of the sixteen show the surface, but never beyond the four.
         Vec3 sharp = vec3(0.0f);
         for (int k = 0; k < 16; ++k) {
@@ -174,7 +185,7 @@ void TemporalHistory::accumulate(const RenderConfig& config, const SeenFrame& se
     const FrameParams frame = make_frame_params(config, *seen.state, 0);
     const View view{camera_at(frame.camera, scene::camera_motion(seen.state->camera), seen.time), frame.optics};
     const float samples = static_cast<float>(config.spp), exposure = frame.exposure_scale;
-    reproject(seen, view, samples);
+    reproject(seen, view, samples, exposure);
 
     const int w = static_cast<int>(width_), h = static_cast<int>(height_);
     parallel_for(static_cast<std::uint32_t>(pixels), [&](std::uint32_t i) {
