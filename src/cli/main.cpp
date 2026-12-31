@@ -969,6 +969,7 @@ int run(Options o, Report& report) {
         }
         info.config.continues = k > begin;
         info.config.hidden = k < range.first;
+        info.config.undeveloped = o.oidn;
         sora::hal::RenderOutput output = writer.acquire();
 
         const auto frame_start = Clock::now();

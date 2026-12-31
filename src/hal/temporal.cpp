@@ -137,8 +137,8 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
             high = vec3(f_max(high.x, c.x), f_max(high.y, c.y), f_max(high.z, c.z));
         }
         if (!(weight > 0.01f)) return;
-        const float most = kReusedFrames * samples;
-        old_guides_[i] = {aov * (1.0f / weight), f_min(guide_samples, most)};
+        const float most = kReusedFrames * samples, kept = between ? kResampled : 1.0f;
+        old_guides_[i] = {aov * (1.0f / weight), f_min(guide_samples, most) * kept};
         if (between) {
             // The middle of a pixel does not tell how much of it an outline covers, and that has changed.
             const int x = static_cast<int>(i % width_), y = static_cast<int>(i / width_);
@@ -146,7 +146,7 @@ void TemporalHistory::reproject(const SeenFrame& seen, const View& view, float s
                 for (int u = std::max(x - 1, 0); u <= std::min(x + 1, w - 1); ++u)
                     if (!same_instance(next_seen_[pixel_at(u, v)].surface, now.surface)) return;
         }
-        old_light_[i] = {sum / weight, f_min(light_samples, most * memory)};
+        old_light_[i] = {sum / weight, f_min(light_samples, most * memory) * kept};
         if (!between || weight < 0.999f) return;
         // Sharper, if all of the sixteen show the surface, but never beyond the four.
         Vec3 sharp = vec3(0.0f);
@@ -189,16 +189,27 @@ void TemporalHistory::accumulate(const RenderConfig& config, const SeenFrame& se
         if (!(old.samples * same > 0.0f)) return;
 
         const int x = static_cast<int>(i % width_), y = static_cast<int>(i / width_);
+        const auto each_around = [&](const auto& use) {  // of the same surface, with old light
+            for (int v = std::max(y - kRegionRadius, 0); v <= std::min(y + kRegionRadius, h - 1); ++v)
+                for (int u = std::max(x - kRegionRadius, 0); u <= std::min(x + kRegionRadius, w - 1); ++u) {
+                    const std::size_t j = static_cast<std::size_t>(v) * width_ + static_cast<std::size_t>(u);
+                    if (old_light_[j].samples > 0.0f && same_instance(next_seen_[j].surface, next_seen_[i].surface)) use(j, u - x, v - y);
+                }
+        };
         RegionLight region = no_region();
-        for (int v = std::max(y - kRegionRadius, 0); v <= std::min(y + kRegionRadius, h - 1); ++v)
-            for (int u = std::max(x - kRegionRadius, 0); u <= std::min(x + kRegionRadius, w - 1); ++u) {
-                const std::size_t j = static_cast<std::size_t>(v) * width_ + static_cast<std::size_t>(u);
-                if (old_light_[j].samples > 0.0f && same_instance(next_seen_[j].surface, next_seen_[i].surface))
-                    region = add_pixel(region, u - x, v - y, out.linear[j], old_light_[j].radiance, exposure);
-            }
-        old.samples = f_min(old.samples, samples_after_change(region, samples, exposure)) * same;
+        each_around([&](std::size_t j, int dx, int dy) {
+            const float before = luminance(old_light_[j].radiance);
+            region = add_pixel(region, dx, dy, before, luminance(out.linear[j]) - before);
+        });
+        const float limit = samples_after_change(region, samples, exposure);
+        if (limit < old.samples) {
+            RegionRange range = no_range();
+            each_around([&](std::size_t j, int, int) { range = add_light(range, out.linear[j], exposure); });
+            old.radiance = lerp(clamp_to_region(range, old.radiance, exposure), old.radiance, limit / old.samples);
+        }
+        old.samples = f_min(old.samples, limit) * same;
         const float total = old.samples + samples;
-        light_[i] = {lerp(now, clamp_to_region(region, old.radiance, exposure), old.samples / total), total};
+        light_[i] = {lerp(now, old.radiance, old.samples / total), total};
     });
     parallel_for(static_cast<std::uint32_t>(pixels), [&](std::uint32_t i) {
         out.linear[i] = light_[i].radiance;

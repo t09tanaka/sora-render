@@ -4,7 +4,7 @@ This document is the *definition* of the image `sora-render` computes. The produ
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this
 text, never against each other. The oracle covers opaque, untextured scenes in clear air; everything
 else (sections 2.1, 3.1 to 3.8, 9, environment maps and the sun) is tested against closed-form results. All quantities are linear, scene-referred RGB. Sections 1 to 7
-and 9 define the reference mode (`--mode pt`); section 8 says what the fast mode may do differently.
+and 9 define the reference mode (`--mode pt`), but for section 4.2, which is optional and has a bias; section 8 says what the fast mode may do differently.
 
 ## 1. Geometry
 
@@ -332,6 +332,41 @@ value of every one of them stays what it is without. `include/sora/shared/adapti
 - Albedo and normals of `SurfaceAov` are means over the same `n_p` samples.
 - A frame rendered in parts of the shutter interval decides for each part alone; the parts share `m` by their length, at
   least one sample each.
+
+### 4.2 Reuse of the frames before
+
+Optional (`--temporal on`, path tracing mode, Metal and CPU), for sequences. **This is a filter with a bias, not an estimator of
+the image that the rest of sections 1 to 7 defines**, and the only part of the reference mode of which that is true. Without
+the option, which is the default, no bit of an image depends on it, and all that is said of the expected value holds. Do not
+render references with it. `include/sora/shared/temporal.h` has the arithmetic and `src/hal/temporal.cpp` the steps:
+
+- **Once per frame**, on the finished linear image, after all parts of the shutter interval are added up and before any
+  denoiser, look or tone mapping. What is kept for the next frame is this image and nothing that is made of it later.
+- **Motion.** One ray through the middle of each pixel, by a pinhole at the middle of the shutter interval, finds the triangle
+  there. The same point of the same triangle in the frame before, with the points and the transform that it had at the middle
+  of its interval, seen by the camera of that time, is where the old light is taken from. The sky moves with the camera alone.
+- **Same surface.** An old pixel counts only if it shows the same instance from the same side, with a normal within 26 degrees,
+  within 0.5% of the distance from the tangent plane. Nothing is reused of instances that are new or whose triangles
+  have changed, outside of the picture, or between sky and surface. A pixel next to an outline takes no old light if the image
+  has moved by a part of a pixel, as the share of the pixel that the outline covers has changed.
+- **Between pixels** the old light is interpolated by Catmull-Rom splines, within the range of the four pixels around the place,
+  or bilinearly where some of the sixteen show something else. What has not moved is taken as it is.
+- **How much it counts.** The mean of old and new light is weighted by samples. Old light counts for four frames at most, and for
+  less where a glossy surface has moved relative to the eye, whose reflections do not move along with it.
+- **Light that changes.** In 5 x 5 and 3 x 3 pixels of the same surface, the mean of new minus old light is compared with its
+  standard error. Beyond that, old light counts for no more samples than would be equally far off by noise, and is clamped to
+  2.5 standard deviations of the new light around it, the more so the less it counts. Both happen on the scale
+  `x / (1 + x)`, or in relation to the light there is, not in linear light.
+- **Rare bright paths** are not changes. Where one or two pixels make up the difference and the noise allows no judgement, old light
+  is left alone. A clamp that always applies would cut off such paths, and darken an image that lives on them by 40%.
+- Albedo and normals of `SurfaceAov` are averaged in the same way, but outlast changes of the light. They are not reused where they
+  differ from the new ones.
+- A frame that does not continue another one, by a cut or another size, is the plain image to the bit. `sora-cli` gives the
+  first frame of a sequence more samples (`--temporal-first-spp`) and none of section 4.1.
+
+What remains: light that changes by less than the noise lags behind by up to four frames, and what moves in a mirror or behind
+glass, or thinner than a pixel, may smear a little. With `--adaptive on`, the samples of a pixel are chosen as in 4.1, without
+regard to what is reused.
 
 ## 5. Time
 

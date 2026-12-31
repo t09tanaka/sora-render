@@ -95,6 +95,9 @@ SORA_HD Vec3 from_range(Vec3 c, float exposure) { return c / (f_max(1.0f - max_c
 
 // How many frames the light of a surface may be remembered for, and what tells the denoiser about it.
 SORA_CONSTANT float kReusedFrames = 4.0f;
+// What is left of its samples each time it is taken from between pixels. That spreads the errors of a pixel over those next to
+// it, where the denoiser no longer knows them for noise, and they would add up for as long as the camera moves.
+SORA_CONSTANT float kResampled = 0.7f;
 
 // Mirrors and glass show something that does not move along with them. Such a surface keeps its light only while the eye
 // stays where it is, give or take this many pixels as seen from the surface.
@@ -136,28 +139,23 @@ SORA_HD float change_variance(LightChange c) {
 struct RegionLight {
     LightChange all, middle;  // 5 x 5 and 3 x 3 pixels
     LightChange corner[4];    // 3 x 3 pixels each, with the pixel itself in their corners
-    float old_light;
-    Vec3 sum, squares;  // of the new light, in range
+    float old_light, fourth;  // sums of the old light and of the fourth powers of all differences
 };
 SORA_HD RegionLight no_region() {
     RegionLight r;
     r.all = r.middle = r.corner[0] = r.corner[1] = r.corner[2] = r.corner[3] = no_change();
-    r.old_light = 0.0f;
-    r.sum = r.squares = vec3(0.0f);
+    r.old_light = r.fourth = 0.0f;
     return r;
 }
-// The pixel at (dx, dy) from the one in question.
-SORA_HD RegionLight add_pixel(RegionLight r, int dx, int dy, Vec3 now, Vec3 before, float exposure) {
-    const float old_light = luminance(before), difference = luminance(now) - old_light;
+// The pixel at (dx, dy) from the one in question, with the luminance of its old light and the new minus the old one.
+SORA_HD RegionLight add_pixel(RegionLight r, int dx, int dy, float old_light, float difference) {
     r.old_light += old_light;
     r.all = add_change(r.all, difference);
+    r.fourth += difference * difference * difference * difference;
     if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) r.middle = add_change(r.middle, difference);
     for (int k = 0; k < 4; ++k)
         if (((k & 1) != 0 ? dx >= 0 : dx <= 0) && ((k & 2) != 0 ? dy >= 0 : dy <= 0))
             r.corner[k] = add_change(r.corner[k], difference);
-    const Vec3 c = to_range(now, exposure);
-    r.sum = r.sum + c;
-    r.squares = r.squares + c * c;
     return r;
 }
 
@@ -172,8 +170,11 @@ SORA_HD float samples_after_change(RegionLight r, float samples, float exposure)
     // In relation to the light that there is. Differences in what is shown as black do not matter.
     const float scale = 1.0f / (r.old_light / r.all.count + 0.02f / exposure), scale2 = scale * scale;
     const float tolerance2 = 1e-4f;
-    // A change of the whole region, by more than the standard error of its mean.
     const float noise = change_variance(r.all) * scale2, wide = mean_change(r.all) * scale;
+    // Where less than three pixels make up the difference, and the rest cannot tell the mean to better than a third, a rare
+    // bright path was found or not. To take each of them for a change would darken an image that lives on such paths.
+    if (noise > 0.1f * r.all.count && r.all.squares * r.all.squares < 3.0f * r.fourth) return 1e9f;
+    // A change of the whole region, by more than the standard error of its mean.
     const float limit = worth_of_old_light(wide * wide - noise / r.all.count - tolerance2, noise, samples);
     // And one of the pixel and those next to it, such as the edge of a shadow. That is noise in the variance above, but there
     // is a corner that it has not reached. The least of four variances is about half of the true one.
@@ -185,9 +186,28 @@ SORA_HD float samples_after_change(RegionLight r, float samples, float exposure)
     const float near = mean_change(r.middle) * scale;
     return f_min(limit, worth_of_old_light(near * near - 9.0f * quiet / r.middle.count - tolerance2, quiet, samples));
 }
-// The old light, no farther from the new light around it than that varies.
-SORA_HD Vec3 clamp_to_region(RegionLight r, Vec3 old_light, float exposure) {
-    const Vec3 mean = r.sum / r.all.count, variance = r.squares / r.all.count - mean * mean;
+// The new light around a pixel, in range.
+struct RegionRange {
+    Vec3 sum, squares;
+    float count;
+};
+SORA_HD RegionRange no_range() {
+    RegionRange r;
+    r.sum = r.squares = vec3(0.0f);
+    r.count = 0.0f;
+    return r;
+}
+SORA_HD RegionRange add_light(RegionRange r, Vec3 now, float exposure) {
+    const Vec3 c = to_range(now, exposure);
+    r.sum = r.sum + c;
+    r.squares = r.squares + c * c;
+    r.count += 1.0f;
+    return r;
+}
+// The old light, no farther from the new light around it than that varies. A bias, as noise is not symmetrical: only for light
+// that has changed.
+SORA_HD Vec3 clamp_to_region(RegionRange r, Vec3 old_light, float exposure) {
+    const Vec3 mean = r.sum / r.count, variance = r.squares / r.count - mean * mean;
     const Vec3 reach = vec3(f_sqrt(f_max(variance.x, 0.0f)), f_sqrt(f_max(variance.y, 0.0f)), f_sqrt(f_max(variance.z, 0.0f))) * 2.5f;
     const Vec3 c = to_range(old_light, exposure);
     const Vec3 kept = vec3(f_clamp(c.x, f_max(mean.x - reach.x, 0.0f), mean.x + reach.x),

@@ -284,7 +284,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
         if (config.temporal) backend.history.accumulate(config, seen, out);
         else backend.history.forget();
         if (!asked.aov) out.albedo = out.normal = {};
-        develop(config, camera, out);
+        if (!config.undeveloped) develop(config, camera, out);
     };
     backend.begin_interval(first == PartOrder::kMiddleFirst ? static_cast<std::uint32_t>(parts.size()) : 1u);
     if (parts.size() == 1) {

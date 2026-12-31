@@ -72,6 +72,9 @@ struct RenderConfig {
     std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
+    // The caller changes the linear image and calls develop() itself: render_in_steps() may leave out the displayed one.
+    bool undeveloped = false;
+
     bool continues = false;  // this frame follows the backend's previous one; false forgets all history, if the mode has any
 
     // Fast mode only.
