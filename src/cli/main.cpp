@@ -797,7 +797,7 @@ int run(Options o, Report& report) {
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
     // The first frame has no others to reuse, and takes more samples instead. Textures are to look the same in all of them.
-    const std::uint32_t first_spp = o.config.temporal && range.count > 1 ? o.temporal_first_spp.value_or(2 * o.config.spp) : o.config.spp;
+    const std::uint32_t first_spp = o.config.temporal && range.count > 1 ? o.temporal_first_spp.value_or((o.config.adaptive ? 1 : 2) * o.config.spp) : 0;
     if (o.config.temporal && o.config.texture_filter_spp == 0) o.config.texture_filter_spp = o.config.spp;
 
     sora::io::Preflight preflight;
@@ -958,7 +958,10 @@ int run(Options o, Report& report) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
         if (tracked) info.config.seed = o.config.seed + k;  // fresh noise every frame, as in an animation
-        if (k == begin) info.config.spp = first_spp;
+        if (k == begin && first_spp != 0) {
+            info.config.spp = first_spp;
+            info.config.adaptive = false;
+        }
         info.config.continues = k > begin;
         info.config.hidden = k < range.first;
         sora::hal::RenderOutput output = writer.acquire();

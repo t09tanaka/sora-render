@@ -24,10 +24,10 @@ struct SeenFrame {
 
 class TemporalHistory {
 public:
-    void forget();
-    // Mixes the gathered light of the frames before into out.linear, unless `config.continues` is false or the image has
-    // another size, and keeps the result for the next frame. Nobody else ever sees that copy: what a denoiser or a look makes
-    // of out.linear does not come back.
+    void forget() { state_ = nullptr; }
+    // Mixes what the frames before have gathered into the linear, albedo and normal images, unless `config.continues` is false
+    // or they have another size, and keeps the result for the next frame. Nobody else ever sees that copy: what a denoiser or
+    // a look makes of the image does not come back.
     void accumulate(const RenderConfig& config, const SeenFrame& seen, RenderOutput& out);
     // Memory that it takes for so many pixels.
     static std::uint64_t bytes(std::uint64_t pixels);
@@ -37,12 +37,16 @@ private:
         CameraBasis camera;
         LensOptics optics;
     };
+    void reproject(const SeenFrame& seen, const View& view, float samples);
+
     std::shared_ptr<const scene::SceneState> state_;  // of the last frame, null without one
     float time_ = 0.0f;
     View view_{};
     std::uint32_t width_ = 0, height_ = 0;
     std::vector<SeenSurface> seen_, next_seen_;
-    std::vector<GatheredLight> light_, old_;  // of the last frame, and that where the pixels of this one were
+    // Of the last frame by its pixels, and the same by those of the new one.
+    std::vector<GatheredLight> light_, old_light_;
+    std::vector<GatheredGuides> guides_, old_guides_;
 };
 
 }  // namespace sora::hal

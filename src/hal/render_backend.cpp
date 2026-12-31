@@ -282,6 +282,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
     config.aov = asked.aov || asked.temporal;  // which tells by them what is in a pixel
     const auto finish = [&](const CameraBasis& camera, const SeenFrame& seen) {
         if (config.temporal) backend.history.accumulate(config, seen, out);
+        else backend.history.forget();
         if (!asked.aov) out.albedo = out.normal = {};
         develop(config, camera, out);
     };
