@@ -309,17 +309,22 @@ std::vector<std::pair<const char*, Setup>> setups() {
     return all;
 }
 
-void test_unbiased() {
+// Most of the time goes here, so it is in two halves, which another machine can take at the same time.
+void test_unbiased(bool second) {
     std::printf("the same mean as without\n");
     constexpr int kSize = 48;
-    std::uint32_t seed = 0;  // others for every scene, or they would all err in the same direction
-    for (const auto& [name, setup] : setups()) {
+    constexpr std::uint32_t kFirstHalf = 3;
+    const auto all = setups();
+    for (std::uint32_t i = second ? kFirstHalf : 0; i < (second ? all.size() : kFirstHalf); ++i) {
+        const auto& [name, setup] = all[i];
+        const std::uint32_t seed = i;  // others for every scene, or they would all err in the same direction
         const Snapshot snapshot = build(setup);
         metal->upload_snapshot(snapshot);
         const auto plain = test::replicate_backend(*metal, settings(kSize, setup.plain_spp, 4, false), 16, 100 + 1000 * seed);
-        const auto mirrored = test::replicate_backend(*metal, settings(kSize, 4096, 4, true), 16, 500 + 1000 * seed++);
+        const auto mirrored = test::replicate_backend(*metal, settings(kSize, 4096, 4, true), 16, 500 + 1000 * seed);
         test::compare(std::string("  ") + name, kSize, kSize, mirrored, plain);
     }
+    if (!second) return;
     // The CPU on its own, against the GPU.
     const Snapshot snapshot = build({.light = Light::kBoth, .lamp_size = 0.05f, .aside = true});
     metal->upload_snapshot(snapshot);
@@ -590,16 +595,16 @@ void test_refusals_and_memory() {
 
 }  // namespace
 
-// Every part, or only the one that is named. They do not depend on each other.
+// Every part, or only the one that is named, or with "other" all but the unbiased_* ones. They do not depend on each other.
 int main(int argc, char** argv) {
     metal = hal::make_metal_backend();
     cpu = hal::make_cpu_backend();
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char*, void (*)()> parts[] = {
         {"search", test_search},   {"tree", test_tree}, {"density", test_density},   {"nothing", test_nothing_to_do}, {"parity", test_parity},
-        {"noise", test_noise},     {"unbiased", test_unbiased}, {"way", test_what_is_on_the_way}, {"widths", test_widths}, {"memory", test_refusals_and_memory},
+        {"noise", test_noise},     {"unbiased_1", [] { test_unbiased(false); }}, {"unbiased_2", [] { test_unbiased(true); }}, {"way", test_what_is_on_the_way}, {"widths", test_widths}, {"memory", test_refusals_and_memory},
     };
     for (const auto& [name, run] : parts)
-        if (only.empty() || only == name) run();
+        if (only.empty() || only == name || (only == "other" && !std::string(name).starts_with("unbiased_"))) run();
     return test::finish();
 }

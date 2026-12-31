@@ -17,7 +17,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run CPU, syntax, and CUDA-host tests (22/59)
+      - name: Run CPU, syntax, and CUDA-host tests (22/61)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(shared|restir|filter|qoi|frame_writer|scene_export|cuda_bvh|skinning|ai_director|temporal_check|asset_cache|scene_load|image_qa|oracle_independence|cuda_compile_only|cuda_backend_syntax|cuda_bvh_syntax|cuda_wavefront_syntax|cuda_fast_syntax|cuda_backend|cuda_fast|cli_usage_error)$'
@@ -32,15 +32,19 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run Metal core, cinema, and memory guard tests (27/59)
+      - name: Run Metal core, cinema, and memory guard tests (27/61)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(film|furnace|statistics|parity|scene_sync|time|memory_guard|cinema|layers|scene_file|gltf_loader|cli_scene_file|camera_optics|film_and_lens|cinema_lighting|motion_blur|assets_mip_bevel|scene_compose|cli_shutter_angle|aov_and_exr|gltf_extensions_refit|sun_godrays|studio|shadow_stages|light_tree|adaptive|portable_image)$'
 
-  # Takes nine minutes on an M1, more than all the others of metal-core together.
+  # Nine minutes on an M1 together, as much as the whole of metal-core.
   metal-mirrors:
     runs-on: macos-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tests: ["manifold_nee|manifold_nee_unbiased_1", "manifold_nee_unbiased_2"]
     steps:
       - uses: actions/checkout@v4
       - name: Configure and build
@@ -48,10 +52,10 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run the test of light samples by way of mirrors (1/59)
+      - name: Run the test of light samples by way of mirrors (3/61 in all)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-          ctest --test-dir build --output-on-failure -R '^manifold_nee$'
+          ctest --test-dir build --output-on-failure -R '^(${{ matrix.tests }})$'
 
   metal-fast:
     runs-on: macos-latest
@@ -63,7 +67,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
-      - name: Run Metal FastRenderer tests (3/59)
+      - name: Run Metal FastRenderer tests (3/61)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(fast|fast_changes|fast_cinema_parity)$'
@@ -78,7 +82,7 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j --target sora-cli
-      - name: Run Python script and harness tests (6/59)
+      - name: Run Python script and harness tests (6/61)
         run: |
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           ctest --test-dir build --output-on-failure -R '^(distributed_render|export_blender|cli|temporal_qa|polyhaven|bench_harness)$'
