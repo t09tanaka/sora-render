@@ -221,6 +221,23 @@ public:
         out.stats.render_ms = ms_since(start);
     }
 
+    std::span<const HitItem> seen_surfaces(const RenderConfig& config, float shutter_t) override {
+        validate(config);
+        if (!state_) throw std::logic_error("seen_surfaces() called before upload_snapshot()");
+        frame_ = make_frame_params(config, *state_, static_cast<std::uint32_t>(lights_.size()));
+        frame_.seed = 0;  // surfaces with holes are there or not for all frames alike
+        features_ = scene::features(*state_);
+        const CameraBasis camera = camera_at(frame_.camera, scene::camera_motion(state_->camera), shutter_t);
+        seen_.resize(std::size_t{config.width} * config.height);
+        parallel_for(static_cast<std::uint32_t>(seen_.size()), [&](std::uint32_t i) {
+            const Vec3 direction = distorted_direction(
+                camera, frame_.optics, static_cast<float>(i % config.width) + 0.5f, static_cast<float>(i / config.width) + 0.5f,
+                static_cast<float>(config.width), static_cast<float>(config.height));
+            seen_[i] = closest(camera.position, direction, 1e30f, shutter_t, false, {0, 0, 0}, 0.0f, true);
+        });
+        return seen_;
+    }
+
 private:
     static void sync_mesh(const scene::Slot<scene::MeshState>& slot, CpuMesh& dst, UploadStats& stats) {
         if (!slot.value) {
@@ -1132,6 +1149,7 @@ private:
     std::vector<float> pilot_;
     std::vector<std::uint32_t> counts_, listed_;
     bool extra_ = false;  // is the wave one of the extra samples?
+    std::vector<HitItem> seen_;
     Queue<RayItem> rays_[2];
     Queue<ShadowRayItem> shadows_;
     std::vector<MirrorPath> mirror_paths_;  // these two only with kFeatureMirrors

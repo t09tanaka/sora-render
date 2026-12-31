@@ -23,6 +23,10 @@ std::unique_ptr<RenderBackend> make_backend(const std::string& name) {
     throw std::invalid_argument("unknown or unavailable backend: " + name);
 }
 
+std::span<const HitItem> RenderBackend::seen_surfaces(const RenderConfig&, float) {
+    throw std::invalid_argument(std::string("the ") + name() + " backend has no temporal reuse");
+}
+
 void validate(const RenderConfig& c) {
     if (c.width == 0 || c.height == 0 || c.width > 16384 || c.height > 16384)
         throw std::invalid_argument("width and height must be in [1, 16384]");
@@ -46,6 +50,8 @@ void validate(const RenderConfig& c) {
             throw std::invalid_argument("adaptive sampling needs at least one sample per pixel to begin with");
         if (!(c.adaptive_threshold >= 0.0f)) throw std::invalid_argument("the adaptive threshold must not be negative");
     }
+    if (c.temporal && c.mode != RenderMode::kPathTrace)
+        throw std::invalid_argument("temporal reuse is for the path tracing mode; the fast mode always has its own");
     if (c.texture_filter_spp > (1u << 20)) throw std::invalid_argument("the texture filter takes at most 1048576 spp");
     if (c.sampler > kSamplerBlueNoise) throw std::invalid_argument("unknown sampler");
     if (c.max_bounces > 64) throw std::invalid_argument("max_bounces must be at most 64");
@@ -252,6 +258,15 @@ void add(RenderStats& sum, const RenderStats& s) {
     sum.light_mismatch_count += s.light_mismatch_count;
 }
 
+// Notes what the camera sees in the middle of the shutter interval, if that is in the part [from, to] of it, which is uploaded.
+void look_at_middle(RenderBackend& backend, const RenderConfig& config, const scene::Snapshot& snapshot, float from, float to,
+                    SeenFrame& seen) {
+    if (!config.temporal || seen.state || to < 0.5f) return;
+    seen.time = (0.5f - from) / (to - from);
+    seen.hits = backend.seen_surfaces(config, seen.time);
+    seen.state = snapshot.state;
+}
+
 // A part of the shutter interval. `weight` is what its mean counts for; all of them add up to the samples of the frame.
 struct Part {
     float from, to;
@@ -259,14 +274,30 @@ struct Part {
     float weight;
 };
 
-UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& config,
+UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, const RenderConfig& asked,
                          const std::vector<Part>& parts,
                          const std::function<scene::SceneDelta(float from, float to)>& part, RenderOutput& out,
                          PartOrder first) {
+    RenderConfig config = asked;
+    config.aov = asked.aov || asked.temporal;  // which tells by them what is in a pixel
+    const auto finish = [&](const CameraBasis& camera, const SeenFrame& seen) {
+        if (config.temporal) backend.history.accumulate(config, seen, out);
+        if (!asked.aov) out.albedo = out.normal = {};
+        develop(config, camera, out);
+    };
     backend.begin_interval(first == PartOrder::kMiddleFirst ? static_cast<std::uint32_t>(parts.size()) : 1u);
     if (parts.size() == 1) {
-        const UploadStats upload = backend.upload_snapshot(session.commit(part(0.0f, 1.0f)));
+        const scene::Snapshot snapshot = session.commit(part(0.0f, 1.0f));
+        const UploadStats upload = backend.upload_snapshot(snapshot);
         backend.render(config, out);
+        if (!config.temporal) return upload;
+        const auto start = std::chrono::steady_clock::now();
+        SeenFrame seen;
+        look_at_middle(backend, config, snapshot, 0.0f, 1.0f, seen);
+        finish(make_frame_params(config, *snapshot.state, 0).camera, seen);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        out.stats.post_ms += ms;
+        out.stats.render_ms += ms;
         return upload;
     }
     if (config.mode != RenderMode::kPathTrace)
@@ -280,6 +311,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
     step.look = {};  // develop() applies it to the sum
     step.image_spp = config.spp;
     double render_ms = 0.0;
+    SeenFrame seen;
     std::vector<std::uint32_t> order(parts.size());
     std::iota(order.begin(), order.end(), 0u);
     if (first == PartOrder::kMiddleFirst) {
@@ -300,6 +332,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
         }
         step.seed = config.seed + k * 0x9e3779b9u;  // far away from the seeds of the frames before and after
         backend.render(step, out);
+        if (parts[k].from < 0.5f) look_at_middle(backend, config, snapshot, parts[k].from, parts[k].to, seen);
         add(stats, out.stats);
         parallel_for(static_cast<std::uint32_t>(sum.size()), [&](std::uint32_t i) {
             sum[i] = sum[i] + out.linear[i] * parts[k].weight;
@@ -316,7 +349,7 @@ UploadStats render_parts(RenderBackend& backend, scene::SceneSession& session, c
                 out.normal[i] = normal[i] / static_cast<float>(config.spp);
             });
             out.stats = std::move(stats);
-            develop(config, camera, out);
+            finish(camera, seen);
             out.stats.post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - post).count();
         }
         render_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

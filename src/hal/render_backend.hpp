@@ -12,6 +12,7 @@
 #include "core/scene.hpp"
 #include "hal/look.hpp"
 #include "hal/pixel_array.hpp"
+#include "hal/temporal.hpp"
 #include "sora/shared/adaptive.h"
 #include "sora/shared/wave_types.h"
 
@@ -60,6 +61,10 @@ struct RenderConfig {
     bool adaptive = false;
     std::uint32_t adaptive_min_spp = 4;
     float adaptive_threshold = 0.02f;
+    // Path tracing mode only, and only through render_in_steps(): the image also counts what the frames before gathered of the
+    // light on the same surfaces, see `continues`. A filter with a bias, unlike all else in this mode: light that changes
+    // may lag behind a little, see docs/RENDERING_CONTRACT.md. The first frame of a sequence has nothing to reuse.
+    bool temporal = false;
     // For tests of the path tracing mode, in RenderStats::light_mismatch_count: is the chance with which a light sample
     // chooses its lamp the one that a scattered ray from there would reckon with?
     bool verify = false;
@@ -67,10 +72,11 @@ struct RenderConfig {
     std::uint32_t image_spp = 0;  // samples per pixel of the whole image, if this is only a part of them; 0 means `spp`
     bool profile = false;  // measure RenderStats::stage_ms or kernel_ms, at some cost in speed
 
+    bool continues = false;  // this frame follows the backend's previous one; false forgets all history, if the mode has any
+
     // Fast mode only.
     bool restir = true;      // reuse light samples across frames and pixels
     bool denoise = true;     // off: the plain mean of this frame's samples
-    bool continues = false;  // this frame follows the backend's previous one; false forgets all history
     bool hidden = false;     // nobody will see this frame, it only leaves a history to the next: no images
 };
 
@@ -172,6 +178,12 @@ public:
     }
     // Lets go of the images that `output` holds; their memory may be used again.
     virtual void render(const RenderConfig& config, RenderOutput& output) = 0;
+    // What the ray through the middle of each pixel meets at the time `shutter_t` of the uploaded scene, from 0 for shutter
+    // open to 1, through a pinhole. For RenderConfig::temporal; throws in a backend that has none. The result stays as it is
+    // until the next call.
+    virtual std::span<const HitItem> seen_surfaces(const RenderConfig&, float shutter_t);
+
+    TemporalHistory history;  // of render_in_steps()
 };
 
 std::unique_ptr<RenderBackend> make_cpu_backend();

@@ -198,8 +198,8 @@ struct Options {
     std::vector<std::string> subject;
     std::optional<sora::scene::FrameRules> rules;
     std::optional<std::uint32_t> spp;
-    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree, adaptive;
-    std::optional<std::uint32_t> sampler, texture_filter_spp, adaptive_min_spp;
+    std::optional<bool> restir, denoise, texture_filter, manifold_nee, light_tree, adaptive, temporal;
+    std::optional<std::uint32_t> sampler, texture_filter_spp, adaptive_min_spp, temporal_first_spp;
     std::optional<float> adaptive_threshold;
     std::optional<float> aperture, f_stop, focus_distance;
     std::optional<std::uint32_t> aperture_blades;
@@ -421,6 +421,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--adaptive") o.adaptive = parse_switch(flag, value);
         else if (flag == "--adaptive-min-spp") o.adaptive_min_spp = parse_count(flag, value);
         else if (flag == "--adaptive-threshold") o.adaptive_threshold = parse_non_negative(flag, value);
+        else if (flag == "--temporal") o.temporal = parse_switch(flag, value);
+        else if (flag == "--temporal-first-spp") o.temporal_first_spp = parse_count(flag, value);
         else if (flag == "--texture-filter-spp") o.texture_filter_spp = parse_count(flag, value);
         else if (flag == "--sampler") o.sampler = parse_sampler(value);
         else if (flag == "--profile") o.config.profile = parse_switch(flag, value);
@@ -463,7 +465,7 @@ Options parse(int argc, char** argv) {
         if (!height_given) o.config.height = (o.config.width * 9 + 8) / 16;
         const bool needs_pt = o.backend == "cpu" || o.shutter_angle.value_or(0.0f) > 0.0f || o.exr_layers || o.oidn ||
                               o.denoise_none || !o.out_albedo.empty() || !o.out_normal.empty() || !o.out_clay.empty() ||
-                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler || o.adaptive;
+                              o.manifold_nee || o.light_tree || o.texture_filter || o.texture_filter_spp || o.sampler || o.adaptive || o.temporal;
         const bool needs_fast = o.restir || o.denoise || o.warmup > 0;
         if (!mode_given && (needs_fast || !needs_pt)) {
             o.config.mode = sora::hal::RenderMode::kFast;
@@ -512,6 +514,11 @@ Options parse(int argc, char** argv) {
     if (o.adaptive_min_spp && *o.adaptive_min_spp == 0) throw UsageError{"--adaptive-min-spp must be at least 1"};
     o.config.adaptive_min_spp = o.adaptive_min_spp.value_or(o.config.adaptive_min_spp);
     o.config.adaptive_threshold = o.adaptive_threshold.value_or(o.oidn ? 0.035f : o.config.adaptive_threshold);
+    o.config.temporal = o.temporal.value_or(false);
+    if (o.temporal && o.config.mode == sora::hal::RenderMode::kFast)
+        throw UsageError{"--temporal needs --mode pt; the fast mode always reuses the frames before"};
+    if (o.temporal_first_spp && !o.config.temporal) throw UsageError{"--temporal-first-spp needs --temporal on"};
+    if (o.temporal_first_spp == 0u) throw UsageError{"--temporal-first-spp must be at least 1"};
     o.config.restir = o.restir.value_or(true);
     o.config.denoise = o.denoise.value_or(true);
     if (o.frame.has_value() + o.frames.has_value() + o.range.has_value() > 1)
@@ -789,6 +796,9 @@ int run(Options o, Report& report) {
 
     const FrameRange range = o.range.value_or(FrameRange{o.frame.value_or(0), 1});
     const std::uint32_t begin = range.first - std::min(o.warmup, range.first);
+    // The first frame has no others to reuse, and takes more samples instead. Textures are to look the same in all of them.
+    const std::uint32_t first_spp = o.config.temporal && range.count > 1 ? o.temporal_first_spp.value_or(2 * o.config.spp) : o.config.spp;
+    if (o.config.temporal && o.config.texture_filter_spp == 0) o.config.texture_filter_spp = o.config.spp;
 
     sora::io::Preflight preflight;
     preflight.warnings = scene.warnings;
@@ -948,6 +958,7 @@ int run(Options o, Report& report) {
         const bool tracked = o.frame || o.range;
         info.config = o.config;
         if (tracked) info.config.seed = o.config.seed + k;  // fresh noise every frame, as in an animation
+        if (k == begin) info.config.spp = first_spp;
         info.config.continues = k > begin;
         info.config.hidden = k < range.first;
         sora::hal::RenderOutput output = writer.acquire();

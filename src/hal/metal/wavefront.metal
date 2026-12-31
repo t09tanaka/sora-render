@@ -482,6 +482,27 @@ static u32 listed_ray(device const u32* lists, u32 list, constant GpuWave& wave,
     return lists[list * wave.pixel_count * wave.sample_count + place];
 }
 
+// See RenderBackend::seen_surfaces(). Surfaces with holes are there or not for all frames alike.
+kernel void see(constant FrameParams& frame [[buffer(kBufFrame)]],
+                constant StageParams& stage [[buffer(kBufStage)]],
+                constant CameraMotion& motion [[buffer(kBufCameraMotion)]],
+                constant float& t [[buffer(kBufTime)]],
+                device HitItem* hits [[buffer(kBufHits)]],
+                device const GpuInstance* instances [[buffer(kBufInstances)]],
+                device const Material* materials [[buffer(kBufMaterials)]],
+                device const LightItem* lights [[buffer(kBufLights)]],
+                device const GpuTexture* textures [[buffer(kBufTextures)]],
+                Tlas tlas [[buffer(kBufTlas)]],
+                u32 pixel [[thread_position_in_grid]]) {
+    CameraBasis camera = frame.camera;
+    if (kCameraMotion) camera = camera_at(camera, motion, t);
+    const Vec3 direction = distorted_direction(camera, frame.optics, float(pixel % frame.width) + 0.5f,
+                                               float(pixel / frame.width) + 0.5f, float(frame.width), float(frame.height));
+    const World world = {instances, materials, lights, textures, nullptr, nullptr};
+    hits[pixel] = trace(all_surfaces(tlas, stage), world, camera.position, direction, 1e30f, t, RayName{0u, 0u, 0u, 0u}, 0.0f,
+                        kHidden ? kCameraRays : kAllRays);
+}
+
 // Turns queue lengths into indirect dispatches and clears the queues about to be filled. The shadow
 // rays of one bounce are traced side by side with the scattered rays that lead to the next.
 kernel void prepare(constant StageParams& stage [[buffer(kBufStage)]],
