@@ -1,4 +1,4 @@
-# Rendering contract (v0.8)
+# Rendering contract (v0.9)
 
 This document is the *definition* of the image `sora-render` computes. The production
 backends (Metal, Layer A) and the independent oracle (Layer B) are written against this

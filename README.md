@@ -3,7 +3,7 @@
 A headless, AI-native path tracer in C++20. No GUI, no Python, no scene DSL: scenes are typed
 C++ code, renders are one command, and every run can explain itself in machine-readable JSON.
 
-**Status: v0.8.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
+**Status: v0.9.** Triangles, a PBR material (Lambert + GGX) with mipmapped textures,
 normal maps, bevelled edges, cutouts, clear coats, sheen, anisotropy, light below the surface, smooth and rough glass, area
 lights, spots with cones, curves and gobos, environment maps, a sun, fog with shafts of sunlight, caustics of small lights, a thin lens, bloom and halation, skinned glTF animation, continuous motion blur of camera and objects, AgX, and a Metal 3 backend with
 two integrators:
@@ -606,7 +606,7 @@ before, and `hidden` for frames that only build up a history.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Japanese) for the full design and roadmap.
 
-### Known limits in v0.8
+### Known limits in v0.9
 
 - Light below a thick surface is an approximation that does not move sideways, and rough glass is single-scattering.
 - The CUDA fast mode has been rewritten since the backend last ran on an NVIDIA GPU (an L4). Since then its kernels

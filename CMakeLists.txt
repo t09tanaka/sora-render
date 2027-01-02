@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(sora-render VERSION 0.8.0 LANGUAGES CXX)
+project(sora-render VERSION 0.9.0 LANGUAGES CXX)
 
 option(SORA_ENABLE_CUDA "Build the NVIDIA CUDA backend (CUDA Toolkit 12+)" OFF)
 if(SORA_ENABLE_CUDA)
